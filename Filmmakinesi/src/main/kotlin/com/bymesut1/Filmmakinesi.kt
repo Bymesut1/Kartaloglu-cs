@@ -1028,7 +1028,7 @@ class Filmmakinesi : MainAPI() {
         val script = "(function(){try{" +
             "if(window.__fmPOk){return window.__fmPOk;}" +
             "var now=Date.now();" +
-            "if(window.__fmPT&&now-window.__fmPT<1500){return window.__fmPLast||'0|';}" +
+            "if(window.__fmPT&&now-window.__fmPT<1500){return window.__fmPLast||'0||';}" +
             "window.__fmPT=now;" +
             "var st=0,out='';" +
             "try{var x=new XMLHttpRequest();x.open('POST'," + JSONObject.quote(path) + ",false);" +
@@ -1036,10 +1036,10 @@ class Filmmakinesi : MainAPI() {
             "x.setRequestHeader('Content-Type','application/x-www-form-urlencoded; charset=UTF-8');" +
             "x.setRequestHeader('Accept','*/*');" +
             "x.send(" + JSONObject.quote(form) + ");st=x.status;out=x.responseText||'';}catch(e){}" +
-            "var res=st+'|'+out;window.__fmPLast=res;" +
+            "var res=st+'|'+(navigator.userAgent||'')+'|'+out;window.__fmPLast=res;" +
             "if(st>=200&&st<300&&out.indexOf('result_code')>=0){window.__fmPOk=res;" +
             "setTimeout(function(){try{new Image().src='/__fm_done__?'+Date.now();}catch(e){}},50);}" +
-            "return res;}catch(e){return '0|';}})();"
+            "return res;}catch(e){return '0||';}})();"
 
         if (!wvPar.tryAcquire(60L, java.util.concurrent.TimeUnit.SECONDS)) {
             log("POST WV sıra zaman aşımı")
@@ -1089,8 +1089,12 @@ class Filmmakinesi : MainAPI() {
                 } ?: continue
                 val i = str.indexOf('|')
                 if (i <= 0) continue
+                val j = str.indexOf('|', i + 1)
+                if (j < 0) continue
                 val code = str.substring(0, i).toIntOrNull() ?: continue
-                val body = str.substring(i + 1)
+                val ua = str.substring(i + 1, j)
+                val body = str.substring(j + 1)
+                if (ua.startsWith("Mozilla")) wvUa = ua
                 log("POST WV kod=$code len=${body.length} anchor=$anchor $path")
                 if (code in 200..299 && body.contains("result_code")) {
                     wvCleared = true
@@ -1501,6 +1505,10 @@ class Filmmakinesi : MainAPI() {
             }
         }
 
+        if (hardBlocked(embed)) {
+            log("EM $label Cloudflare engelli, WebView denemeleri atlandı")
+            return unverified
+        }
         val wvf = try {
             webViewFrameFind(embed, pageUrl, base, label)
         } catch (e: java.util.concurrent.CancellationException) {
@@ -1699,6 +1707,45 @@ class Filmmakinesi : MainAPI() {
         "Sec-Fetch-Site" to "cross-site"
     )
 
+    // ---- Cloudflare çerezi: filmmakinesi.to altındaki alt alan adları (rapid., closeload.) aynı cf_clearance çerezini paylaşır ----
+    // Log analizi: Rapid sayfası düz istekte Cloudflare 403 veriyor. Tarayıcıda ise filmmakinesi.to'da çözülen cf_clearance çerezi
+    // rapid.filmmakinesi.to'ya da gidiyor. WebView'in çerezi + aynı User-Agent ile istek atınca doğrulama geçiliyor.
+    @Volatile
+    private var wvUa: String? = null
+    private val cfCookieOrigins = Collections.synchronizedSet(HashSet<String>())
+
+    private fun siteHostName(): String = mainUrl.substringAfter("://").trimEnd('/').removePrefix("www.")
+
+    private fun isSiteHost(u: String): Boolean {
+        val h = originOf(u).substringAfter("://").substringBefore(":").lowercase()
+        val site = siteHostName()
+        return h == site || h.endsWith(".$site")
+    }
+
+    private fun wvUserAgent(): String? = wvUa ?: try {
+        appContext()?.let { android.webkit.WebSettings.getDefaultUserAgent(it) }
+    } catch (e: Throwable) {
+        null
+    }
+
+    private fun siteCookieHeaders(url: String, headers: Map<String, String>): Map<String, String>? {
+        val ck = try {
+            android.webkit.CookieManager.getInstance().getCookie(url)
+        } catch (e: Throwable) {
+            null
+        }
+        if (ck.isNullOrBlank()) {
+            log("EM çerez yok ${originOf(url)}")
+            return null
+        }
+        val h = LinkedHashMap<String, String>()
+        headers.forEach { (k, v) -> if (!k.startsWith("sec-ch-ua", true) && !k.equals("Cookie", true)) h[k] = v }
+        wvUserAgent()?.let { h["User-Agent"] = it }
+        h["Cookie"] = ck
+        log("EM çerezli deneme ${originOf(url)} cf=${ck.contains("cf_clearance")} ua=${(h["User-Agent"] ?: "").takeLast(30)}")
+        return h
+    }
+
     private suspend fun fetchEmbed(url: String, headers: Map<String, String>, tag: String, allowCf: Boolean = true): NiceResponse? {
         var r = try {
             app.get(url, headers = headers, timeout = 10L)
@@ -1708,8 +1755,32 @@ class Filmmakinesi : MainAPI() {
             log("EM hata $tag ${e.message?.take(60)}")
             null
         }
-        val cfBody = r != null && r.code != 200 && Regex("challenge-platform|Just a moment|cf-chl|cf\\.errors", IC).containsMatchIn(r.text)
-        if (allowCf && r != null && (r.code == 403 || r.code == 503 || cfBody)) {
+        fun cfPage(x: NiceResponse?): Boolean =
+            x != null && x.code != 200 && Regex("challenge-platform|Just a moment|cf-chl|cf\\.errors", IC).containsMatchIn(x.text)
+        val site = isSiteHost(url)
+        if (site && r != null && (r.code == 403 || r.code == 503 || cfPage(r))) {
+            val h2 = siteCookieHeaders(url, headers)
+            if (h2 != null) {
+                val r2 = try {
+                    app.get(url, headers = h2, timeout = 10L)
+                } catch (e: java.util.concurrent.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log("EM çerezli hata $tag ${e.message?.take(60)}")
+                    null
+                }
+                log("EM $tag çerezli kod=${r2?.code} len=${r2?.text?.length}")
+                if (r2 != null) {
+                    if (r2.code == 200) {
+                        cfCookieOrigins.add(originOf(url))
+                        return r2
+                    }
+                    r = r2
+                }
+            }
+        }
+        // CloudflareKiller bu alt alan adlarında çerez oluşturamıyor (hata sayfası) ve 60 sn bekletiyordu: site alt alanlarında atlanır
+        if (allowCf && !site && r != null && (r.code == 403 || r.code == 503 || cfPage(r))) {
             r = try {
                 cfGet(url, headers)
             } catch (e: java.util.concurrent.CancellationException) {
@@ -1830,6 +1901,60 @@ try{Object.defineProperty(HTMLMediaElement.prototype,'src',{set:function(v){wind
     private fun hardBlocked(url: String): Boolean =
         System.currentTimeMillis() < (hardBlockUntil[originOf(url)] ?: 0L)
 
+    // Cloudflare hata sayfasından hata kodunu / başlığı / kısa metni çıkarır (logcat teşhisi için)
+    private fun cfErrInfo(t: String): String {
+        val code = Regex("error code:?\\s*(\\d{3,4})|Error\\s+(\\d{4})", IC).find(t)
+            ?.groupValues?.drop(1)?.firstOrNull { it.isNotEmpty() } ?: "?"
+        val title = Regex("<title>([^<]{0,80})</title>", IC).find(t)?.groupValues?.get(1)?.trim() ?: ""
+        val txt = t.replace(Regex("(?is)<(script|style)[^>]*>.*?</\\1>"), " ")
+            .replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim().take(220)
+        return "kod=$code başlık='$title' metin='$txt'"
+    }
+
+    // Rapid sayfası bazı başlık takımlarıyla Cloudflare hata sayfası (403) veriyor; sırayla başka takımlar denenir.
+    // Her deneme kısa sürelidir, ilk 200 yanıtta durulur. Dönüş: (yanıt, kullanılan başlıklar) ya da null.
+    private suspend fun rapidFallbacks(embedUrl: String, pageUrl: String): Pair<NiceResponse, Map<String, String>>? {
+        val path = embedUrl.replace(Regex("^https?://[^/]+"), "")
+        val variants = ArrayList<Triple<String, String, Map<String, String>>>()
+        variants.add(Triple("R1", embedUrl, mapOf(
+            "User-Agent" to desktopUA,
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.7",
+            "Referer" to pageUrl,
+            "Origin" to mainUrl,
+            "Sec-Fetch-Dest" to "iframe", "Sec-Fetch-Mode" to "navigate", "Sec-Fetch-Site" to "same-site"
+        )))
+        variants.add(Triple("R2", embedUrl, mapOf(
+            "User-Agent" to androidUA,
+            "Accept" to "*/*",
+            "Accept-Language" to "tr-TR,tr;q=0.9"
+        )))
+        variants.add(Triple("R3", embedUrl, mapOf(
+            "User-Agent" to uaSiteMobile,
+            "Accept" to "text/html,*/*;q=0.8",
+            "Referer" to "$mainUrl/",
+            "Sec-Fetch-Dest" to "iframe", "Sec-Fetch-Mode" to "navigate", "Sec-Fetch-Site" to "same-site"
+        )))
+        if (!embedUrl.contains("rapidrame", true)) {
+            variants.add(Triple("R4", "https://rapidrame.com$path", embedHeaders(pageUrl)))
+        }
+        for ((tag, u, h) in variants) {
+            val r = try {
+                app.get(u, headers = h, timeout = 8L)
+            } catch (e: java.util.concurrent.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("EM $tag hata ${e.message?.take(50)}")
+                continue
+            }
+            log("EM $tag kod=${r.code} len=${r.text.length} ${u.take(50)}")
+            if (r.code == 200 && r.text.isNotBlank() && !Regex("cf\\.errors|challenge-platform", IC).containsMatchIn(r.text)) {
+                return r to h
+            }
+        }
+        return null
+    }
+
     private fun isHardBlock(r: NiceResponse?): Boolean {
         if (r == null || r.code != 403) return false
         val t = r.text
@@ -1894,7 +2019,8 @@ try{Object.defineProperty(HTMLMediaElement.prototype,'src',{set:function(v){wind
         val p = fnv3(n + "|" + k + "|[object Window]|[object HTMLDocument]|function")
         val origin = originOf(finalUrl)
         val h = LinkedHashMap<String, String>()
-        h["User-Agent"] = hdr["User-Agent"] ?: uaSiteMobile
+        val cfSite = cfCookieOrigins.contains(origin)
+        h["User-Agent"] = (if (cfSite) wvUserAgent() else null) ?: hdr["User-Agent"] ?: uaSiteMobile
         h["Accept"] = "text/plain, */*; q=0.01"
         h["Accept-Language"] = "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7"
         h["Origin"] = origin
@@ -1903,9 +2029,11 @@ try{Object.defineProperty(HTMLMediaElement.prototype,'src',{set:function(v){wind
         h["Sec-Fetch-Dest"] = "empty"
         h["Sec-Fetch-Mode"] = "cors"
         h["Sec-Fetch-Site"] = "same-origin"
-        hdr["sec-ch-ua"]?.let { h["sec-ch-ua"] = it }
-        hdr["sec-ch-ua-mobile"]?.let { h["sec-ch-ua-mobile"] = it }
-        hdr["sec-ch-ua-platform"]?.let { h["sec-ch-ua-platform"] = it }
+        if (!cfSite) {
+            hdr["sec-ch-ua"]?.let { h["sec-ch-ua"] = it }
+            hdr["sec-ch-ua-mobile"]?.let { h["sec-ch-ua-mobile"] = it }
+            hdr["sec-ch-ua-platform"]?.let { h["sec-ch-ua-platform"] = it }
+        }
         // Gerçek tarayıcıda sayfa yüklenip betikler çalıştıktan sonra istek gider; anında gelen istek bot sayılabilir
         Thread.sleep(900)
         log("CLOSE çerez=${cookies.keys.joinToString(",")} n=${n.take(8)}")
@@ -1975,10 +2103,19 @@ try{Object.defineProperty(HTMLMediaElement.prototype,'src',{set:function(v){wind
                     hUsed = hB
                 }
             }
+            if (rapidHost && r != null && r.code == 403) {
+                log("EM RAPID engel: " + cfErrInfo(r.text))
+                val fb = rapidFallbacks(embedUrl, rf)
+                if (fb != null) {
+                    r = fb.first
+                    hUsed = fb.second
+                    log("EM RAPID yedekle açıldı len=${r.text.length}")
+                }
+            }
             if (isHardBlock(r)) {
                 // IP engeli: çözücü (30 sn) ve WebView (60 sn) denemek boşuna; bir süre bu adrese hiç gidilmez
                 hardBlockUntil[originOf(embedUrl)] = System.currentTimeMillis() + 5L * 60 * 1000
-                log("EM sert Cloudflare engeli (403) ${embedUrl.take(60)}")
+                log("EM sert Cloudflare engeli (403) ${embedUrl.take(60)} " + cfErrInfo(r?.text ?: ""))
                 return null
             }
             if (r == null || r.code != 200) {
