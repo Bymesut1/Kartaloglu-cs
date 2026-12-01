@@ -297,9 +297,29 @@ class HDFilmCehennemi : MainAPI() {
         "/serifilmlerim-4/" to "Seri Filmler"
     )
 
+    // Uygulama açılışında tüm kategori satırları aynı anda istenir; hepsi aynı anda WebView açınca ilk satır geç geliyor.
+    // İlk satır ("/") önce tek başına yüklensin, diğerleri en fazla birkaç saniye bekleyip arkasından gelsin.
+    @Volatile
+    private var homeFirstDone = false
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val path = request.data
         val p = if (page <= 1) path else path.trimEnd('/') + "/page/$page/"
+        if (!homeFirstDone && path != "/" && page <= 1 && diskGetAged(p) == null) {
+            var w = 0
+            while (!homeFirstDone && w < 60) {
+                Thread.sleep(100)
+                w++
+            }
+        }
+        try {
+            return getMainPageInner(page, request, path, p)
+        } finally {
+            if (path == "/") homeFirstDone = true
+        }
+    }
+
+    private suspend fun getMainPageInner(page: Int, request: MainPageRequest, path: String, p: String): HomePageResponse {
         // Önbellek varsa (eski de olsa) ANINDA göster; 15 dk'dan eskiyse arka planda yenile
         val aged = diskGetAged(p)
         val cachedHtml: String? = aged?.second
@@ -973,7 +993,7 @@ class HDFilmCehennemi : MainAPI() {
                     r.headers["server"].orEmpty().contains("cloudflare", true)
                 ) {
                     cfFails++
-                    if (cfFails >= 2) {
+                    if (cfFails >= 1) {
                         plainBlockedUntil = System.currentTimeMillis() + 10L * 60 * 1000
                         try {
                             plainFile().writeText(plainBlockedUntil.toString())
