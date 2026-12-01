@@ -798,7 +798,7 @@ class HDFilmCehennemi : MainAPI() {
             // küçük bir 404 sayfası denenir; 2 kez işe yaramazsa bir daha denenmez (eski yönteme dönülür).
             // Oynatıcı isteği (/video/<id>/) için önce film sayfasının KENDİSİ açılır: XHR'nin Referer'ı ve çerezleri
             // tarayıcıdakiyle aynı olsun (ana sayfadan istenince site başka filmin oynatıcısını veriyor)
-            val lightAttempt = pageAnchor == null && wvCleared && !wvLightBad
+            val lightAttempt = false // hafif sayfa yöntemi loglarda çoğu istekte işe yaramadı ve 3.5 sn boşa bekletti
             if (pageAnchor != null) attempts.add(arrayOf(pageAnchor, null, "", 18_000L))
             if (lightAttempt) attempts.add(arrayOf("/hdfc-hafif-sayfa/", null, "", 3_500L))
             attempts.add(arrayOf("/", null, "", 18_000L))
