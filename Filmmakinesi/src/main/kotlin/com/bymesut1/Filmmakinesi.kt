@@ -1303,7 +1303,99 @@ class Filmmakinesi : MainAPI() {
             }
         }
 
-        return map.map { it.value to it.key }
+        // Site yapıyı değiştirdiyse (öznitelik adı, kodlama, betik içine taşıma): tüm öznitelik ve betiklerde
+        // Close/Rapid gömme adresi aranır (düz, URL-kodlu, base64, ters base64, \/ kaçışlı).
+        if (map.isEmpty()) {
+            fun hostLabel(u: String): String = when {
+                u.contains("closeload", true) -> "Close"
+                u.contains("rapid", true) -> "Rapid"
+                else -> "Kaynak"
+            }
+            fun b64(x: String): String? {
+                val t = x.trim().replace('-', '+').replace('_', '/')
+                if (t.length < 16 || !Regex("^[A-Za-z0-9+/=]+$").matches(t)) return null
+                return try {
+                    String(android.util.Base64.decode(t, android.util.Base64.DEFAULT), Charsets.UTF_8)
+                } catch (e: Exception) {
+                    null
+                }
+            }
+            fun variants(v: String): List<String> {
+                val out = ArrayList<String>()
+                out.add(v)
+                try { out.add(java.net.URLDecoder.decode(v, "UTF-8")) } catch (_: Exception) {}
+                b64(v)?.let { out.add(it) }
+                b64(v.reversed())?.let { out.add(it) }
+                return out
+            }
+            val embedRe = Regex("""https?://[^\s"'<>\\]+""")
+            val keyRe = Regex("""closeload|rapid|/video/embed/[A-Za-z0-9_-]{6,}|/embed-[a-z0-9]{6,}""", IC)
+            fun scan(text: String, label: String) {
+                for (vv in variants(text)) {
+                    val norm = vv.replace("\\/", "/").replace("\\u002F", "/").replace("\\u0026", "&")
+                        .replace("&amp;", "&").replace("&quot;", "\"").replace("&#038;", "&")
+                        .replace(Regex("""(?<![:A-Za-z])//(?=[A-Za-z0-9.-]+\.[a-z]{2,}/)"""), "https://")
+                    embedRe.findAll(norm).forEach { m ->
+                        val u = m.value.trimEnd('.', ',', ';', ')')
+                        if (keyRe.containsMatchIn(u)) addPart(u, label.ifBlank { hostLabel(u) })
+                    }
+                }
+            }
+            doc.allElements.forEach { el ->
+                val own = el.ownText().replace(Regex("\\s+"), " ").trim().take(30)
+                el.attributes().forEach { at ->
+                    if (at.value.length in 12..4000) scan(at.value, own)
+                }
+            }
+            doc.select("script").forEach { sc -> scan(sc.data(), "") }
+            if (map.isEmpty()) scan(html, "")
+        }
+
+        if (map.isEmpty()) diag(doc, html)
+
+        return map.map { it.value to it.key }.take(6)
+    }
+
+    // Kaynak bulunamayınca sayfanın oynatıcı yapısını loga yazar (site değişikliğini görmek için)
+    private fun diag(doc: Document, html: String) {
+        try {
+            log("DIAG başlık=${doc.title().take(60)} script=${doc.select("script").size} iframe=${doc.select("iframe").size} a=${doc.select("a").size} html=${html.length}")
+            doc.select("iframe").take(6).forEach { f ->
+                log("DIAG iframe " + f.attributes().joinToString(" ") { "${it.key}=${it.value.take(90)}" }.take(300))
+            }
+            val keyAttr = Regex("video|embed|player|source|kaynak|dual|close|rapid|part|vurl|stream", IC)
+            var n = 0
+            for (el in doc.allElements) {
+                if (n >= 14) break
+                if (el.tagName() == "script" || el.tagName() == "html" || el.tagName() == "body") continue
+                val hit = el.attributes().any { keyAttr.containsMatchIn(it.key) || (it.key != "href" && it.key != "src" && keyAttr.containsMatchIn(it.value.take(60))) }
+                if (hit) {
+                    n++
+                    log("DIAG el <${el.tagName()}> " + el.attributes().joinToString(" ") { "${it.key}=${it.value.take(70)}" }.take(300) +
+                        " text=" + el.ownText().replace(Regex("\\s+"), " ").take(30))
+                }
+            }
+            n = 0
+            for (el in doc.allElements) {
+                if (n >= 8) break
+                val t = el.ownText().trim()
+                if (t.length in 3..24 && Regex("dual|close|rapid|kaynak|alternatif|altyaz|dublaj|izle", IC).containsMatchIn(t)) {
+                    n++
+                    log("DIAG metin <${el.tagName()}> '${t}' " + el.attributes().joinToString(" ") { "${it.key}=${it.value.take(60)}" }.take(240))
+                }
+            }
+            n = 0
+            for (sc in doc.select("script")) {
+                if (n >= 8) break
+                val d = sc.data()
+                val m = Regex("embed|video_url|atob|iframe|ajax|fetch\\(|player|kaynak|closeload|rapid", IC).find(d) ?: continue
+                n++
+                val from = (m.range.first - 80).coerceAtLeast(0)
+                log("DIAG script[${sc.attr("src").take(40)}] ..." + d.substring(from, (from + 260).coerceAtMost(d.length)).replace(Regex("\\s+"), " "))
+            }
+        } catch (e: Exception) {
+            log("DIAG hata ${e.message?.take(60)}")
+        }
     }
 
     // ---------------- Embed çözücü ----------------
