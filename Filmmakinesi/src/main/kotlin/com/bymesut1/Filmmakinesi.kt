@@ -931,6 +931,18 @@ class Filmmakinesi : MainAPI() {
         //   .../video/embed/<id>/?imdb_id=tt...&fm=<belirteç>
         // biçimindedir. imdb_id/fm olmadan açılan embed başka bir film (sahte yayın) döndürüyordu.
         // Bu yüzden sayfa WebView'de çalıştırılır ve iframe'in gerçek adresi yakalanır.
+        // Önce site API'si: /ajax/uyekontrol/ (jQuery/WebView gerekmez)
+        if (parts0.isEmpty() || parts0.any { embedBare(it.second) }) {
+            val api = try {
+                uyeKontrolParts(res.text)
+            } catch (e: java.util.concurrent.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("UYE istisna ${e.message?.take(60)}")
+                emptyList()
+            }
+            if (api.isNotEmpty()) parts0 = api
+        }
         val needWv = parts0.isEmpty() || parts0.any { embedBare(it.second) }
         if (needWv) {
             val all = res.text + (navHtml ?: "")
@@ -1004,6 +1016,163 @@ class Filmmakinesi : MainAPI() {
     // closeload / rapid gömme adresi mi, ve fm belirteci olmadan (çıplak) mı?
     private fun embedBare(u: String): Boolean =
         Regex("closeload|rapid", IC).containsMatchIn(u) && !u.contains("fm=")
+
+    // ---------------- /ajax/uyekontrol/ ile kaynakları al ----------------
+    // DevTools kaydı: tarayıcıda sayfa yüklenince app.js (jQuery) şu isteği atıyor:
+    //   POST /ajax/uyekontrol/  post_id=<film id>&watchingtimetotal=0&bs=1   (X-Requested-With: XMLHttpRequest)
+    // Yanıt JSON'unda oynatici_link (iframe) ve oynatici_sekmeler (Close / Rapid düğmeleri, data-video_url dolu)
+    // geliyor. WebView'de jQuery çalışmadığı için düğmeler hep boş kalıyordu; isteği biz doğrudan yapıyoruz.
+    private suspend fun wvPost(host: String, path: String, form: String): String? {
+        val ckey = "POST|$host$path|$form"
+        wvCache[ckey]?.let { if (System.currentTimeMillis() - it.first < 60_000L) return it.second.text }
+        val script = "(function(){try{" +
+            "if(window.__fmPOk){return window.__fmPOk;}" +
+            "var now=Date.now();" +
+            "if(window.__fmPT&&now-window.__fmPT<1500){return window.__fmPLast||'0|';}" +
+            "window.__fmPT=now;" +
+            "var st=0,out='';" +
+            "try{var x=new XMLHttpRequest();x.open('POST'," + JSONObject.quote(path) + ",false);" +
+            "x.setRequestHeader('X-Requested-With','XMLHttpRequest');" +
+            "x.setRequestHeader('Content-Type','application/x-www-form-urlencoded; charset=UTF-8');" +
+            "x.setRequestHeader('Accept','*/*');" +
+            "x.send(" + JSONObject.quote(form) + ");st=x.status;out=x.responseText||'';}catch(e){}" +
+            "var res=st+'|'+out;window.__fmPLast=res;" +
+            "if(st>=200&&st<300&&out.indexOf('result_code')>=0){window.__fmPOk=res;" +
+            "setTimeout(function(){try{new Image().src='/__fm_done__?'+Date.now();}catch(e){}},50);}" +
+            "return res;}catch(e){return '0|';}})();"
+
+        if (!wvPar.tryAcquire(60L, java.util.concurrent.TimeUnit.SECONDS)) {
+            log("POST WV sıra zaman aşımı")
+            return null
+        }
+        try {
+            val attempts = ArrayList<Pair<String, Long>>()
+            if (wvCleared) attempts.add("/robots.txt" to 4_000L)
+            attempts.add("/" to 18_000L)
+            attempts.add("/" to 18_000L)
+            for ((anchor, waitMs) in attempts) {
+                val ok = AtomicReference<String?>(null)
+                val last = AtomicReference<String?>(null)
+                try {
+                    app.get(
+                        host + anchor,
+                        interceptor = WebViewResolver(
+                            Regex("__fm_done__"),
+                            useOkhttp = false,
+                            script = script,
+                            scriptCallback = { v ->
+                                if (v != null && v != "null") {
+                                    last.set(v)
+                                    if (v.startsWith("\"2")) ok.set(v)
+                                }
+                            },
+                            timeout = waitMs
+                        ),
+                        headers = mapOf("X-Requested-With" to ""),
+                        timeout = 40L
+                    )
+                } catch (e: java.util.concurrent.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log("POST WV hata ${e.javaClass.simpleName} ${(host + anchor).take(60)}")
+                }
+                var n = 0
+                while (ok.get() == null && last.get() == null && n < 15) {
+                    Thread.sleep(100)
+                    n++
+                }
+                val raw = ok.get() ?: last.get() ?: continue
+                val str = try {
+                    JSONTokener(raw).nextValue() as? String
+                } catch (e: Exception) {
+                    null
+                } ?: continue
+                val i = str.indexOf('|')
+                if (i <= 0) continue
+                val code = str.substring(0, i).toIntOrNull() ?: continue
+                val body = str.substring(i + 1)
+                log("POST WV kod=$code len=${body.length} anchor=$anchor $path")
+                if (code in 200..299 && body.contains("result_code")) {
+                    wvCleared = true
+                    wvCache[ckey] = Pair(System.currentTimeMillis(), SiteResp(code, body))
+                    return body
+                }
+                log("POST WV gövde: " + body.take(160).replace(Regex("\\s+"), " "))
+                if (code == 429) {
+                    markRateLimited()
+                    return null
+                }
+            }
+            return null
+        } finally {
+            wvPar.release()
+        }
+    }
+
+    // Film / bölüm sayfasından post_id (ve varsa bolum_id) alıp uyekontrol isteğini yapar; (etiket, embed adresi) listesi döner
+    private suspend fun uyeKontrolParts(html: String): List<Pair<String, String>> {
+        val doc = Jsoup.parse(html)
+        val btn = doc.selectFirst(".uye-liste-button .btn-dahasonra")
+        var postId = btn?.attr("data-post_id")?.trim().orEmpty()
+        if (!Regex("^\\d+$").matches(postId)) {
+            postId = Regex("""var\s+POST\s*=\s*(\d+)""").find(html)?.groupValues?.get(1)
+                ?: Regex("""data-post_id\s*=\s*["'](\d+)["']""").find(html)?.groupValues?.get(1)
+                ?: ""
+        }
+        if (postId.isBlank()) {
+            log("UYE post_id bulunamadı")
+            return emptyList()
+        }
+        val bolum = if (btn != null && btn.hasAttr("data-bolum_id")) btn.attr("data-bolum_id").trim() else ""
+        // Tarayıcıdaki istek (film): post_id, watchingtimetotal, bs  -> bolum_id yalnızca bölüm sayfalarında gider
+        val form = "post_id=$postId" + (if (bolum.isNotEmpty()) "&bolum_id=$bolum" else "") + "&watchingtimetotal=0&bs=1"
+        log("UYE istek $form")
+        val host = good?.first ?: mainUrl
+        val body = try {
+            wvPost(host, "/ajax/uyekontrol/", form)
+        } catch (e: java.util.concurrent.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log("UYE hata ${e.message?.take(60)}")
+            null
+        }
+        if (body.isNullOrBlank()) {
+            log("UYE yanıt yok")
+            return emptyList()
+        }
+        val j = try { JSONObject(body) } catch (e: Exception) {
+            log("UYE JSON hata ${body.take(100)}")
+            return emptyList()
+        }
+        val out = LinkedHashMap<String, String>() // url -> etiket
+        fun addUrl(raw: String, label: String) {
+            val u = raw.trim().replace("&amp;", "&").replace("\\/", "/")
+            if (!u.startsWith("http")) return
+            if (skipHosts.containsMatchIn(u)) return
+            if (label.contains("fragman", true)) return
+            if (!out.containsKey(u)) out[u] = label.ifBlank { "Kaynak" }
+        }
+        fun addTabs(h: String) {
+            if (h.isBlank()) return
+            Jsoup.parse(h).select("a[data-video_url]").forEach { a ->
+                addUrl(a.attr("data-video_url"), a.text().replace(Regex("\\s+"), " ").trim())
+            }
+        }
+        fun addLink(h: String) {
+            if (h.isBlank()) return
+            if (h.trim().startsWith("http")) {
+                addUrl(h, "Kaynak")
+                return
+            }
+            Jsoup.parse(h).select("iframe[data-src], iframe[src]").forEach { f ->
+                addUrl(f.attr("data-src").ifBlank { f.attr("src") }, "Kaynak")
+            }
+        }
+        for (k in listOf("oynatici_sekmeler", "ti_video_tabs", "xpart_video_tabs")) addTabs(j.optString(k))
+        for (k in listOf("oynatici_link", "ti_video_link", "xpart_video_link")) addLink(j.optString(k))
+        out.forEach { log("UYE kaynak ${it.value} ${it.key.take(100)}") }
+        return out.map { it.value to it.key }.take(6)
+    }
 
     // Film sayfasını WebView'de çalıştırıp iframe'in gerçek gömme adresini (imdb_id + fm ile) yakalar.
     // Log analizi: sayfadaki "Altyazılı Close / Rapid" düğmelerinin data-video_url'si BOŞ; adres, düğmeye
