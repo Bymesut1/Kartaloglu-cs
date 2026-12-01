@@ -905,6 +905,7 @@ class Filmmakinesi : MainAPI() {
         // alınıyordu; site bu istekte farklı kaynak verebilir. Bu yüzden kaynaklar ayrıca sayfanın GERÇEK
         // gezinti (navigation) görünümünden de okunur ve o tercih edilir.
         var navParts: List<Pair<String, String>> = emptyList()
+        var navHtml: String? = null
         if (!isRateLimited()) {
             val nav = try {
                 wvHtml(data, "$mainUrl/")
@@ -913,7 +914,10 @@ class Filmmakinesi : MainAPI() {
             } catch (e: Exception) {
                 null
             }
-            if (!nav.isNullOrBlank()) navParts = extractParts(Jsoup.parse(nav), nav)
+            if (!nav.isNullOrBlank()) {
+                navHtml = nav
+                navParts = extractParts(Jsoup.parse(nav), nav)
+            }
         }
         log("sayfa ${res.code} len=${res.text.length} xhrKaynak=${xhrParts.size} navKaynak=${navParts.size}")
         xhrParts.forEach { log("XHR kaynak ${it.first} ${it.second.take(80)}") }
@@ -921,7 +925,33 @@ class Filmmakinesi : MainAPI() {
         if (navParts.isNotEmpty() && navParts.map { it.second }.toSet() != xhrParts.map { it.second }.toSet()) {
             log("KAYNAK FARKI: gezinti görünümü kullanılıyor")
         }
-        val parts = if (navParts.isNotEmpty()) navParts else xhrParts
+        var parts0 = if (navParts.isNotEmpty()) navParts else xhrParts
+        // Tarayıcı kaydı (DevTools): gerçek gömme adresi film sayfasının JS'i tarafından kurulur ve
+        //   .../video/embed/<id>/?imdb_id=tt...&fm=<belirteç>
+        // biçimindedir. imdb_id/fm olmadan açılan embed başka bir film (sahte yayın) döndürüyordu.
+        // Bu yüzden sayfa WebView'de çalıştırılır ve iframe'in gerçek adresi yakalanır.
+        val needWv = parts0.isEmpty() || parts0.any { embedBare(it.second) }
+        if (needWv) {
+            val all = res.text + (navHtml ?: "")
+            val kinds = ArrayList<String>()
+            kinds.add("close")
+            if (Regex("rapid", IC).containsMatchIn(all)) kinds.add("rapid")
+            val got = kinds.amap { k ->
+                val u = try {
+                    wvEmbedUrl(data, k)
+                } catch (e: java.util.concurrent.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log("WVE $k hata ${e.message?.take(60)}")
+                    null
+                }
+                k to u
+            }.filter { it.second != null }
+            if (got.isNotEmpty()) {
+                parts0 = got.map { (if (it.first == "close") "DUAL Close" else "DUAL Rapid") to it.second!! }
+            }
+        }
+        val parts = parts0
         if (parts.isEmpty()) return false
         // Film adresindeki yıl (ör. ...-2026/): yayın dosya adındaki yıl bundan çok farklıysa başka film demektir
         val pageYear: Int? = if (data.contains("/film/"))
@@ -968,6 +998,42 @@ class Filmmakinesi : MainAPI() {
             Unit
         }
         return seenUrl.isNotEmpty() || gotExt.get()
+    }
+
+    // closeload / rapid gömme adresi mi, ve fm belirteci olmadan (çıplak) mı?
+    private fun embedBare(u: String): Boolean =
+        Regex("closeload|rapid", IC).containsMatchIn(u) && !u.contains("fm=")
+
+    // Film sayfasını WebView'de çalıştırıp iframe'in gerçek gömme adresini (imdb_id + fm ile) yakalar.
+    // kind=rapid ise önce "Rapid" düğmesine tıklanır.
+    private suspend fun wvEmbedUrl(pageUrl: String, kind: String): String? {
+        val re = if (kind == "rapid") Regex("""rapid[^/]*/embed-[a-z0-9]{6,}""", IC)
+        else Regex("""closeload[^/]*/video/embed/[A-Za-z0-9_-]{6,}""", IC)
+        val pat = if (kind == "rapid") "rapid" else "close"
+        val clickAt = if (kind == "rapid") 3 else 10
+        val script = "(function(){try{" +
+            "if(!document.body||document.title.toLowerCase().indexOf('moment')>=0){return '';}" +
+            "window.__fmN=(window.__fmN||0)+1;" +
+            "if(window.__fmN>=" + clickAt + "&&!window.__fmC){" +
+            "var els=document.querySelectorAll('a,button,li,div,span,label');" +
+            "for(var i=0;i<els.length;i++){var e=els[i];var tx=(e.innerText||'').trim();" +
+            "if(tx.length>0&&tx.length<40&&/" + pat + "/i.test(tx)&&e.children.length<3){window.__fmC=1;e.click();break;}}}" +
+            "}catch(e){}return '';})();"
+        val resp = app.get(
+            pageUrl,
+            headers = mapOf("X-Requested-With" to ""),
+            interceptor = WebViewResolver(
+                re,
+                useOkhttp = false,
+                script = script,
+                scriptCallback = { },
+                timeout = 30_000L
+            ),
+            timeout = 45L
+        )
+        val u = resp.url
+        log("WVE $kind ${u.take(140)}")
+        return if (u != pageUrl && re.containsMatchIn(u)) u else null
     }
 
     // Yayın dosya adı ".../hls/<ad>-<yıl>-<kalite>...-<id>.mp4/..." biçiminde; yıl, film adresindeki yıldan >1 farklıysa yanlış film
@@ -1212,10 +1278,6 @@ class Filmmakinesi : MainAPI() {
             log("EM hata $label ${e.message?.take(60)}")
             null
         }
-        if (er == null && hardBlocked(embed)) {
-            log("$label sert Cloudflare engeli (IP), WebView denenmiyor")
-            return null
-        }
         if (er != null) {
             base = er.base
             val cands = er.urls
@@ -1259,6 +1321,7 @@ class Filmmakinesi : MainAPI() {
         }
         if (wvf != null) return wvf
 
+        if (hardBlocked(embed)) return unverified
         val wv = try {
             webViewFind(embed, pageUrl, base, label)
         } catch (e: java.util.concurrent.CancellationException) {
@@ -1329,7 +1392,7 @@ class Filmmakinesi : MainAPI() {
                 return out
             }
             val embedRe = Regex("""https?://[^\s"'<>\\]+""")
-            val keyRe = Regex("""closeload|rapid|/video/embed/[A-Za-z0-9_-]{6,}|/embed-[a-z0-9]{6,}""", IC)
+            val keyRe = Regex("""/video/embed/[A-Za-z0-9_-]{6,}|/embed-[a-z0-9]{6,}""", IC)
             fun scan(text: String, label: String) {
                 for (vv in variants(text)) {
                     val norm = vv.replace("\\/", "/").replace("\\u002F", "/").replace("\\u0026", "&")
@@ -1383,6 +1446,14 @@ class Filmmakinesi : MainAPI() {
                     n++
                     log("DIAG metin <${el.tagName()}> '${t}' " + el.attributes().joinToString(" ") { "${it.key}=${it.value.take(60)}" }.take(240))
                 }
+            }
+            n = 0
+            for (m in Regex("closeload|rapid", IC).findAll(html)) {
+                if (n >= 10) break
+                n++
+                val a = (m.range.first - 160).coerceAtLeast(0)
+                val b = (m.range.last + 160).coerceAtMost(html.length)
+                log("DIAG baglam[$n] " + html.substring(a, b).replace(Regex("\\s+"), " "))
             }
             n = 0
             for (sc in doc.select("script")) {
@@ -1618,8 +1689,8 @@ try{Object.defineProperty(HTMLMediaElement.prototype,'src',{set:function(v){wind
         val origin = originOf(finalUrl)
         val h = LinkedHashMap<String, String>()
         h["User-Agent"] = hdr["User-Agent"] ?: uaSiteMobile
-        h["Accept"] = "*/*"
-        h["Accept-Language"] = "tr-TR,tr;q=0.9,en;q=0.7"
+        h["Accept"] = "text/plain, */*; q=0.01"
+        h["Accept-Language"] = "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7"
         h["Origin"] = origin
         h["Referer"] = finalUrl
         h["X-Requested-With"] = "XMLHttpRequest"
@@ -1632,11 +1703,21 @@ try{Object.defineProperty(HTMLMediaElement.prototype,'src',{set:function(v){wind
         // Gerçek tarayıcıda sayfa yüklenip betikler çalıştıktan sonra istek gider; anında gelen istek bot sayılabilir
         Thread.sleep(900)
         log("CLOSE çerez=${cookies.keys.joinToString(",")} n=${n.take(8)}")
+        // WebView'deki (Cloudflare doğrulaması dahil) çerezler + embed isteğinden gelen oturum çerezi
+        val ck = LinkedHashMap<String, String>()
+        try {
+            android.webkit.CookieManager.getInstance().getCookie(origin)?.split(";")?.forEach {
+                val i = it.indexOf('=')
+                if (i > 0) ck[it.substring(0, i).trim()] = it.substring(i + 1).trim()
+            }
+        } catch (_: Throwable) {
+        }
+        ck.putAll(cookies)
         val resp = try {
             app.post(
                 origin + kn,
                 headers = h,
-                cookies = cookies,
+                cookies = ck,
                 data = mapOf("hash" to hash, "s" to "g", "n" to n, "j" to j, "p" to p, "d" to "1"),
                 timeout = 15L
             )
