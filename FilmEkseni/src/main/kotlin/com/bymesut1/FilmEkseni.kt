@@ -29,7 +29,7 @@ private fun dumpHints(html: String) {
 }
 
 class FilmEkseni : MainAPI() {
-    override var mainUrl = "https://filmekseni.vip"
+    override var mainUrl = "https://filmekseni.pro"
     override var name = "FilmEkseni"
     override var lang = "tr"
     override val hasMainPage = true
