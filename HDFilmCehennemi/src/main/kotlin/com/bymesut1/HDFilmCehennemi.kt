@@ -1619,6 +1619,29 @@ class HDFilmCehennemi : MainAPI() {
         return false
     }
 
+    // Rapid (hls2 urlset) adresi yalnızca düşük kaliteyi (_,l,.urlset) verebiliyor. Aynı adresin daha çok kalite
+    // içeren hâllerini (_,l,n,h,.urlset ...) dener; ana liste daha fazla çözünürlük gösteriyorsa onu kullanır.
+    private fun resScore(t: String): Int {
+        val hs = Regex("""RESOLUTION=\d+x(\d+)""").findAll(t).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
+        return if (hs.isEmpty()) 0 else hs.distinct().size * 100000 + (hs.maxOrNull() ?: 0)
+    }
+
+    private suspend fun betterVariant(u: String, v: Verified, base: String): Pair<String, Verified>? {
+        val m = Regex("""_,([^/,][^/]*?),\.urlset""", IC).find(u) ?: return null
+        val range = m.groups[1]?.range ?: return null
+        val have = m.groupValues[1]
+        val baseScore = resScore(v.text)
+        val combos = listOf("l,n,h", "l,h", "n,h", "l,n").filter { it != have }
+        val tried = combos.amap { c ->
+            val nu = u.substring(0, range.first) + c + u.substring(range.last + 1)
+            val nv = verifyUrl(nu, streamHeaderSets(base, nu))
+            log("VARYANT $c ok=${nv.ok} skor=${resScore(nv.text)} (mevcut=$baseScore) ${nu.take(110)}")
+            Triple(nu, nv, resScore(nv.text))
+        }
+        val best = tried.filter { it.second.ok && it.third > baseScore }.maxByOrNull { it.third } ?: return null
+        return Pair(best.first, best.second)
+    }
+
     private suspend fun verifyUrl(u: String, sets: List<Map<String, String>>): Verified {
         if (Regex("""\.mp4(\?|$)""", IC).containsMatchIn(u)) return Verified(true, sets[0])
         var firstOk: Verified? = null
@@ -1843,7 +1866,11 @@ class HDFilmCehennemi : MainAPI() {
                         .filterNot { yearBad(it) }
                         .sortedWith(compareBy<String>({ if (res.strict.contains(it)) 0 else 1 }, { rank(it) }))
                         .take(6)
-                    val verified: List<Pair<String, Verified>> = cands.amap { u -> Pair(u, verifyUrl(u, streamHeaderSets(res.base, u))) }
+                    val verified0: List<Pair<String, Verified>> = cands.amap { u -> Pair(u, verifyUrl(u, streamHeaderSets(res.base, u))) }
+                    // Rapid: daha çok kalite (ör. 1920x1040 + 888x480) içeren hâli varsa onu kullan
+                    val verified: List<Pair<String, Verified>> = verified0.map { pr ->
+                        if (!pr.second.ok) pr else (try { betterVariant(pr.first, pr.second, res.base) } catch (e: java.util.concurrent.CancellationException) { throw e } catch (e: Exception) { null }) ?: pr
+                    }
 
                     // Akışın içine gömülü (HLS) altyazı kanalları
                     verified.forEach { (mu, mv) ->
