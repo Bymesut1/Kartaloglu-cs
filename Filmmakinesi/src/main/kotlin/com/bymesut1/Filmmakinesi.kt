@@ -1019,18 +1019,20 @@ class Filmmakinesi : MainAPI() {
             "if(!document.body||document.title.toLowerCase().indexOf('moment')>=0){return '';}" +
             "var now=Date.now();w.__fmN=(w.__fmN||0)+1;" +
             "var ifr=[].slice.call(document.querySelectorAll('iframe')).map(function(f){return f.getAttribute('src')||f.getAttribute('data-src')||'';}).filter(function(x){return x;});" +
-            "var ready=(document.readyState==='complete'&&w.jQuery);" +
+            "var ready=(document.readyState==='complete'||(document.readyState==='interactive'&&w.__fmN>=6));" +
             "var clicked='';" +
             "if(ready&&(!w.__fmT||now-w.__fmT>2500)&&(w.__fmK||0)<8){" +
             "var re=/" + pat + "/i;var t=null;" +
             "var els=document.querySelectorAll('.video-parts a,.video-parts button,.video-parts li');" +
             "for(var i=0;i<els.length;i++){var tx=(els[i].innerText||els[i].textContent||'').trim();if(tx.length<40&&re.test(tx)){t=els[i];break;}}" +
             "if(!t){els=document.querySelectorAll('a,button');for(var j=0;j<els.length;j++){var ty=(els[j].innerText||'').trim();if(ty.length>0&&ty.length<40&&re.test(ty)){t=els[j];break;}}}" +
-            "if(t){w.__fmT=now;w.__fmK=(w.__fmK||0)+1;clicked=(t.innerText||'').trim();try{t.click();}catch(e){}" +
+            "if(t){w.__fmT=now;w.__fmK=(w.__fmK||0)+1;clicked=(t.innerText||'').trim();" +
+            "try{['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(n){t.dispatchEvent(new MouseEvent(n,{bubbles:true,cancelable:true,view:w}));});}catch(e){}try{t.click();}catch(e){}" +
             "if(w.__fmK>=2){var pa=document.querySelector('.player--area,#player-section');if(pa){try{pa.click();}catch(e){}}}}" +
             "}" +
             "if(w.__fmN%7===1||ifr.length||clicked){var vp=document.querySelector('.video-parts');" +
-            "return JSON.stringify({n:w.__fmN,jq:!!w.jQuery,rs:document.readyState,k:w.__fmK||0,c:clicked,ifr:ifr,vp:vp?vp.outerHTML.slice(0,500):''});}" +
+            "var sc=[].slice.call(document.scripts).map(function(x){return (x.src||'').split('/').pop().slice(0,24);}).filter(function(x){return x;}).join(',');" +
+            "return JSON.stringify({n:w.__fmN,jq:!!w.jQuery,dl:typeof w.$,rs:document.readyState,k:w.__fmK||0,c:clicked,ifr:ifr,sc:sc.slice(0,300),vp:vp?vp.outerHTML.slice(0,300):''});}" +
             "}catch(e){return 'ERR '+e;}return '';})();"
         var logged = 0
         val resp = app.get(
