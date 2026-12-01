@@ -986,10 +986,28 @@ class Filmmakinesi : MainAPI() {
                 log("E $label ${embed.take(80)}")
                 val found = findStream(embed, data, label)
                 if (!(found != null && wrongFilm(found.url, pageYear))) {
-                    subCache[embed]?.forEach { (lang, su) ->
+                    val subs = subCache[embed].orEmpty()
+                    // Oynatıcı altyazıyı kendi isteğiyle çeker: Referer / Origin / UA olmadan site (Cloudflare) boş ya da 403 döner,
+                    // altyazı menüde görünür ama ekrana hiç düşmez. Bu yüzden her altyazıya gömme sayfasının başlıkları verilir.
+                    val sh = subHeaders(embed)
+                    subs.forEach { (lang, su) ->
                         if (seenSub.add(su)) {
                             log("ALTYAZI $label $lang ${su.take(90)}")
-                            subtitleCallback(SubtitleFile(lang, su))
+                            subtitleCallback(SubtitleFile(lang, su, sh))
+                        }
+                    }
+                    // Teşhis: bir altyazıyı aynı başlıklarla gerçekten indirip sonucu logla
+                    val probe = subs.firstOrNull { it.first.contains("türk", true) || it.first.contains("turk", true) } ?: subs.firstOrNull()
+                    if (probe != null) {
+                        try {
+                            val r = kotlinx.coroutines.withTimeoutOrNull(7_000L) { app.get(probe.second, headers = sh, timeout = 6L) }
+                            val body = r?.text.orEmpty()
+                            log("ALTYAZI SINAMA $label ${probe.first} kod=${r?.code} len=${body.length} ilk=" +
+                                body.take(50).replace(Regex("\\s+"), " "))
+                        } catch (e: java.util.concurrent.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            log("ALTYAZI SINAMA $label hata ${e.message?.take(80)}")
                         }
                     }
                 }
@@ -2352,6 +2370,14 @@ try{Object.defineProperty(HTMLMediaElement.prototype,'src',{set:function(v){wind
     private val httpStart = Regex("https?://[A-Za-z0-9]")
 
     private fun originOf(u: String) = Regex("^https?://[^/]+").find(u)?.value ?: ""
+
+    private fun subHeaders(embed: String): Map<String, String> = mapOf(
+        "User-Agent" to androidUA,
+        "Referer" to embed,
+        "Origin" to originOf(embed),
+        "Accept" to "*/*",
+        "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.7"
+    )
 
     private fun isMp4(u: String) =
         Regex("\\.mp4(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(u)
