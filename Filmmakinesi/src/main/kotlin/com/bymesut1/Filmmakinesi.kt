@@ -993,16 +993,16 @@ class Filmmakinesi : MainAPI() {
                     subs.forEach { (lang, su) ->
                         if (seenSub.add(su)) {
                             log("ALTYAZI $label $lang ${su.take(90)}")
-                            subtitleCallback(SubtitleFile(lang, su, sh))
+                            subtitleCallback(newSubtitleFile(lang, su) { this.headers = sh })
                         }
                     }
                     // Teşhis: bir altyazıyı aynı başlıklarla gerçekten indirip sonucu logla
                     val probe = subs.firstOrNull { it.first.contains("türk", true) || it.first.contains("turk", true) } ?: subs.firstOrNull()
                     if (probe != null) {
                         try {
-                            val r = kotlinx.coroutines.withTimeoutOrNull(7_000L) { app.get(probe.second, headers = sh, timeout = 6L) }
-                            val body = r?.text.orEmpty()
-                            log("ALTYAZI SINAMA $label ${probe.first} kod=${r?.code} len=${body.length} ilk=" +
+                            val r = app.get(probe.second, headers = sh, timeout = 6L)
+                            val body = r.text
+                            log("ALTYAZI SINAMA $label ${probe.first} kod=${r.code} len=${body.length} ilk=" +
                                 body.take(50).replace(Regex("\\s+"), " "))
                         } catch (e: java.util.concurrent.CancellationException) {
                             throw e
