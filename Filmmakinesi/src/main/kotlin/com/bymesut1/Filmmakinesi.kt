@@ -976,6 +976,7 @@ class Filmmakinesi : MainAPI() {
             Regex("-((?:19|20)\\d{2})(?:/|$)").find(data)?.groupValues?.get(1)?.toIntOrNull() else null
 
         val seenUrl = Collections.synchronizedSet(HashSet<String>())
+        val seenSub = Collections.synchronizedSet(HashSet<String>())
         val gotExt = AtomicBoolean(false)
 
         parts.amap { part ->
@@ -984,6 +985,14 @@ class Filmmakinesi : MainAPI() {
             try {
                 log("E $label ${embed.take(80)}")
                 val found = findStream(embed, data, label)
+                if (!(found != null && wrongFilm(found.url, pageYear))) {
+                    subCache[embed]?.forEach { (lang, su) ->
+                        if (seenSub.add(su)) {
+                            log("ALTYAZI $label $lang ${su.take(90)}")
+                            subtitleCallback(SubtitleFile(lang, su))
+                        }
+                    }
+                }
                 if (found != null && wrongFilm(found.url, pageYear)) {
                     log("$label ATLANDI: yayın başka bir filme ait ${found.url.take(110)}")
                 } else if (found != null) {
@@ -1715,6 +1724,50 @@ class Filmmakinesi : MainAPI() {
 
     private data class Embed(val urls: List<String>, val strict: Set<String>, val base: String, val direct: Boolean = false)
 
+    // ---------------- Altyazılar (Close / Rapid) ----------------
+    // Gömme sayfasından / Close /kn/ yanıtından / jwplayer ayarından bulunan altyazılar: embed adresi -> (dil, adres)
+    private val subCache = java.util.concurrent.ConcurrentHashMap<String, List<Pair<String, String>>>()
+    private val closeSubs = java.util.concurrent.ConcurrentHashMap<String, List<Pair<String, String>>>()
+
+    private fun subLang(label: String, url: String): String {
+        val t = (label + " " + url.substringAfterLast('/')).lowercase()
+        return when {
+            label.isNotBlank() && !Regex("^(?:altyaz[ıi]|subtitles?|captions?|track\\s*\\d*)$", IC).matches(label.trim()) -> label.trim()
+            Regex("(?:^|[^a-z])(tr|tur|turkish|türkçe|turkce)(?:[^a-z]|$)").containsMatchIn(t) -> "Türkçe"
+            Regex("(?:^|[^a-z])(en|eng|english|ingilizce)(?:[^a-z]|$)").containsMatchIn(t) -> "English"
+            else -> "Altyazı"
+        }
+    }
+
+    private fun extractSubs(texts: List<String>, base: String): List<Pair<String, String>> {
+        val out = LinkedHashMap<String, String>() // url -> dil
+        fun add(raw: String, label: String) {
+            var u = raw.trim().replace("\\/", "/").replace("&amp;", "&").replace("\\u0026", "&")
+            if (u.startsWith("//")) u = "https:$u"
+            else if (u.startsWith("/")) u = originOf(base) + u
+            if (!u.startsWith("http", true)) return
+            if (!Regex("\\.(?:vtt|srt)(?:\\?|#|$)", IC).containsMatchIn(u)) return
+            if (!out.containsKey(u)) out[u] = subLang(label, u)
+        }
+        val fileFirst = Regex("""["']?file["']?\s*:\s*["']([^"']+?\.(?:vtt|srt)[^"']*)["'][^{}]*?["']?label["']?\s*:\s*["']([^"']*)["']""", IC)
+        val labelFirst = Regex("""["']?label["']?\s*:\s*["']([^"']*)["'][^{}]*?["']?file["']?\s*:\s*["']([^"']+?\.(?:vtt|srt)[^"']*)["']""", IC)
+        val trackTag = Regex("""<track\b[^>]*>""", IC)
+        val plain = Regex("""(?:https?:)?//[^\s"'<>\\)]+?\.(?:vtt|srt)(?:\?[^\s"'<>\\)]*)?""", IC)
+        for (t0 in texts) {
+            val t = t0.replace("\\/", "/").replace("\\u0026", "&")
+            fileFirst.findAll(t).forEach { add(it.groupValues[1], it.groupValues[2]) }
+            labelFirst.findAll(t).forEach { add(it.groupValues[2], it.groupValues[1]) }
+            trackTag.findAll(t).forEach { tg ->
+                val src = Regex("""src=["']([^"']+)["']""", IC).find(tg.value)?.groupValues?.get(1)
+                val lb = Regex("""label=["']([^"']*)["']""", IC).find(tg.value)?.groupValues?.get(1)
+                    ?: Regex("""srclang=["']([^"']*)["']""", IC).find(tg.value)?.groupValues?.get(1).orEmpty()
+                if (src != null) add(src, lb)
+            }
+            plain.findAll(t).forEach { add(it.value, "") }
+        }
+        return out.map { it.value to it.key }
+    }
+
     private fun embedHeaders(ref: String): Map<String, String> = mapOf(
         "User-Agent" to androidUA,
         "Accept" to "text/html,application/xhtml+xml,*/*;q=0.8",
@@ -1847,7 +1900,7 @@ window.Hls.isSupported=function(){return true};window.Hls.Events={};
 try{Object.defineProperty(HTMLMediaElement.prototype,'src',{set:function(v){window.__u=v},get:function(){return ''}});}catch(e){}
 })();</script>"""
 
-    private fun jsStream(html: String, baseUrl: String, waitMs: Long = 9_000L): String? {
+    private fun jsStream(html: String, baseUrl: String, waitMs: Long = 9_000L, subsOut: MutableList<Pair<String, String>>? = null): String? {
         val ctx = appContext()
         if (ctx == null) {
             log("JS: context yok")
@@ -1910,6 +1963,7 @@ try{Object.defineProperty(HTMLMediaElement.prototype,'src',{set:function(v){wind
             } catch (e: Exception) {
             }
             log("JS sonuç: " + str.take(260))
+            if (subsOut != null) subsOut.addAll(extractSubs(listOf(str), baseUrl))
             val f = Regex("\"file\"\\s*:\\s*\"(https?:[^\"]+)\"").findAll(str)
                 .map { it.groupValues[1].replace("\\/", "/") }
                 .firstOrNull { !badExt.containsMatchIn(it) }
@@ -2098,6 +2152,8 @@ try{Object.defineProperty(HTMLMediaElement.prototype,'src',{set:function(v){wind
             return null
         }
         val dec = closeKnC(hex, n, p)
+        log("CLOSE ek satırlar: " + dec.substringAfter('\n', "").take(200).replace(Regex("\\s+"), " "))
+        closeSubs[finalUrl] = extractSubs(listOf(dec), finalUrl)
         val a = dec.substringBefore('\n').trim()
         if (!a.startsWith("http", true)) {
             log("CLOSE çözüm geçersiz: " + a.take(60))
@@ -2181,29 +2237,47 @@ try{Object.defineProperty(HTMLMediaElement.prototype,'src',{set:function(v){wind
                 log("EM WV ile alındı len=${html.length} ${embedUrl.take(60)}")
             }
 
+            val blobsAll = FmDecoder.collectBlobs(html)
+            val pageSubs = extractSubs(blobsAll + html, finalUrl)
+            if (pageSubs.isNotEmpty()) {
+                subCache[embedUrl] = pageSubs
+                log("ALTYAZI sayfada ${pageSubs.size} adet")
+            }
             // Log analizi: Rapid sayfasındaki asıl adres her yüklemede değişen (rastgele isimli, tuzlu, karıştırmalı) bir JS ile
             // çözülüyor; Close sayfasındaki sabit görünen master.txt ise sahte (404). Bu betikleri gerçek bir WebView'de çalıştırıp
             // jwplayer.setup'a verilen ayarı yakalıyoruz.
             // Close: yayın adresi /kn/ isteğiyle alınır (WebView gerekmez, ~1 sn)
             if (html.contains("/kn/") && html.contains("knKur")) {
                 val cu = try {
-                    closeSolve(html, finalUrl, FmDecoder.collectBlobs(html), hUsed, r?.cookies ?: emptyMap())
+                    closeSolve(html, finalUrl, blobsAll, hUsed, r?.cookies ?: emptyMap())
                 } catch (e: java.util.concurrent.CancellationException) {
                     throw e
                 } catch (e: Throwable) {
                     log("CLOSE hata ${e.javaClass.simpleName} ${e.message?.take(60)}")
                     null
                 }
-                if (cu != null) return Embed(listOf(cu), setOf(cu), finalUrl, true)
+                if (cu != null) {
+                    val cs = closeSubs[finalUrl].orEmpty()
+                    if (cs.isNotEmpty()) {
+                        subCache[embedUrl] = (subCache[embedUrl].orEmpty() + cs).distinctBy { it.second }
+                        log("ALTYAZI Close /kn/ ${cs.size} adet")
+                    }
+                    return Embed(listOf(cu), setOf(cu), finalUrl, true)
+                }
             }
 
+            val jsSubs = ArrayList<Pair<String, String>>()
             val js = try {
-                jsStream(html, finalUrl)
+                jsStream(html, finalUrl, subsOut = jsSubs)
             } catch (e: java.util.concurrent.CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 log("JS hata ${e.javaClass.simpleName} ${e.message?.take(60)}")
                 null
+            }
+            if (jsSubs.isNotEmpty()) {
+                subCache[embedUrl] = (subCache[embedUrl].orEmpty() + jsSubs).distinctBy { it.second }
+                log("ALTYAZI jwplayer ayarında ${jsSubs.size} adet")
             }
             if (js != null) {
                 log("EM JS ile bulundu ${js.take(110)}")
@@ -2211,7 +2285,7 @@ try{Object.defineProperty(HTMLMediaElement.prototype,'src',{set:function(v){wind
             }
 
             // Yeni çözücü: p.a.c.k.e.r, atob, dc_xxx([...]), av("..."), iç içe base64
-            val blobs = FmDecoder.collectBlobs(html)
+            val blobs = blobsAll
             val c = FmDecoder.candFrom(blobs)
             val urls = LinkedHashSet<String>()
             val strict = LinkedHashSet<String>(c.strict)
