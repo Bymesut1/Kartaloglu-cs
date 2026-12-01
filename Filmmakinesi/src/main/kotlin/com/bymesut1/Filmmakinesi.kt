@@ -1948,7 +1948,7 @@ try{Object.defineProperty(HTMLMediaElement.prototype,'src',{set:function(v){wind
                 continue
             }
             log("EM $tag kod=${r.code} len=${r.text.length} ${u.take(50)}")
-            if (r.code == 200 && r.text.isNotBlank() && !Regex("cf\\.errors|challenge-platform", IC).containsMatchIn(r.text)) {
+            if (r.code == 200 && r.text.length > 3000 && !Regex("Sorry, you have been blocked|Attention Required|<title>Just a moment", IC).containsMatchIn(r.text)) {
                 return r to h
             }
         }
