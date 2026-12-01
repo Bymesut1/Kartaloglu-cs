@@ -1873,11 +1873,15 @@ try{Object.defineProperty(HTMLMediaElement.prototype,'src',{set:function(v){wind
         hdr: Map<String, String>,
         cookies: Map<String, String>
     ): String? {
-        val kn = Regex("""["'](/video/embed/[^"']+/kn/)["']""").find(html)?.groupValues?.get(1) ?: return null
+        // Close: "/video/embed/<id>/kn/"  |  Rapid: "/embed-<id>/kn/" (u="..." değişkeninde)
+        val kn = Regex("""["'](/[^"'\s]*/kn/)["']""").find(html)?.groupValues?.get(1) ?: return null
         val nj = Regex("""var\s+n\s*=\s*"([0-9a-fA-F]+)"\s*,\s*j\s*=\s*"([0-9a-fA-F]+)"""").find(html) ?: return null
         val n = nj.groupValues[1]
         val j = nj.groupValues[2]
-        val hash = Regex("""hash\s*:\s*"([0-9a-fA-F]+)"""").find(html)?.groupValues?.get(1) ?: return null
+        // Close: hash:"..."  |  Rapid: ...,h="..." (ajax data: {hash:h})
+        val hash = Regex("""hash\s*:\s*"([0-9a-fA-F]+)"""").find(html)?.groupValues?.get(1)
+            ?: Regex("""[,\s]h\s*=\s*"([0-9a-fA-F]{16,})"""").find(html)?.groupValues?.get(1)
+            ?: return null
         var k = "112775bdddff5b3d"
         for (b in blobs) {
             val m = Regex("""var\s+k\s*=\s*"([0-9a-zA-Z]+)"\s*;\s*function\s+f\s*\(""").find(b)
@@ -1942,7 +1946,9 @@ try{Object.defineProperty(HTMLMediaElement.prototype,'src',{set:function(v){wind
             return null
         }
         // Betik (knKur) adresin sonuna ortam bit maskesini ekler: tarayıcıda 255
-        val full = if (Regex("[?&]o=\\d+").containsMatchIn(a)) a else a + (if (a.contains("?")) "&o=255" else "?o=255")
+        // o=255 yalnızca Close'ta eklenir; Rapid adresi (t=,s=,e=,f=,srv=,n=,p1=,p2=) olduğu gibi kullanılır
+        val full = if (!kn.startsWith("/video/embed/") || Regex("[?&]o=\\d+").containsMatchIn(a)) a
+        else a + (if (a.contains("?")) "&o=255" else "?o=255")
         log("CLOSE adres bulundu ${full.take(140)}")
         return full
     }
