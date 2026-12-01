@@ -906,7 +906,8 @@ class Filmmakinesi : MainAPI() {
         // gezinti (navigation) görünümünden de okunur ve o tercih edilir.
         var navParts: List<Pair<String, String>> = emptyList()
         var navHtml: String? = null
-        if (!isRateLimited()) {
+        val tryNav = false // gezinti görünümü de boş geldi (düğmelerde data-video_url boş); beklemeye değmez
+        if (tryNav && !isRateLimited()) {
             val nav = try {
                 wvHtml(data, "$mainUrl/")
             } catch (e: java.util.concurrent.CancellationException) {
@@ -1005,20 +1006,33 @@ class Filmmakinesi : MainAPI() {
         Regex("closeload|rapid", IC).containsMatchIn(u) && !u.contains("fm=")
 
     // Film sayfasını WebView'de çalıştırıp iframe'in gerçek gömme adresini (imdb_id + fm ile) yakalar.
-    // kind=rapid ise önce "Rapid" düğmesine tıklanır.
+    // Log analizi: sayfadaki "Altyazılı Close / Rapid" düğmelerinin data-video_url'si BOŞ; adres, düğmeye
+    // tıklanınca sayfa betiği (ucaGonder) tarafından çalışma anında alınıyor. Eski sürüm düğmeye, betikler
+    // (jQuery/app.js) daha yüklenmeden tıklayıp bir daha denemiyordu. Şimdi sayfa tamamen yüklenince
+    // (document.readyState=complete + jQuery) tıklanır ve iframe görünene kadar birkaç kez tekrarlanır.
     private suspend fun wvEmbedUrl(pageUrl: String, kind: String): String? {
         val re = if (kind == "rapid") Regex("""rapid[^/]*/embed-[a-z0-9]{6,}""", IC)
         else Regex("""closeload[^/]*/video/embed/[A-Za-z0-9_-]{6,}""", IC)
-        val pat = if (kind == "rapid") "rapid" else "close"
-        val clickAt = if (kind == "rapid") 3 else 10
+        val pat = if (kind == "rapid") "\\brapid\\b" else "\\bclose\\b"
         val script = "(function(){try{" +
+            "var w=window;" +
             "if(!document.body||document.title.toLowerCase().indexOf('moment')>=0){return '';}" +
-            "window.__fmN=(window.__fmN||0)+1;" +
-            "if(window.__fmN>=" + clickAt + "&&!window.__fmC){" +
-            "var els=document.querySelectorAll('a,button,li,div,span,label');" +
-            "for(var i=0;i<els.length;i++){var e=els[i];var tx=(e.innerText||'').trim();" +
-            "if(tx.length>0&&tx.length<40&&/" + pat + "/i.test(tx)&&e.children.length<3){window.__fmC=1;e.click();break;}}}" +
-            "}catch(e){}return '';})();"
+            "var now=Date.now();w.__fmN=(w.__fmN||0)+1;" +
+            "var ifr=[].slice.call(document.querySelectorAll('iframe')).map(function(f){return f.getAttribute('src')||f.getAttribute('data-src')||'';}).filter(function(x){return x;});" +
+            "var ready=(document.readyState==='complete'&&w.jQuery);" +
+            "var clicked='';" +
+            "if(ready&&(!w.__fmT||now-w.__fmT>2500)&&(w.__fmK||0)<8){" +
+            "var re=/" + pat + "/i;var t=null;" +
+            "var els=document.querySelectorAll('.video-parts a,.video-parts button,.video-parts li');" +
+            "for(var i=0;i<els.length;i++){var tx=(els[i].innerText||els[i].textContent||'').trim();if(tx.length<40&&re.test(tx)){t=els[i];break;}}" +
+            "if(!t){els=document.querySelectorAll('a,button');for(var j=0;j<els.length;j++){var ty=(els[j].innerText||'').trim();if(ty.length>0&&ty.length<40&&re.test(ty)){t=els[j];break;}}}" +
+            "if(t){w.__fmT=now;w.__fmK=(w.__fmK||0)+1;clicked=(t.innerText||'').trim();try{t.click();}catch(e){}" +
+            "if(w.__fmK>=2){var pa=document.querySelector('.player--area,#player-section');if(pa){try{pa.click();}catch(e){}}}}" +
+            "}" +
+            "if(w.__fmN%7===1||ifr.length||clicked){var vp=document.querySelector('.video-parts');" +
+            "return JSON.stringify({n:w.__fmN,jq:!!w.jQuery,rs:document.readyState,k:w.__fmK||0,c:clicked,ifr:ifr,vp:vp?vp.outerHTML.slice(0,500):''});}" +
+            "}catch(e){return 'ERR '+e;}return '';})();"
+        var logged = 0
         val resp = app.get(
             pageUrl,
             headers = mapOf("X-Requested-With" to ""),
@@ -1026,8 +1040,13 @@ class Filmmakinesi : MainAPI() {
                 re,
                 useOkhttp = false,
                 script = script,
-                scriptCallback = { },
-                timeout = 30_000L
+                scriptCallback = { v ->
+                    if (v != null && v != "null" && v.length > 4 && logged < 12) {
+                        logged++
+                        log("WVE cb $kind " + v.take(900))
+                    }
+                },
+                timeout = 28_000L
             ),
             timeout = 45L
         )
@@ -1446,6 +1465,18 @@ class Filmmakinesi : MainAPI() {
                     n++
                     log("DIAG metin <${el.tagName()}> '${t}' " + el.attributes().joinToString(" ") { "${it.key}=${it.value.take(60)}" }.take(240))
                 }
+            }
+            for (sc in doc.select("script")) {
+                val d = sc.data()
+                if (!d.contains("ucaGonder")) continue
+                var i = 0
+                var c = 0
+                while (i < d.length && c < 7) {
+                    log("DIAG uca[$c] " + d.substring(i, (i + 900).coerceAtMost(d.length)).replace(Regex("\\s+"), " "))
+                    i += 900
+                    c++
+                }
+                break
             }
             n = 0
             for (m in Regex("closeload|rapid", IC).findAll(html)) {
