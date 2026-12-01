@@ -932,18 +932,23 @@ class Filmmakinesi : MainAPI() {
         // biçimindedir. imdb_id/fm olmadan açılan embed başka bir film (sahte yayın) döndürüyordu.
         // Bu yüzden sayfa WebView'de çalıştırılır ve iframe'in gerçek adresi yakalanır.
         // Önce site API'si: /ajax/uyekontrol/ (jQuery/WebView gerekmez)
-        if (parts0.isEmpty() || parts0.any { embedBare(it.second) }) {
-            val api = try {
-                uyeKontrolParts(res.text)
-            } catch (e: java.util.concurrent.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                log("UYE istisna ${e.message?.take(60)}")
-                emptyList()
-            }
-            if (api.isNotEmpty()) parts0 = api
+        // Close / Rapid artık HER ZAMAN önce buradan alınır. Sayfadan çıkan (çoğu zaman fm belirteci olmayan) adresler
+        // yalnızca bu istek hiç kaynak getirmezse kullanılır; eski WebView yolu (DUAL Close) son yedektir.
+        var fromApi = false
+        val api = try {
+            uyeKontrolParts(res.text)
+        } catch (e: java.util.concurrent.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log("UYE istisna ${e.message?.take(60)}")
+            emptyList()
         }
-        val needWv = parts0.isEmpty() || parts0.any { embedBare(it.second) }
+        if (api.isNotEmpty()) {
+            parts0 = api
+            fromApi = true
+        }
+        val needWv = !fromApi && (parts0.isEmpty() || parts0.any { embedBare(it.second) })
+        log("KAYNAK YOLU: " + (if (fromApi) "uyekontrol" else if (needWv) "eski WebView yedeği" else "sayfa"))
         if (needWv) {
             val all = res.text + (navHtml ?: "")
             val kinds = ArrayList<String>()
@@ -1121,6 +1126,9 @@ class Filmmakinesi : MainAPI() {
         if (!Regex("^\\d+$").matches(postId)) {
             postId = Regex("""var\s+POST\s*=\s*(\d+)""").find(html)?.groupValues?.get(1)
                 ?: Regex("""data-post_id\s*=\s*["'](\d+)["']""").find(html)?.groupValues?.get(1)
+                ?: Regex("""rel=["']shortlink["'][^>]*href=["'][^"']*[?&]p=(\d+)""", IC).find(html)?.groupValues?.get(1)
+                ?: Regex("""post_id["']?\s*[:=]\s*["']?(\d+)""", IC).find(html)?.groupValues?.get(1)
+                ?: Regex("""\bpostid-(\d+)""").find(html)?.groupValues?.get(1)
                 ?: ""
         }
         if (postId.isBlank()) {
@@ -1154,7 +1162,14 @@ class Filmmakinesi : MainAPI() {
             if (!u.startsWith("http")) return
             if (skipHosts.containsMatchIn(u)) return
             if (label.contains("fragman", true)) return
-            if (!out.containsKey(u)) out[u] = label.ifBlank { "Kaynak" }
+            val lb = label.ifBlank { "Kaynak" }.let { l ->
+                if (l == "Kaynak") when {
+                    u.contains("closeload", true) -> "Close"
+                    u.contains("rapid", true) -> "Rapid"
+                    else -> l
+                } else l
+            }
+            if (!out.containsKey(u)) out[u] = lb
         }
         fun addTabs(h: String) {
             if (h.isBlank()) return
@@ -1174,7 +1189,22 @@ class Filmmakinesi : MainAPI() {
         }
         for (k in listOf("oynatici_sekmeler", "ti_video_tabs", "xpart_video_tabs")) addTabs(j.optString(k))
         for (k in listOf("oynatici_link", "ti_video_link", "xpart_video_link")) addLink(j.optString(k))
-        out.forEach { log("UYE kaynak ${it.value} ${it.key.take(100)}") }
+        // Anahtar adları değişmiş olabilir: yanıtın tamamını gezip düğme / iframe / gömme adresi içeren her metni al
+        fun walk(o: Any?) {
+            when (o) {
+                is JSONObject -> o.keys().forEach { walk(o.opt(it)) }
+                is org.json.JSONArray -> for (i in 0 until o.length()) walk(o.opt(i))
+                is String -> when {
+                    o.contains("data-video_url") -> addTabs(o)
+                    o.contains("<iframe", true) -> addLink(o)
+                    o.trim().startsWith("http") && Regex("""/video/embed/|/embed-""", IC).containsMatchIn(o) -> addUrl(o, "")
+                }
+            }
+        }
+        walk(j)
+        log("UYE anahtarlar=" + j.keys().asSequence().toList().joinToString(","))
+        if (out.isEmpty()) log("UYE kaynak yok, gövde: " + body.take(300).replace(Regex("\\s+"), " "))
+        out.forEach { log("UYE kaynak ${it.value} ${it.key.take(100)}" + if (embedBare(it.key)) " (fm= yok)" else "") }
         return out.map { it.value to it.key }.take(6)
     }
 
