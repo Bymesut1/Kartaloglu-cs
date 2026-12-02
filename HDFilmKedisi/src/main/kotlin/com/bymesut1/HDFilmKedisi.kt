@@ -284,6 +284,10 @@ class HDFilmKedisi : MainAPI() {
         val doc = pageRes.document
         val rsc = rscText(doc)
 
+        // Tüm isteklerden gelen çerezler burada toplanır, oynatıcıya da verilir
+        val jar = LinkedHashMap<String, String>()
+        jar.putAll(pageRes.cookies)
+
         val slug = Regex("/(?:film|dizi)/([^/?#]+)").find(pageUrl)?.groupValues?.get(1).orEmpty()
         val epMatch = Regex("/sezon-(\\d+)/bolum-(\\d+)").find(pageUrl)
         val season = epMatch?.groupValues?.get(1)?.toIntOrNull()
@@ -308,7 +312,7 @@ class HDFilmKedisi : MainAPI() {
 
             var embedSrc: String? = null
             for (p in paths) {
-                embedSrc = tryPlay(p, src.id, pageUrl, pageRes.cookies, dbg)
+                embedSrc = tryPlay(p, src.id, pageUrl, jar, dbg)
                 if (embedSrc != null) break
             }
 
@@ -317,23 +321,26 @@ class HDFilmKedisi : MainAPI() {
                 val ids = listOf(seriesId, src.ownerId).filter { it > 0 }
                 for (t in discoverPlayTemplates(doc)) {
                     val p = fillTemplate(t, ids) ?: continue
-                    embedSrc = tryPlay(p, src.id, pageUrl, pageRes.cookies, dbg)
+                    embedSrc = tryPlay(p, src.id, pageUrl, jar, dbg)
                     if (embedSrc != null) break
                 }
             }
             if (embedSrc == null) continue
 
             // Embed sayfası -> masterUrl + altyazılar
+            val embedAbs = fixUrl(embedSrc)
             val embedRes = try {
                 app.get(
-                    fixUrl(embedSrc),
+                    embedAbs,
                     headers = siteHeaders + mapOf("Referer" to pageUrl),
-                    cookies = pageRes.cookies
+                    cookies = jar.toMap()
                 )
             } catch (e: Exception) {
                 dbg.append("[embed ERR ${e.message?.take(40)}] ")
                 continue
             }
+            jar.putAll(embedRes.cookies)
+
             val er = rscText(embedRes.document).ifBlank { embedRes.text.replace("\\\"", "\"") }
             val master = Regex("\"masterUrl\":\"([^\"]+)\"").find(er)?.groupValues?.get(1)
             val proxy = Regex("\"proxyMasterUrl\":\"([^\"]+)\"").find(er)?.groupValues?.get(1)
@@ -341,6 +348,15 @@ class HDFilmKedisi : MainAPI() {
                 dbg.append("[no masterUrl] ")
                 continue
             }
+
+            val cookieHeader = jar.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            val linkHeaders = mutableMapOf(
+                "Referer" to embedAbs,
+                "Origin" to mainUrl,
+                "User-Agent" to UA
+            )
+            if (cookieHeader.isNotBlank()) linkHeaders["Cookie"] = cookieHeader
+            dbg.append("[cookies=${jar.keys.joinToString(",")}] ")
 
             Regex("\"file\":\"([^\"]+)\",\"kind\":\"captions\",\"label\":\"([^\"]+)\"")
                 .findAll(er).forEach { m ->
@@ -351,22 +367,17 @@ class HDFilmKedisi : MainAPI() {
                     }
                     subtitleCallback(
                         newSubtitleFile(label, fixUrl(m.groupValues[1])) {
-                            this.headers = mapOf("Referer" to "$mainUrl/")
+                            this.headers = linkHeaders
                         }
                     )
                 }
 
             val quality = getQualityFromName(src.quality)
-            val linkHeaders = mapOf(
-                "Referer" to "$mainUrl/",
-                "Origin" to mainUrl,
-                "User-Agent" to UA
-            )
 
             // Master doğrudan verilir (ses TR/EN ayrı grup, bölersek ses kaybolur)
             callback(
                 newExtractorLink(name, "$name ${src.label}", fixUrl(master), ExtractorLinkType.M3U8) {
-                    this.referer = "$mainUrl/"
+                    this.referer = embedAbs
                     this.quality = quality
                     this.headers = linkHeaders
                 }
@@ -376,7 +387,7 @@ class HDFilmKedisi : MainAPI() {
             if (proxy != null && proxy != master) {
                 callback(
                     newExtractorLink(name, "$name ${src.label} (Proxy)", fixUrl(proxy), ExtractorLinkType.M3U8) {
-                        this.referer = "$mainUrl/"
+                        this.referer = embedAbs
                         this.quality = quality
                         this.headers = linkHeaders
                     }
@@ -398,7 +409,7 @@ class HDFilmKedisi : MainAPI() {
         path: String,
         sourceId: String,
         pageUrl: String,
-        cookies: Map<String, String>,
+        jar: MutableMap<String, String>,
         dbg: StringBuilder
     ): String? {
         return try {
@@ -409,9 +420,10 @@ class HDFilmKedisi : MainAPI() {
                     "Referer" to pageUrl,
                     "Accept" to "application/json"
                 ),
-                cookies = cookies,
+                cookies = jar.toMap(),
                 json = mapOf("sourceId" to sourceId)
             )
+            jar.putAll(r.cookies)
             dbg.append("[$path ${r.code}] ")
             val j = JSONObject(r.text)
             if (j.optBoolean("ok")) j.optString("src").takeIf { it.isNotBlank() } else null
