@@ -19,6 +19,10 @@ import java.util.concurrent.ConcurrentHashMap
  *  - RapidVid (av('..') çözücü, packed açıcı, brute çözücü, mobil/masaüstü UA denemesi)
  *  - Vidmoly (vidmoly.biz yedeği), Ok.ru (hls + mp4 kaliteleri), bilinmeyen kaynaklar (RapidVid yöntemi)
  * Hiçbir kaynak/akış elenmez; sıra sayfadaki sıradır.
+ *
+ * v2: - Aday akış adresleri oynatıcıya verilmeden önce denenir (#EXTM3U/video doğrulaması);
+ *       site ana sayfası vb. yanlış adresler elenir (ERROR_CODE_PARSING_MANIFEST_MALFORMED 3002 çözümü).
+ *     - RapidVid/Vidmoly sayfalarındaki JW Player altyazıları (.vtt/.srt) bulunup eklenir.
  */
 class FullHDFilmizlesene : MainAPI() {
     override var mainUrl = "https://www.fullhdfilmizlesene.now"
@@ -314,7 +318,50 @@ class FullHDFilmizlesene : MainAPI() {
 
     private val bruteCandRe = Regex("""[\x22\x27]([A-Za-z0-9+/=_\-]{30,6000})[\x22\x27]""")
 
-    private fun bruteFindStream(texts: List<String>): Found? {
+    private fun guessType(u: String): String = if (mp4EndRe.containsMatchIn(u)) "mp4" else "hls"
+
+    private fun fixAbs(u: String, origin: String): String = when {
+        u.startsWith("//") -> "https:$u"
+        u.startsWith("/") -> origin + u
+        else -> u
+    }
+
+    // Gerçek bir akış adresi gibi görünmeyenleri (site ana sayfası, kütüphane, analitik...) eler.
+    // Hatalı "Source error / MANIFEST_MALFORMED (3002)" çoğunlukla buradan geliyordu:
+    // çözücü yanlışlıkla "https://www.fullhdfilmizlesene.now" gibi bir adresi akış sanıyordu.
+    private val badHostRe = Regex(
+        """(?i)(jwplayer|jwpcdn|jwpsrv|cloudflare|cdn-cgi|google|gstatic|w3\.org|schema\.org|facebook|twitter|youtube|ytimg|disqus|histats)"""
+    )
+
+    private fun goodUrl(u: String): Boolean {
+        if (!httpStartRe.containsMatchIn(u)) return false
+        val org = originOf(u)
+        val host = org.substringAfter("://")
+        val path = u.removePrefix(org).substringBefore("?").substringBefore("#")
+        if (path.length <= 1) return false
+        if (host.contains("fullhdfilmizlesene")) return false
+        if (host.startsWith("subs.")) return false
+        if (badHostRe.containsMatchIn(host)) return false
+        if (badExt.containsMatchIn(u)) return false
+        return true
+    }
+
+    // Metindeki TÜM olası akış adreslerini (sıralı) döndürür
+    private fun allStreams(text0: String): List<Found> {
+        val text = hexUnescape(text0).replace("&amp;", "&")
+        val urls = urlRe.findAll(text).map { it.value }.toList()
+        val res = ArrayList<Found>()
+        val m3 = urls.filter { m3u8Re.containsMatchIn(it) && !badExt.containsMatchIn(it) }
+        for (u in m3) if (masterRe.containsMatchIn(u)) res.add(Found(u, "hls"))
+        for (u in m3) res.add(Found(u, "hls"))
+        for (u in urls) if (cdnHost.containsMatchIn(u) && !badExt.containsMatchIn(u)) res.add(Found(u, "hls"))
+        val f = fileMp4Re.find(text)
+        if (f != null) res.add(Found(f.groupValues[1], "mp4"))
+        return res
+    }
+
+    private fun bruteAll(texts: List<String>): List<Found> {
+        val out = ArrayList<Found>()
         val cands = ArrayList<String>()
         for (t in texts) {
             for (m in bruteCandRe.findAll(t)) {
@@ -324,20 +371,17 @@ class FullHDFilmizlesene : MainAPI() {
         val top = cands.sortedByDescending { it.length }.take(8)
         for (cnd in top) {
             val dec = tryDecodeString(cnd)
-            if (dec.isNotEmpty()) {
-                val f = findStreamUrl(dec)
-                if (f != null) return f
-                val u = urlRe.find(dec)?.value
-                if (u != null && !badExt.containsMatchIn(u)) {
-                    return Found(u, if (Regex("""\.mp4""", RegexOption.IGNORE_CASE).containsMatchIn(u)) "mp4" else "hls")
-                }
-            }
+            if (dec.isEmpty()) continue
+            out.addAll(allStreams(dec))
+            for (u in urlRe.findAll(dec)) out.add(Found(u.value, guessType(u.value)))
         }
-        return null
+        return out
     }
 
     private val sourceTagRe =
         Regex("""<(?:source|video)[^>]*\ssrc=[\x22\x27](https?://[^\x22\x27]+)[\x22\x27]""", RegexOption.IGNORE_CASE)
+    private val iframeRe =
+        Regex("""<iframe[^>]*\ssrc=[\x22\x27]([^\x22\x27]+)[\x22\x27]""", RegexOption.IGNORE_CASE)
     private val avRe = Regex("""av\(\s*[\x27\x22]([^\x27\x22]+)[\x27\x22]\s*\)""")
     private val fileRe = Regex("""\x22?file\x22?\s*:\s*\x22([^\x22]+)\x22""")
     private val mp4Re = Regex("""\.mp4""", RegexOption.IGNORE_CASE)
@@ -345,55 +389,173 @@ class FullHDFilmizlesene : MainAPI() {
     private val httpStartRe = Regex("""^https?://""")
     private val httpOnlyRe = Regex("""^https?://\S+$""")
 
-    private fun extractRapid(html: String): Found? {
-        val texts = unpackAll(html)
-
-        // Düz <video><source src="..."> / <video src="..."> (uzantısız link de olabilir)
-        val sm = sourceTagRe.find(html)
-        if (sm != null && !badExt.containsMatchIn(sm.groupValues[1])) {
-            val u = decodeHtml(sm.groupValues[1])
-            return Found(u, if (mp4EndRe.containsMatchIn(sm.groupValues[1])) "mp4" else "hls")
+    // Aday akış adreslerini güçlüden zayıfa doğru toplar (hiçbiri doğrulanmış değildir)
+    private fun collectRapid(html: String, texts: List<String>, brute: Boolean): List<Found> {
+        val out = ArrayList<Found>()
+        fun add(f: Found?) {
+            if (f == null) return
+            val u = decodeHtml(f.url)
+            if (!goodUrl(u)) return
+            if (out.none { it.url == u }) out.add(f.copy(url = u))
         }
 
-        var found: Found? = null
+        for (sm in sourceTagRe.findAll(html)) {
+            val u = decodeHtml(sm.groupValues[1])
+            add(Found(u, guessType(u)))
+        }
         for (t in texts) {
-            val av = avRe.find(t)
-            if (av != null) {
+            for (av in avRe.findAll(t)) {
                 try {
                     val dd = decodeSecret(av.groupValues[1])
-                    found = findStreamUrl(dd)
-                        ?: if (httpOnlyRe.containsMatchIn(dd)) Found(dd, "hls") else null
+                    for (f in allStreams(dd)) add(f)
+                    if (httpOnlyRe.containsMatchIn(dd)) add(Found(dd, "hls"))
+                    for (u in urlRe.findAll(dd)) add(Found(u.value, guessType(u.value)))
                 } catch (e: Exception) {
                 }
             }
-            if (found != null) break
-
             for (m in fileRe.findAll(t)) {
                 val v = hexUnescape(m.groupValues[1])
-                if (httpStartRe.containsMatchIn(v) && !badExt.containsMatchIn(v)) {
-                    found = Found(v, if (mp4Re.containsMatchIn(v)) "mp4" else "hls")
-                    break
+                if (httpStartRe.containsMatchIn(v)) add(Found(v, guessType(v)))
+            }
+            for (f in allStreams(t)) add(f)
+        }
+        if (brute) {
+            try { for (f in bruteAll(texts)) add(f) } catch (e: Exception) { d("brute hata ${e.message}") }
+        }
+        return out
+    }
+
+    // Adayı gerçekten dener: 1 = geçerli akış, -1 = akış değil (HTML/JSON/resim), 0 = doğrulanamadı
+    private suspend fun probe(f: Found): Pair<Int, Found> {
+        if (f.type == "mp4") return 1 to f
+        var res: Pair<Int, Found> = 0 to f
+        try {
+            val h = (f.headers ?: emptyMap()) + mapOf("Range" to "bytes=0-2047", "Accept" to "*/*")
+            val r = app.get(f.url, headers = h, timeout = 15L)
+            if (r.code in 200..299) {
+                val ct = (r.headers["Content-Type"] ?: "").lowercase()
+                val body = r.text.trimStart('\uFEFF', ' ', '\n', '\r', '\t')
+                res = when {
+                    body.startsWith("#EXTM3U") -> 1 to f.copy(type = "hls")
+                    ct.contains("mpegurl") -> 1 to f.copy(type = "hls")
+                    body.startsWith("<") || body.startsWith("{") -> -1 to f
+                    ct.startsWith("image/") || ct.startsWith("text/") -> -1 to f
+                    ct.startsWith("video/") -> 1 to f.copy(type = "mp4")
+                    else -> 0 to f
                 }
             }
-            if (found != null) break
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
+        }
+        return res
+    }
 
-            found = findStreamUrl(t)
-            if (found != null) break
+    // ============================================================
+    //  Altyazılar (JW Player "tracks" / <track> / düz .vtt-.srt adresleri)
+    // ============================================================
+
+    private val trackObjRe = Regex("""\{[^{}]*?\.(?:vtt|srt)[^{}]*\}""", RegexOption.IGNORE_CASE)
+    private val trackFileRe = Regex(
+        """[\x22\x27]?(?:file|src|url)[\x22\x27]?\s*:\s*[\x22\x27]([^\x22\x27]+?\.(?:vtt|srt)[^\x22\x27]*)[\x22\x27]""",
+        RegexOption.IGNORE_CASE
+    )
+    private val trackLabelRe = Regex(
+        """[\x22\x27]?(?:label|srclang|language|lang)[\x22\x27]?\s*:\s*[\x22\x27]([^\x22\x27]*)[\x22\x27]""",
+        RegexOption.IGNORE_CASE
+    )
+    private val trackTagRe = Regex("""<track\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val tagSrcRe = Regex("""\ssrc=[\x22\x27]([^\x22\x27]+)[\x22\x27]""", RegexOption.IGNORE_CASE)
+    private val tagLabelRe = Regex("""\s(?:label|srclang)=[\x22\x27]([^\x22\x27]*)[\x22\x27]""", RegexOption.IGNORE_CASE)
+    private val subUrlRe = Regex("""https?://[^\s\x22\x27<>\\]+?\.(?:vtt|srt)(?:\?[^\s\x22\x27<>\\]*)?""", RegexOption.IGNORE_CASE)
+
+    private fun niceLang(l0: String): String {
+        val l = l0.trim()
+        if (l.isEmpty()) return ""
+        val lo = l.lowercase()
+        return when {
+            lo == "tr" || lo.startsWith("tr-") || lo.contains("türk") || lo.contains("turk") -> "Türkçe"
+            lo == "en" || lo.startsWith("en-") || lo.contains("ingiliz") || lo.contains("english") -> "English"
+            else -> l
         }
-        if (found == null) {
-            try { found = bruteFindStream(texts) } catch (e: Exception) { d("brute hata ${e.message}") }
+    }
+
+    // Etiketi olmayan altyazının dilini içeriğinden anlar (Türkçe karakter/sözcük sayımı)
+    private suspend fun sniffLang(u: String): String? {
+        val txt = getText(u, mapOf("User-Agent" to androidUa), 10L)
+        if (txt.length < 20) return null
+        val s = txt.take(6000)
+        val tr = Regex("[ığşİĞŞ]").findAll(s).count() +
+            Regex("""(?i)\b(bir|ve|bu|değil|için|ama|çok|ben|sen)\b""").findAll(s).count()
+        val en = Regex("""(?i)\b(the|you|and|is|that|what|with|this)\b""").findAll(s).count()
+        return if (tr > en) "Türkçe" else if (en > 0) "English" else null
+    }
+
+    private suspend fun emitSubs(texts: List<String>, baseUrl: String, subCb: (SubtitleFile) -> Unit) {
+        try {
+            val origin = originOf(baseUrl)
+            val found = ArrayList<Pair<String, String>>() // etiket, adres
+            fun addSub(label: String, raw: String) {
+                var u = hexUnescape(raw).replace("&amp;", "&").trim()
+                u = fixAbs(u, origin)
+                if (!httpStartRe.containsMatchIn(u)) return
+                if (Regex("""(?i)thumb|sprite|storyboard""").containsMatchIn(u)) return
+                if (found.any { it.second == u }) return
+                found.add(label to u)
+            }
+            for (t0 in texts) {
+                val t = hexUnescape(t0)
+                for (o in trackObjRe.findAll(t)) {
+                    val obj = o.value
+                    if (Regex("""(?i)thumbnail""").containsMatchIn(obj)) continue
+                    val fu = trackFileRe.find(obj)?.groupValues?.get(1) ?: continue
+                    val lb = trackLabelRe.find(obj)?.groupValues?.get(1) ?: ""
+                    addSub(lb, fu)
+                }
+                for (tg in trackTagRe.findAll(t)) {
+                    val tag = tg.value
+                    val su = tagSrcRe.find(tag)?.groupValues?.get(1) ?: continue
+                    addSub(tagLabelRe.find(tag)?.groupValues?.get(1) ?: "", su)
+                }
+                for (m in subUrlRe.findAll(t)) addSub("", m.value)
+            }
+            if (found.isEmpty()) return
+
+            val used = HashMap<String, Int>()
+            var idx = 0
+            val named = ArrayList<Pair<String, String>>()
+            for ((lb, u) in found) {
+                idx++
+                var nm = niceLang(lb)
+                if (nm.isBlank()) nm = sniffLang(u) ?: "Altyazı $idx"
+                val c = (used[nm] ?: 0) + 1
+                used[nm] = c
+                named.add((if (c == 1) nm else "$nm #$c") to u)
+            }
+            for ((nm, u) in named) {
+                d("altyazi $nm $u")
+                subCb(SubtitleFile(nm, u))
+            }
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
+            d("altyazi hata ${e.message}")
         }
-        return found
     }
 
     // ============================================================
     //  Kaynak çözücüler
     // ============================================================
 
-    private suspend fun resolveRapid(embedUrl: String, pageUrl: String): Found? {
+    private suspend fun resolveRapid(
+        embedUrl: String,
+        pageUrl: String,
+        subCb: (SubtitleFile) -> Unit
+    ): Found? {
         val origin = originOf(embedUrl)
-        suspend fun fetchEmbed(ua: String): String = getText(
-            embedUrl,
+        var subsDone = false
+        var fallback: Found? = null
+
+        suspend fun fetchEmbed(url: String, ua: String): String = getText(
+            url,
             mapOf(
                 "User-Agent" to ua,
                 "Accept" to "text/html,*/*;q=0.8",
@@ -402,23 +564,64 @@ class FullHDFilmizlesene : MainAPI() {
             )
         )
 
-        var ua = androidUa
-        val h1 = fetchEmbed(androidUa)
-        var found = if (h1.isNotEmpty()) extractRapid(h1) else null
-        if (found == null) {
-            // Mobil UA ile bulunamadıysa masaüstü UA ile dene (site farklı sayfa sunabiliyor)
-            val h2 = fetchEmbed(desktopUa)
-            val f2 = if (h2.isNotEmpty()) extractRapid(h2) else null
-            if (f2 != null) {
-                found = f2
-                ua = desktopUa
+        // Adayları sırayla dener; yalnızca gerçekten oynatılabilir (#EXTM3U / video) olan döner
+        suspend fun tryHtml(html: String, ua: String, brute: Boolean): Found? {
+            val texts = unpackAll(html)
+            if (!subsDone) {
+                subsDone = true
+                emitSubs(texts, embedUrl, subCb)
             }
+            val hdr = mapOf("User-Agent" to ua, "Referer" to "$origin/")
+            val cands = collectRapid(html, texts, brute)
+            d("rapid aday=${cands.size} ua=${if (ua == androidUa) "mobil" else "masaustu"} brute=$brute")
+            for (c in cands.take(8)) {
+                val ch = c.copy(headers = hdr)
+                val p = probe(ch)
+                d("probe ${p.first} ${ch.url.take(90)}")
+                if (p.first == 1) return p.second
+                if (p.first == 0 && fallback == null) fallback = ch
+            }
+            return null
         }
-        if (found == null) return null
-        return found.copy(headers = mapOf("User-Agent" to ua, "Referer" to "$origin/"))
+
+        val htmls = ArrayList<String>()
+        for (ua in listOf(androidUa, desktopUa)) {
+            val html = fetchEmbed(embedUrl, ua)
+            if (html.isEmpty()) continue
+            if (htmls.isEmpty()) htmls.add(html)
+            val r = tryHtml(html, ua, false)
+            if (r != null) return r
+        }
+        if (htmls.isEmpty()) return null
+        val first = htmls[0]
+
+        // Zayıf çözücü (brute) ile bir kez daha
+        val rb = tryHtml(first, androidUa, true)
+        if (rb != null) return rb
+
+        // Gömülü iframe'ler ve ?c=1 yedeği
+        val extra = ArrayList<String>()
+        for (m in iframeRe.findAll(first)) {
+            val u = fixAbs(decodeHtml(m.groupValues[1]), origin)
+            if (httpStartRe.containsMatchIn(u) && !badHostRe.containsMatchIn(u) && u != embedUrl) extra.add(u)
+        }
+        if (!embedUrl.contains("?")) extra.add("$embedUrl?c=1")
+        for (u in extra.take(3)) {
+            val h = fetchEmbed(u, androidUa)
+            if (h.isEmpty()) continue
+            val r = tryHtml(h, androidUa, true)
+            if (r != null) return r
+        }
+
+        if (fallback == null) {
+            val si = first.indexOf("setup(")
+            val snip = if (si >= 0) first.substring(si, minOf(first.length, si + 400)) else first.take(300)
+            d("rapid bulunamadi len=${first.length} jw=${first.contains("jwplayer")} av=${avRe.findAll(first).count()} snip=$snip")
+        }
+        return fallback
     }
 
-    private suspend fun resolveVidmoly(embedUrl: String): Found? {
+    private suspend fun resolveVidmoly(embedUrl: String, subCb: (SubtitleFile) -> Unit): Found? {
         val clean = embedUrl.substringBefore("?")
         val tries = ArrayList<String>()
         tries.add(clean)
@@ -437,6 +640,7 @@ class FullHDFilmizlesene : MainAPI() {
             )
             if (html.isEmpty()) continue
             val texts = unpackAll(html)
+            emitSubs(texts, t, subCb)
             var found: Found? = null
             for (tx in texts) {
                 found = findStreamUrl(tx)
@@ -495,16 +699,16 @@ class FullHDFilmizlesene : MainAPI() {
     }
 
     // vidmoxy (Fastly) ve bilinmeyen kaynaklar: RapidVid ile aynı çıkarma + UA yeniden denemesi
-    private suspend fun resolveGeneric(embedUrl: String, pageUrl: String): Found? =
-        resolveRapid(embedUrl, pageUrl)
+    private suspend fun resolveGeneric(embedUrl: String, pageUrl: String, subCb: (SubtitleFile) -> Unit): Found? =
+        resolveRapid(embedUrl, pageUrl, subCb)
 
-    private suspend fun resolveSource(url: String, pageUrl: String): Found? {
+    private suspend fun resolveSource(url: String, pageUrl: String, subCb: (SubtitleFile) -> Unit): Found? {
         if (Regex("""rapidvid|rapid""", RegexOption.IGNORE_CASE).containsMatchIn(originOf(url))) {
-            return resolveRapid(url, pageUrl)
+            return resolveRapid(url, pageUrl, subCb)
         }
         if (Regex("""ok\.ru""").containsMatchIn(url)) return resolveOk(url)
-        if (Regex("""vidmoly""").containsMatchIn(url)) return resolveVidmoly(url)
-        return resolveGeneric(url, pageUrl)
+        if (Regex("""vidmoly""").containsMatchIn(url)) return resolveVidmoly(url, subCb)
+        return resolveGeneric(url, pageUrl, subCb)
     }
 
     // ============================================================
@@ -609,11 +813,13 @@ class FullHDFilmizlesene : MainAPI() {
         val seen = HashSet<String>()
         val labelCount = HashMap<String, Int>()
         var emitted = 0
+        val subSeen = ConcurrentHashMap.newKeySet<String>()
+        val subCb: (SubtitleFile) -> Unit = { sf -> if (subSeen.add(sf.url)) subtitleCallback(sf) }
 
         // Hepsi aynı anda çözülür; sonuçlar sayfadaki sırayla, hazır oldukça verilir
         sources.withIndex().toList().amap { (i, s) ->
             val r = try {
-                resolveSource(s.url, data)
+                resolveSource(s.url, data, subCb)
             } catch (e: Exception) {
                 if (e is java.util.concurrent.CancellationException) throw e
                 d("çözüm istisna ${s.label}: ${e.javaClass.simpleName}")
