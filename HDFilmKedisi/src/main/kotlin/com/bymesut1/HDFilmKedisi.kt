@@ -43,7 +43,26 @@ class HDFilmKedisi : MainAPI() {
         "/diziler" to "Diziler",
         "/turkce-dublaj" to "Türkçe Dublaj",
         "/turkce-altyazili" to "Türkçe Altyazılı",
-        "/imdb-7" to "IMDb 7+"
+        "/imdb-7" to "IMDb 7+",
+        "/tur/aile" to "Aile",
+        "/tur/aksiyon" to "Aksiyon",
+        "/tur/aksiyon-macera" to "Aksiyon & Macera",
+        "/tur/animasyon" to "Animasyon",
+        "/tur/belgesel" to "Belgesel",
+        "/tur/bilim-kurgu" to "Bilim Kurgu",
+        "/tur/dram" to "Dram",
+        "/tur/fantastik" to "Fantastik",
+        "/tur/gerilim" to "Gerilim",
+        "/tur/gizem" to "Gizem",
+        "/tur/komedi" to "Komedi",
+        "/tur/korku" to "Korku",
+        "/tur/macera" to "Macera",
+        "/tur/muzik" to "Müzik",
+        "/tur/romantik" to "Romantik",
+        "/tur/savas" to "Savaş",
+        "/tur/suc" to "Suç",
+        "/tur/tarih" to "Tarih",
+        "/tur/western" to "Western"
     )
 
     // ---------------------------------------------------------------- ANA SAYFA
