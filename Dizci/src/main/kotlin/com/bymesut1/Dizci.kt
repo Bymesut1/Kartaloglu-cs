@@ -3,7 +3,6 @@ package com.bymesut1
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.utils.*
-import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import org.jsoup.nodes.Element
 
 class Dizci : MainAPI() {
@@ -70,39 +69,42 @@ class Dizci : MainAPI() {
     }
 
     // ---------------------------------------------------------------------- ARAMA
-    data class SearchItem(
-        val type: String? = null,
-        val title: String? = null,
-        val href: String? = null,
-        val poster: String? = null
-    )
-
-    data class SearchRes(
-        val movies: List<SearchItem>? = null,
-        val series: List<SearchItem>? = null
-    )
-
     override suspend fun search(query: String): List<SearchResponse> {
         val text = app.get(
             "$mainUrl/api/search/?q=${java.net.URLEncoder.encode(query, "UTF-8")}",
             headers = mapOf("Accept" to "application/json"),
             referer = "$mainUrl/ara/"
         ).text
-        val res = parseJson<SearchRes>(text)
+
+        val json = org.json.JSONObject(text)
         val out = ArrayList<SearchResponse>()
-        res.movies?.forEach {
-            val href = it.href ?: return@forEach
-            val title = it.title ?: return@forEach
-            out.add(newMovieSearchResponse(title, fixUrl(href), TvType.Movie) {
-                this.posterUrl = fixUrlNull(it.poster)
-            })
+
+        val movies = json.optJSONArray("movies")
+        if (movies != null) {
+            for (i in 0 until movies.length()) {
+                val o = movies.optJSONObject(i) ?: continue
+                val href = o.optString("href")
+                val title = o.optString("title")
+                if (href.isBlank() || title.isBlank()) continue
+                val poster = o.optString("poster")
+                out.add(newMovieSearchResponse(title, fixUrl(href), TvType.Movie) {
+                    this.posterUrl = fixUrlNull(poster.ifBlank { null })
+                })
+            }
         }
-        res.series?.forEach {
-            val href = it.href ?: return@forEach
-            val title = it.title ?: return@forEach
-            out.add(newTvSeriesSearchResponse(title, fixUrl(href), TvType.TvSeries) {
-                this.posterUrl = fixUrlNull(it.poster)
-            })
+
+        val series = json.optJSONArray("series")
+        if (series != null) {
+            for (i in 0 until series.length()) {
+                val o = series.optJSONObject(i) ?: continue
+                val href = o.optString("href")
+                val title = o.optString("title")
+                if (href.isBlank() || title.isBlank()) continue
+                val poster = o.optString("poster")
+                out.add(newTvSeriesSearchResponse(title, fixUrl(href), TvType.TvSeries) {
+                    this.posterUrl = fixUrlNull(poster.ifBlank { null })
+                })
+            }
         }
         return out
     }
@@ -220,12 +222,12 @@ class Dizci : MainAPI() {
         val done = HashSet<String>()
         var found = false
 
-        versionRe.findAll(text).forEach { v ->
+        for (v in versionRe.findAll(text)) {
             val langLabel = if (v.groupValues[1] == "dub") "Dublaj" else "Altyazı"
-            objRe.findAll(v.groupValues[2]).forEach { o ->
+            for (o in objRe.findAll(v.groupValues[2])) {
                 val obj = o.value
-                val embed = field(obj, "embedUrl") ?: return@forEach
-                if (!done.add("$langLabel|$embed")) return@forEach
+                val embed = field(obj, "embedUrl") ?: continue
+                if (!done.add("$langLabel|$embed")) continue
                 val edition = field(obj, "edition")?.let { " $it" } ?: ""
                 val label = "$langLabel$edition"
                 val host = embed.lowercase()
@@ -258,11 +260,13 @@ class Dizci : MainAPI() {
 
         val base = Regex("^(https?://[^/]+)").find(res.url)?.value
             ?: Regex("^(https?://[^/]+)").find(embedUrl)?.value ?: mainUrl
-        M3u8Helper.generateM3u8(
+        for (link in M3u8Helper.generateM3u8(
             source = label,
             streamUrl = m3u8,
             referer = "$base/",
             headers = mapOf("Origin" to base)
-        ).forEach(callback)
+        )) {
+            callback(link)
+        }
     }
 }
