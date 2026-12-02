@@ -30,7 +30,7 @@ class DiziYou : MainAPI() {
         }
     }
 
-    override var mainUrl              = "https://www.diziyou.one"
+    override var mainUrl              = "https://www.diziyou.love"
     override var name                 = "DiziYou"
     override val hasMainPage          = true
     override var lang                 = "tr"
