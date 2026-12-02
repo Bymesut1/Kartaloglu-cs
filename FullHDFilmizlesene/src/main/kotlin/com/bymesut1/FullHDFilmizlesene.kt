@@ -360,7 +360,7 @@ class FullHDFilmizlesene : MainAPI() {
         return res
     }
 
-    private fun bruteAll(texts: List<String>): List<Found> {
+    private fun bruteAll(texts: List<String>, decoded: MutableList<String>): List<Found> {
         val out = ArrayList<Found>()
         val cands = ArrayList<String>()
         for (t in texts) {
@@ -372,6 +372,8 @@ class FullHDFilmizlesene : MainAPI() {
         for (cnd in top) {
             val dec = tryDecodeString(cnd)
             if (dec.isEmpty()) continue
+            decoded.add(dec)
+            d("brute dec ${dec.take(600)}")
             out.addAll(allStreams(dec))
             for (u in urlRe.findAll(dec)) out.add(Found(u.value, guessType(u.value)))
         }
@@ -390,7 +392,7 @@ class FullHDFilmizlesene : MainAPI() {
     private val httpOnlyRe = Regex("""^https?://\S+$""")
 
     // Aday akış adreslerini güçlüden zayıfa doğru toplar (hiçbiri doğrulanmış değildir)
-    private fun collectRapid(html: String, texts: List<String>, brute: Boolean): List<Found> {
+    private fun collectRapid(html: String, texts: List<String>, brute: Boolean, decoded: MutableList<String>): List<Found> {
         val out = ArrayList<Found>()
         fun add(f: Found?) {
             if (f == null) return
@@ -407,6 +409,7 @@ class FullHDFilmizlesene : MainAPI() {
             for (av in avRe.findAll(t)) {
                 try {
                     val dd = decodeSecret(av.groupValues[1])
+                    decoded.add(dd)
                     for (f in allStreams(dd)) add(f)
                     if (httpOnlyRe.containsMatchIn(dd)) add(Found(dd, "hls"))
                     for (u in urlRe.findAll(dd)) add(Found(u.value, guessType(u.value)))
@@ -420,7 +423,7 @@ class FullHDFilmizlesene : MainAPI() {
             for (f in allStreams(t)) add(f)
         }
         if (brute) {
-            try { for (f in bruteAll(texts)) add(f) } catch (e: Exception) { d("brute hata ${e.message}") }
+            try { for (f in bruteAll(texts, decoded)) add(f) } catch (e: Exception) { d("brute hata ${e.message}") }
         }
         return out
     }
@@ -490,7 +493,12 @@ class FullHDFilmizlesene : MainAPI() {
         return if (tr > en) "Türkçe" else if (en > 0) "English" else null
     }
 
-    private suspend fun emitSubs(texts: List<String>, baseUrl: String, subCb: (SubtitleFile) -> Unit) {
+    private suspend fun emitSubs(
+        texts: List<String>,
+        baseUrl: String,
+        subCb: (SubtitleFile) -> Unit,
+        seen: MutableSet<String> = HashSet()
+    ) {
         try {
             val origin = originOf(baseUrl)
             val found = ArrayList<Pair<String, String>>() // etiket, adres
@@ -499,7 +507,7 @@ class FullHDFilmizlesene : MainAPI() {
                 u = fixAbs(u, origin)
                 if (!httpStartRe.containsMatchIn(u)) return
                 if (Regex("""(?i)thumb|sprite|storyboard""").containsMatchIn(u)) return
-                if (found.any { it.second == u }) return
+                if (found.any { it.second == u } || u in seen) return
                 found.add(label to u)
             }
             for (t0 in texts) {
@@ -533,6 +541,7 @@ class FullHDFilmizlesene : MainAPI() {
             }
             for ((nm, u) in named) {
                 d("altyazi $nm $u")
+                seen.add(u)
                 subCb(SubtitleFile(nm, u))
             }
         } catch (e: Exception) {
@@ -551,7 +560,7 @@ class FullHDFilmizlesene : MainAPI() {
         subCb: (SubtitleFile) -> Unit
     ): Found? {
         val origin = originOf(embedUrl)
-        var subsDone = false
+        val subSeen = HashSet<String>()
         var fallback: Found? = null
 
         suspend fun fetchEmbed(url: String, ua: String): String = getText(
@@ -567,12 +576,10 @@ class FullHDFilmizlesene : MainAPI() {
         // Adayları sırayla dener; yalnızca gerçekten oynatılabilir (#EXTM3U / video) olan döner
         suspend fun tryHtml(html: String, ua: String, brute: Boolean): Found? {
             val texts = unpackAll(html)
-            if (!subsDone) {
-                subsDone = true
-                emitSubs(texts, embedUrl, subCb)
-            }
             val hdr = mapOf("User-Agent" to ua, "Referer" to "$origin/")
-            val cands = collectRapid(html, texts, brute)
+            val decoded = ArrayList<String>()
+            val cands = collectRapid(html, texts, brute, decoded)
+            emitSubs(texts + decoded, embedUrl, subCb, subSeen)
             d("rapid aday=${cands.size} ua=${if (ua == androidUa) "mobil" else "masaustu"} brute=$brute")
             for (c in cands.take(8)) {
                 val ch = c.copy(headers = hdr)
