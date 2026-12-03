@@ -139,8 +139,10 @@ class Dizibal : MainAPI() {
         fixUrl(u).substringBefore("#").substringBefore("?")
 
     private fun ldJson(doc: Document, type: String): JSONObject? {
-        for (s in doc.select("script[type=application/ld+json]")) {
-            val data = s.data().trim()
+        val scripts = doc.select("script[type=application/ld+json]")
+        for (idx in 0 until scripts.size) {
+            val s: Element = scripts[idx]
+            val data: String = s.data().trim()
             if (data.isBlank()) continue
             try {
                 val root = JSONObject(data)
@@ -283,15 +285,18 @@ class Dizibal : MainAPI() {
         }
 
         // Oyuncu kadrosu: isim + görsel + rol
-        val actors = doc.select("#cast-grid a[href*=/oyuncu/]").mapNotNull { a ->
+        val actors = ArrayList<Pair<Actor, String?>>()
+        val seen = HashSet<String>()
+        doc.select("#cast-grid a[href*=/oyuncu/]").forEach { a ->
             val ps = a.select("p")
             val name = ps.getOrNull(0)?.text()?.trim()?.takeIf { it.isNotBlank() }
                 ?: a.selectFirst("img")?.attr("alt")?.takeIf { it.isNotBlank() }
-                ?: return@mapNotNull null
-            val image = a.selectFirst("img")?.attr("src")?.takeIf { it.isNotBlank() }
-            val role = ps.getOrNull(1)?.text()?.trim()?.takeIf { it.isNotBlank() }
-            ActorData(Actor(name, image), roleString = role)
-        }.distinctBy { it.actor.name }
+            if (name != null && seen.add(name)) {
+                val image = a.selectFirst("img")?.attr("src")?.takeIf { it.isNotBlank() }
+                val role = ps.getOrNull(1)?.text()?.trim()?.takeIf { it.isNotBlank() }
+                actors.add(Pair(Actor(name, image), role))
+            }
+        }
 
         val trailerId = Regex("""youtube\.com/(?:embed/|watch\?v=)([\w-]{11})""")
             .find(doc.html())?.groupValues?.get(1)
@@ -354,17 +359,23 @@ class Dizibal : MainAPI() {
 
     private fun parseSiteEpisodes(doc: Document): List<SiteEp> {
         val re = Regex("""/season/(\d+)/episode/(\d+)""")
-        return doc.select("a.group[href*=/episode/]").mapNotNull { a ->
+        val out = ArrayList<SiteEp>()
+        doc.select("a.group[href*=/episode/]").forEach { a ->
             val href = cleanUrl(a.attr("href"))
-            val m = re.find(href) ?: return@mapNotNull null
-            SiteEp(
-                season = m.groupValues[1].toInt(),
-                episode = m.groupValues[2].toInt(),
-                url = href,
-                name = a.selectFirst("p")?.text()?.trim()?.takeIf { it.isNotBlank() },
-                image = a.selectFirst("img")?.attr("src")?.takeIf { it.isNotBlank() }
-            )
+            val m = re.find(href)
+            if (m != null) {
+                out.add(
+                    SiteEp(
+                        season = m.groupValues[1].toInt(),
+                        episode = m.groupValues[2].toInt(),
+                        url = href,
+                        name = a.selectFirst("p")?.text()?.trim()?.takeIf { it.isNotBlank() },
+                        image = a.selectFirst("img")?.attr("src")?.takeIf { it.isNotBlank() }
+                    )
+                )
+            }
         }
+        return out
     }
 
     private suspend fun loadSeries(url: String, doc: Document): LoadResponse? {
@@ -446,20 +457,20 @@ class Dizibal : MainAPI() {
             }
         }
 
-        val actors = ArrayList<ActorData>()
+        val actors = ArrayList<Pair<Actor, String?>>()
         tv?.optJSONObject("credits")?.optJSONArray("cast")?.let { arr ->
             for (i in 0 until minOf(arr.length(), 25)) {
                 val c = arr.optJSONObject(i) ?: continue
                 val n = c.str("name") ?: continue
                 val image = c.str("profile_path")?.let { "$tmdbImg/w185$it" }
-                actors.add(ActorData(Actor(n, image), roleString = c.str("character")))
+                actors.add(Pair(Actor(n, image), c.str("character")))
             }
         }
         if (actors.isEmpty()) {
             ld?.optJSONArray("actor")?.let { arr ->
                 for (i in 0 until arr.length()) {
                     val n = arr.optJSONObject(i)?.str("name") ?: continue
-                    actors.add(ActorData(Actor(n)))
+                    actors.add(Pair(Actor(n), null))
                 }
             }
         }
@@ -478,6 +489,7 @@ class Dizibal : MainAPI() {
                 }
             }
         }
+        val trailerUrl = trailer
 
         return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
             this.posterUrl = poster
@@ -486,7 +498,7 @@ class Dizibal : MainAPI() {
             this.plot = plot
             this.tags = tags
             if (actors.isNotEmpty()) addActors(actors)
-            trailer?.let { addTrailer(it) }
+            if (trailerUrl != null) addTrailer(trailerUrl)
         }
     }
 
