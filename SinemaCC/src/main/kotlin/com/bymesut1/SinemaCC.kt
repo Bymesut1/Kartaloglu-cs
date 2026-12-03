@@ -24,9 +24,7 @@ class SinemaCC : MainAPI() {
     override val mainPage = mainPageOf(
         "/" to "Son Eklenen Filmler",
         "/populer-filmler/" to "Popüler Filmler",
-        "/imdb-top-250/" to "IMDb Top 250",
         "/en-cok-yorumlanan-filmler/" to "En Çok Yorumlananlar",
-        "/film-listesi/" to "Öneriler",
         "/yil/2026/" to "2026 Filmleri",
 
         // Dil
@@ -55,7 +53,6 @@ class SinemaCC : MainAPI() {
         "/tur/suc-filmleri/" to "Suç",
         "/tur/tarihi-filmler/" to "Tarih",
         "/tur/western-filmleri/" to "Western",
-        "/tur/yetiskin-filmler/" to "Yetişkin +18",
 
         // Yapımcı / platform
         "/kanal/netflix/" to "Netflix",
