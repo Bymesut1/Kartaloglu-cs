@@ -6,7 +6,7 @@ cloudstream {
     authors = listOf("Bymesut1")
     status = 1
     tvTypes = listOf("Movie", "TvSeries")
-    iconUrl = "https://www.google.com/s2/favicons?domain=hdfilmkedisi.com&sz=%size%"
+    iconUrl = "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/main/HDFilmKedisi/icon.png"
 }
 
 android {
