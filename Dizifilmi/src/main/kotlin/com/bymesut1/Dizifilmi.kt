@@ -464,7 +464,12 @@ class Dizifilmi : MainAPI() {
                 ) {
                     this.referer = "$origin/"
                     this.quality = quality
-                    this.headers = mapOf("Origin" to origin)
+                    this.headers = mapOf(
+                        "Origin" to origin,
+                        "Referer" to "$origin/",
+                        "User-Agent" to "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36",
+                        "Accept" to "*/*"
+                    )
                 }
             )
         }
