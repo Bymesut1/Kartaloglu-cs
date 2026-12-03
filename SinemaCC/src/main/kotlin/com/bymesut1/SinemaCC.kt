@@ -5,7 +5,6 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
-import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
@@ -177,15 +176,15 @@ class SinemaCC : MainAPI() {
         }
 
         // Oyuncular: TMDB (isim + foto + rol), yoksa site
-        val actors: List<ActorData> = tmdb?.credits?.cast.orEmpty().take(30).mapNotNull { c ->
+        val actors: List<Pair<Actor, String?>> = tmdb?.credits?.cast.orEmpty().take(30).mapNotNull { c ->
             val n = c.name ?: return@mapNotNull null
-            ActorData(Actor(n, c.profilePath?.let { "$tmdbImg/w185$it" }), roleString = c.character)
+            Actor(n, c.profilePath?.let { "$tmdbImg/w185$it" }) to c.character
         }.ifEmpty {
             doc.select("div.oyuncu_kutusu:not(.genis)").mapNotNull { box ->
                 val img = box.selectFirst("img") ?: return@mapNotNull null
                 val n = img.attr("alt").removeSuffix(" Fotoğrafı").trim()
                 if (n.isBlank()) return@mapNotNull null
-                ActorData(Actor(n, img.attr("src").takeIf { it.startsWith("http") }))
+                Actor(n, img.attr("src").takeIf { it.startsWith("http") }) to null
             }
         }
 
@@ -238,9 +237,9 @@ class SinemaCC : MainAPI() {
                 }
             }.flatten()
 
-        val actors = tv.credits?.cast.orEmpty().take(30).mapNotNull { c ->
+        val actors: List<Pair<Actor, String?>> = tv.credits?.cast.orEmpty().take(30).mapNotNull { c ->
             val n = c.name ?: return@mapNotNull null
-            ActorData(Actor(n, c.profilePath?.let { "$tmdbImg/w185$it" }), roleString = c.character)
+            Actor(n, c.profilePath?.let { "$tmdbImg/w185$it" }) to c.character
         }
         val trailerUrl = tv.videos?.results.orEmpty()
             .firstOrNull { it.site == "YouTube" && it.type == "Trailer" }?.key
@@ -306,13 +305,12 @@ class SinemaCC : MainAPI() {
             subtitleCallback.invoke(SubtitleFile(label, subUrl))
         }
 
-        val resp = app.post(
+        val json = app.post(
             "$origin/player/index.php?data=$hash&do=getVideo",
             data = mapOf("hash" to hash, "r" to "$mainUrl/"),
             referer = playerUrl,
             headers = mapOf("X-Requested-With" to "XMLHttpRequest")
-        ).text
-        val json = tryParseJson<FirePlayerResp>(resp) ?: return false
+        ).parsedSafe<FirePlayerResp>() ?: return false
         val m3u8 = json.securedLink ?: json.videoSource ?: return false
 
         // Ses ayrı grupta geldiği için master'ı olduğu gibi veriyoruz
