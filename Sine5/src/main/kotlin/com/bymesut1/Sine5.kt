@@ -30,6 +30,7 @@ class Sine5 : MainAPI() {
     override val mainPage = mainPageOf(
         "$mainUrl/" to "Ana Sayfa",
         "$mainUrl/populer-filmler/" to "Popüler Filmler",
+        "$mainUrl/imdb-sirali-liste/" to "IMDb Top 250",
         "$mainUrl/category/guney-kore-dizileri-izle/" to "Güney Kore Dizileri",
         "$mainUrl/category/editor-secimi-filmleri-izle/" to "Editör Seçimi",
         "$mainUrl/category/gelecek-filmler-izle/" to "Gelecek Filmler",
@@ -55,6 +56,7 @@ class Sine5 : MainAPI() {
         "$mainUrl/category/spor-filmleri-izle/" to "Spor",
         "$mainUrl/category/suc-filmleri-izle/" to "Suç",
         "$mainUrl/category/tarih-filmleri-izle/" to "Tarih",
+        "$mainUrl/category/unutulmaz-filmler-izle/" to "Unutulmaz",
         "$mainUrl/category/western-filmleri-izle/" to "Western",
         "$mainUrl/category/yerli-film-izle/" to "Yerli Film",
     )
@@ -254,6 +256,34 @@ class Sine5 : MainAPI() {
         .trim()
 
     // ---------------- LİNKLER ----------------
+
+    // HLS isteklerini tarayıcıdaki gibi player sayfası (iframe) yapar: Referer/Origin = player host
+    private fun playerHeaders(host: String) = mapOf(
+        "User-Agent" to ua,
+        "Referer" to "$host/",
+        "Origin" to host,
+        "Accept" to "*/*"
+    )
+
+    private fun sineHeaders() = mapOf(
+        "User-Agent" to ua,
+        "Referer" to "$mainUrl/",
+        "Origin" to mainUrl,
+        "Accept" to "*/*"
+    )
+
+    /** Linki verilen header ile dener. Başarılıysa null, değilse "kod:ilk karakterler" döner. */
+    private suspend fun probeM3u8(url: String, h: Map<String, String>): String? {
+        return try {
+            val r = app.get(url, headers = h)
+            val t = r.text.trimStart('\uFEFF', ' ', '\n', '\r', '\t')
+            if (r.code in 200..299 && t.startsWith("#EXTM3U")) null
+            else "${r.code}:" + t.take(40).replace(Regex("\\s+"), " ")
+        } catch (e: Exception) {
+            "ERR:" + (e.message ?: e.javaClass.simpleName).take(40)
+        }
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -295,9 +325,12 @@ class Sine5 : MainAPI() {
             }
 
             // Tarayıcıda embed içindeki istekler Referer olarak sine5 film sayfasıyla gidiyor
-            val referers = listOf(data, "$mainUrl/", srcFixed)
+            val postReferers = listOf(data, "$mainUrl/", srcFixed)
             var ok = false
-            for (ref in referers) {
+            var fallbackUrl: String? = null
+            var fallbackDbg = ""
+
+            for (ref in postReferers) {
                 if (ok) break
                 try {
                     val resp = app.post(
@@ -315,20 +348,53 @@ class Sine5 : MainAPI() {
                     val source = json.optString("videoSource", "").replace("\\/", "/")
                     // Tarayıcı master.txt (videoSource) kullanıyor; securedLink yedek
                     val urls = listOf(source, secured).filter { it.isNotBlank() }.distinct()
+
                     for ((i, u) in urls.withIndex()) {
                         val tag = if (i == 0) label else "$label (yedek)"
-                        callback.invoke(
-                            newExtractorLink(name, "$name $tag", u, ExtractorLinkType.M3U8) {
-                                this.referer = data
-                                this.quality = Qualities.Unknown.value
-                                this.headers = mapOf("Referer" to data, "Origin" to mainUrl, "User-Agent" to ua)
+                        // Hangi header seti gerçekten m3u8 döndürüyor? Önce player host, sonra sine5
+                        var good: Map<String, String>? = null
+                        var dbg = ""
+                        for (h in listOf(playerHeaders(host), sineHeaders())) {
+                            val err = probeM3u8(u, h)
+                            if (err == null) {
+                                good = h
+                                break
+                            } else {
+                                dbg = err
                             }
-                        )
-                        found = true
-                        ok = true
+                        }
+                        if (good != null) {
+                            callback.invoke(
+                                newExtractorLink(name, "$name $tag", u, ExtractorLinkType.M3U8) {
+                                    this.referer = good.getValue("Referer")
+                                    this.quality = Qualities.Unknown.value
+                                    this.headers = good
+                                }
+                            )
+                            found = true
+                            ok = true
+                        } else if (fallbackUrl == null) {
+                            fallbackUrl = u
+                            fallbackDbg = dbg
+                        }
                     }
                 } catch (_: Exception) {
                 }
+            }
+
+            // Hiçbiri doğrulanamadıysa yine de player header'ı ile ekle, hata kodunu adında göster
+            if (!ok && fallbackUrl != null) {
+                val h = playerHeaders(host)
+                callback.invoke(
+                    newExtractorLink(
+                        name, "$name $label [DEBUG $fallbackDbg]", fallbackUrl, ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = h.getValue("Referer")
+                        this.quality = Qualities.Unknown.value
+                        this.headers = h
+                    }
+                )
+                found = true
             }
         }
         return found
