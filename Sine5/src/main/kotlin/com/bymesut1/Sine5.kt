@@ -30,7 +30,6 @@ class Sine5 : MainAPI() {
     override val mainPage = mainPageOf(
         "$mainUrl/" to "Ana Sayfa",
         "$mainUrl/populer-filmler/" to "Popüler Filmler",
-        "$mainUrl/imdb-sirali-liste/" to "IMDb Top 250",
         "$mainUrl/category/guney-kore-dizileri-izle/" to "Güney Kore Dizileri",
         "$mainUrl/category/editor-secimi-filmleri-izle/" to "Editör Seçimi",
         "$mainUrl/category/gelecek-filmler-izle/" to "Gelecek Filmler",
@@ -56,7 +55,6 @@ class Sine5 : MainAPI() {
         "$mainUrl/category/spor-filmleri-izle/" to "Spor",
         "$mainUrl/category/suc-filmleri-izle/" to "Suç",
         "$mainUrl/category/tarih-filmleri-izle/" to "Tarih",
-        "$mainUrl/category/unutulmaz-filmler-izle/" to "Unutulmaz",
         "$mainUrl/category/western-filmleri-izle/" to "Western",
         "$mainUrl/category/yerli-film-izle/" to "Yerli Film",
     )
@@ -277,11 +275,15 @@ class Sine5 : MainAPI() {
             if (!src.contains("filmizle.in", true)) continue
             val label = labels[key] ?: key
             val hash = src.substringBefore("?").trimEnd('/').substringAfterLast("/")
+            if (hash.isBlank()) continue
+            // /video/<md5> ve /embed/<kod> iki biçim de olabilir; host küçük harfe çevrilir (Player.filmizle.in)
+            val host = Regex("""https?://[^/]+""").find(src)?.value?.lowercase() ?: playerHost
+            val srcFixed = host + src.substringAfter(Regex("""https?://[^/]+""").find(src)?.value ?: "")
 
             // Altyazılar (player JS'i packer ile sıkıştırılmış)
             if (seenHash.add(hash)) {
                 try {
-                    val page = app.get(src, referer = "$mainUrl/").text
+                    val page = app.get(srcFixed, referer = data).text
                     val js = getAndUnpack(page)
                     for (s in Regex("""\{"kind":"captions","file":"([^"]+)","label":"([^"]+)"""").findAll(js)) {
                         subtitleCallback.invoke(
@@ -292,25 +294,41 @@ class Sine5 : MainAPI() {
                 }
             }
 
-            try {
-                val resp = app.post(
-                    "$playerHost/player/index.php?data=$hash&do=getVideo",
-                    data = mapOf("hash" to hash, "r" to "$mainUrl/"),
-                    referer = src,
-                    headers = mapOf("X-Requested-With" to "XMLHttpRequest", "Origin" to playerHost)
-                ).text
-                val m3u8 = JSONObject(resp).optString("securedLink", "").replace("\\/", "/")
-                if (m3u8.isNotBlank()) {
-                    callback.invoke(
-                        newExtractorLink(name, "$name $label", m3u8, ExtractorLinkType.M3U8) {
-                            this.referer = "$playerHost/"
-                            this.quality = Qualities.Unknown.value
-                            this.headers = mapOf("Referer" to "$playerHost/", "User-Agent" to ua)
-                        }
-                    )
-                    found = true
+            // Tarayıcıda embed içindeki istekler Referer olarak sine5 film sayfasıyla gidiyor
+            val referers = listOf(data, "$mainUrl/", srcFixed)
+            var ok = false
+            for (ref in referers) {
+                if (ok) break
+                try {
+                    val resp = app.post(
+                        "$host/player/index.php?data=$hash&do=getVideo",
+                        data = mapOf("hash" to hash, "r" to "$mainUrl/"),
+                        referer = ref,
+                        headers = mapOf(
+                            "X-Requested-With" to "XMLHttpRequest",
+                            "Origin" to host,
+                            "User-Agent" to ua
+                        )
+                    ).text
+                    val json = JSONObject(resp)
+                    val secured = json.optString("securedLink", "").replace("\\/", "/")
+                    val source = json.optString("videoSource", "").replace("\\/", "/")
+                    // Tarayıcı master.txt (videoSource) kullanıyor; securedLink yedek
+                    val urls = listOf(source, secured).filter { it.isNotBlank() }.distinct()
+                    for ((i, u) in urls.withIndex()) {
+                        val tag = if (i == 0) label else "$label (yedek)"
+                        callback.invoke(
+                            newExtractorLink(name, "$name $tag", u, ExtractorLinkType.M3U8) {
+                                this.referer = data
+                                this.quality = Qualities.Unknown.value
+                                this.headers = mapOf("Referer" to data, "Origin" to mainUrl, "User-Agent" to ua)
+                            }
+                        )
+                        found = true
+                        ok = true
+                    }
+                } catch (_: Exception) {
                 }
-            } catch (_: Exception) {
             }
         }
         return found
