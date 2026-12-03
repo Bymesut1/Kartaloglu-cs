@@ -510,7 +510,32 @@ class Pizle720 : MainAPI() {
         label: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val html = fetchText(embedUrl, pageUrl) ?: return false
+        val eh = headersFor(pageUrl)
+        var er = try {
+            app.get(embedUrl, headers = eh)
+        } catch (e: java.util.concurrent.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log("embed hata ${e.message?.take(60)}")
+            return false
+        }
+        if (er.code == 403 || er.code == 503) {
+            er = try {
+                app.get(embedUrl, headers = eh, interceptor = cf)
+            } catch (e: java.util.concurrent.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return false
+            }
+        }
+        if (er.code !in 200..299) {
+            log("embed kod=${er.code}")
+            return false
+        }
+        val html = er.text
+        // Oynatıcı oturum çerezi (PHPSESSID) veriyor; liste/segment adresleri buna bağlı olabilir
+        val cookieStr = er.cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        log("embed çerez: ${er.cookies.keys}")
         val raw = Regex("""id="be-player-config"[^>]*data-config="([^"]+)"""")
             .find(html)?.groupValues?.get(1) ?: return false
 
@@ -528,6 +553,8 @@ class Pizle720 : MainAPI() {
         hdr["Referer"] = embedUrl
         hdr["Origin"] = "https://" + embedUrl.substringAfter("://").substringBefore("/")
         hdr["User-Agent"] = ua
+        hdr["Accept"] = "*/*"
+        if (cookieStr.isNotBlank()) hdr["Cookie"] = cookieStr
 
         // Ana liste (/list/...) tek kullanımlık olabiliyor: BİR KEZ biz okuyup içindeki video listelerini (/m3u/...)
         // doğrudan oynatıcıya veriyoruz. Böylece oynatıcı/önizleme aynı ana listeyi tekrar çekip 404 almaz.
@@ -537,6 +564,7 @@ class Pizle720 : MainAPI() {
             val r = app.get(loc, headers = hdr)
             masterText = r.text
             log("master kod=${r.code} len=${masterText.length}")
+            if (r.code != 200) log("master gövde: ${masterText.replace("\n", " ").take(160)}")
         } catch (e: java.util.concurrent.CancellationException) {
             throw e
         } catch (e: Exception) {
