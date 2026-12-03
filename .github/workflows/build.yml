@@ -70,6 +70,7 @@ jobs:
           cp SinemaCC/build/*.cs3 out/
           cp Sine5/build/*.cs3 out/
           cp Dizibal/build/*.cs3 out/
+          cp Dizibol/build/*.cs3 out/
           cp Dizifilmi/build/*.cs3 out/
           cp YouTubeOriginal/build/*.cs3 out/
           cp build/plugins.json out/
