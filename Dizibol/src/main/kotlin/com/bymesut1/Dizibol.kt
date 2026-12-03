@@ -38,13 +38,12 @@ class Dizibol : MainAPI() {
     )
     private val listRows = listOf(
         "$mainUrl/diziler" to "Tüm Diziler",
-        "$mainUrl/filmler" to "Tüm Filmler",
-        "$mainUrl/animes" to "Tüm Animeler"
+        "$mainUrl/filmler" to "Tüm Filmler"
     )
     private val filmGenres = listOf(
         "aksiyon" to "Aksiyon", "macera" to "Macera", "animasyon" to "Animasyon",
-        "belgesel" to "Belgesel", "bilim-kurgu" to "Bilim-Kurgu", "biyografi" to "Biyografi",
-        "cocuklar" to "Çocuklar", "dram" to "Dram", "fantastik" to "Fantastik",
+        "belgesel" to "Belgesel", "bilim-kurgu" to "Bilim-Kurgu",
+        "dram" to "Dram", "fantastik" to "Fantastik",
         "gerilim" to "Gerilim", "gizem" to "Gizem", "komedi" to "Komedi", "korku" to "Korku",
         "muzik" to "Müzik", "romantik" to "Romantik", "savas" to "Savaş", "suc" to "Suç",
         "tarih" to "Tarih", "western" to "Vahşi Batı", "aile" to "Aile"
@@ -52,17 +51,17 @@ class Dizibol : MainAPI() {
     private val diziGenres = listOf(
         "aksiyon-macera" to "Aksiyon & Macera", "animasyon" to "Animasyon", "belgesel" to "Belgesel",
         "bilim-kurgu-fantastik" to "Bilim Kurgu & Fantazi", "cocuklar" to "Çocuklar", "dram" to "Dram",
-        "gerilim" to "Gerilim", "gizem" to "Gizem", "komedi" to "Komedi", "korku" to "Korku",
+        "gizem" to "Gizem", "komedi" to "Komedi",
         "pembe-dizi" to "Pembe Dizi", "reality" to "Gerçeklik", "romantik" to "Romantik",
-        "savas-politika" to "Savaş & Politik", "suc" to "Suç", "tarih" to "Tarih",
-        "aile" to "Aile", "muzik" to "Müzik", "western" to "Vahşi Batı"
+        "savas-politika" to "Savaş & Politik", "suc" to "Suç",
+        "aile" to "Aile", "western" to "Vahşi Batı"
     )
     private val platforms = listOf(
         "netflix" to "Netflix", "amazon-prime" to "Amazon Prime", "disney" to "Disney+",
-        "hbo-max" to "HBO Max", "exxen" to "Exxen", "blutv" to "BluTV", "gain" to "Gain",
+        "hbo-max" to "HBO Max", "exxen" to "Exxen", "blutv" to "BluTV",
         "tabii" to "tabii", "tod" to "TOD", "puhutv" to "puhutv", "show-tv" to "Show TV",
         "atv" to "ATV", "kanal-d" to "Kanal D", "star-tv" to "Star TV", "trt-1" to "TRT 1",
-        "tv8" to "TV8", "now" to "Now", "apple-tv" to "Apple TV+", "paramount-plus" to "Paramount+"
+        "tv8" to "TV8", "now" to "Now", "paramount-plus" to "Paramount+"
     )
 
     override val mainPage = mainPageOf(
