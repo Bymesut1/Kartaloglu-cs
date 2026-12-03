@@ -4,9 +4,6 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -101,18 +98,21 @@ class Dizibol : MainAPI() {
         s.replace(Regex("\\s+(Dizi|Film|Anime)\\s+izle$", RegexOption.IGNORE_CASE), "").trim()
 
     private fun Element.toCard(): SearchResponse? {
-        val href = fixUrl(attr("href"))
+        val href: String = fixUrl(this.attr("href"))
         val m = itemRegex.find(href) ?: return null
         val kind = m.groupValues[1]
         val url = "$mainUrl/$kind/${m.groupValues[2]}"
-        val img = selectFirst("img")
-        val title = selectFirst("h3")?.text()?.trim()?.takeIf { it.isNotBlank() }
-            ?: img?.attr("alt")?.let { cleanAlt(it) }?.takeIf { it.isNotBlank() }
-            ?: return null
-        val posterSrc = img?.let { it.attr("src").ifBlank { it.attr("data-src") } }
-            ?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
-        val yr = select("p").map { it.text().trim() }.firstOrNull { it.matches(Regex("\\d{4}")) }
-            ?.toIntOrNull()
+        val img: Element? = this.selectFirst("img")
+        val h3Text: String? = this.selectFirst("h3")?.text()?.trim()
+        val altText: String? = img?.attr("alt")
+        val title: String = (if (!h3Text.isNullOrBlank()) h3Text else altText?.let { cleanAlt(it) })
+            ?.takeIf { it.isNotBlank() } ?: return null
+        val srcAttr: String? = img?.attr("src")
+        val dataSrcAttr: String? = img?.attr("data-src")
+        val rawPoster: String? = if (!srcAttr.isNullOrBlank()) srcAttr else dataSrcAttr
+        val posterSrc: String? = if (rawPoster.isNullOrBlank()) null else fixUrl(rawPoster)
+        val yr: Int? = this.select("p").map { it.text().trim() }
+            .firstOrNull { it.matches(Regex("\\d{4}")) }?.toIntOrNull()
         return when (kind) {
             "movie" -> newMovieSearchResponse(title, url, TvType.Movie) {
                 this.posterUrl = posterSrc
@@ -130,8 +130,8 @@ class Dizibol : MainAPI() {
     }
 
     private fun Document.ld(vararg types: String): JSONObject? {
-        for (s in select("script[type=application/ld+json]")) {
-            val txt = s.data().ifBlank { s.html() }
+        for (s in this.select("script[type=application/ld+json]")) {
+            val txt: String = s.data().ifBlank { s.html() }
             try {
                 val root = JSONObject(txt)
                 val graph = root.optJSONArray("@graph")
@@ -147,16 +147,23 @@ class Dizibol : MainAPI() {
         return null
     }
 
-    private fun Document.siteCast(): List<Pair<Actor, String?>> =
-        select("a[href*=/oyuncu/]").mapNotNull { a ->
-            val img = a.selectFirst("img")
+    private fun Document.siteCast(): List<Pair<Actor, String?>> {
+        val out = ArrayList<Pair<Actor, String?>>()
+        val seen = HashSet<String>()
+        for (a in this.select("a[href*=/oyuncu/]")) {
+            val img: Element? = a.selectFirst("img")
             val ps = a.select("p")
-            val nm = ps.firstOrNull()?.text()?.trim()?.takeIf { it.isNotBlank() }
-                ?: img?.attr("alt")?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val role = ps.getOrNull(1)?.text()?.trim()?.takeIf { it.isNotBlank() }
-            val pic = img?.attr("src")?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
-            Actor(nm, pic) to role
-        }.distinctBy { it.first.name }
+            val p0: String? = ps.firstOrNull()?.text()?.trim()
+            val altName: String? = img?.attr("alt")?.trim()
+            val nm: String = (if (!p0.isNullOrBlank()) p0 else altName) ?: continue
+            if (nm.isBlank() || !seen.add(nm)) continue
+            val role: String? = ps.getOrNull(1)?.text()?.trim()?.takeIf { it.isNotBlank() }
+            val picRaw: String? = img?.attr("src")
+            val pic: String? = if (picRaw.isNullOrBlank()) null else fixUrl(picRaw)
+            out.add(Actor(nm, pic) to role)
+        }
+        return out
+    }
 
     private suspend fun tmdbGet(url: String): JSONObject? =
         try {
@@ -201,19 +208,19 @@ class Dizibol : MainAPI() {
 
     private suspend fun loadMovie(url: String, doc: Document): LoadResponse {
         val ld = doc.ld("Movie")
-        val title = doc.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
-            ?: ld?.str("name") ?: "Film"
-        val og = doc.selectFirst("meta[property=og:image]")?.attr("content")
-        val poster = ld?.str("image") ?: og
-        val plot = doc.selectFirst("p.whitespace-pre-line")?.text()?.trim()
-            ?.takeIf { it.length > 20 } ?: ld?.str("description")
+        val h1: String? = doc.selectFirst("h1")?.text()?.trim()
+        val title: String = (if (!h1.isNullOrBlank()) h1 else ld?.str("name")) ?: "Film"
+        val og: String? = doc.selectFirst("meta[property=og:image]")?.attr("content")
+        val poster: String? = ld?.str("image") ?: og
+        val plotSite: String? = doc.selectFirst("p.whitespace-pre-line")?.text()?.trim()
+        val plot: String? = if (!plotSite.isNullOrBlank() && plotSite.length > 20) plotSite else ld?.str("description")
         val yr = ld?.str("datePublished")?.take(4)?.toIntOrNull()
         val dur = ld?.str("duration")?.let { d ->
             val h = Regex("(\\d+)H").find(d)?.groupValues?.get(1)?.toIntOrNull() ?: 0
             val mn = Regex("(\\d+)M").find(d)?.groupValues?.get(1)?.toIntOrNull() ?: 0
             (h * 60 + mn).takeIf { it > 0 }
         }
-        val tags = ld?.optJSONArray("genre")?.let { a -> (0 until a.length()).map { a.getString(it) } }
+        val tags: List<String> = ld?.optJSONArray("genre")?.let { a -> (0 until a.length()).map { a.getString(it) } }
             ?: doc.select("a[href*=/tur/]").map { it.text().trim() }.distinct()
         val rating = ld?.optJSONObject("aggregateRating")?.str("ratingValue")?.toDoubleOrNull()
         val cast = doc.siteCast()
@@ -237,18 +244,17 @@ class Dizibol : MainAPI() {
     )
 
     private fun Document.siteEpisodes(): List<SiteEp> {
-        val scope = selectFirst("#bolumler") ?: this
-        return scope.select("a[href*=/episode/]").mapNotNull { a ->
-            val href = fixUrl(a.attr("href"))
-            val m = Regex("/season/(\\d+)/episode/(\\d+)").find(href) ?: return@mapNotNull null
-            SiteEp(
-                href.substringBefore("#"),
-                m.groupValues[1].toInt(),
-                m.groupValues[2].toInt(),
-                a.selectFirst("p")?.text()?.trim()?.takeIf { it.isNotBlank() },
-                a.selectFirst("img")?.attr("src")?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
-            )
+        val scope: Element = this.selectFirst("#bolumler") ?: this
+        val out = ArrayList<SiteEp>()
+        for (a in scope.select("a[href*=/episode/]")) {
+            val href: String = fixUrl(a.attr("href"))
+            val m = Regex("/season/(\\d+)/episode/(\\d+)").find(href) ?: continue
+            val t: String? = a.selectFirst("p")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            val stillRaw: String? = a.selectFirst("img")?.attr("src")
+            val still: String? = if (stillRaw.isNullOrBlank()) null else fixUrl(stillRaw)
+            out.add(SiteEp(href.substringBefore("#"), m.groupValues[1].toInt(), m.groupValues[2].toInt(), t, still))
         }
+        return out
     }
 
     private suspend fun findTmdbTv(titles: List<String>, year: Int?, posterFile: String?): Int? {
@@ -274,56 +280,51 @@ class Dizibol : MainAPI() {
 
     private suspend fun loadSeries(url: String, doc: Document, isAnime: Boolean): LoadResponse {
         val ld = doc.ld("TVSeries")
-        val siteTitle = doc.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
-            ?: ld?.str("name") ?: "Dizi"
-        val altTitle = ld?.str("alternateName") ?: ""
-        val og = doc.selectFirst("meta[property=og:image]")?.attr("content")
-        val sitePoster = ld?.str("image") ?: og
+        val h1: String? = doc.selectFirst("h1")?.text()?.trim()
+        val siteTitle: String = (if (!h1.isNullOrBlank()) h1 else ld?.str("name")) ?: "Dizi"
+        val altTitle: String = ld?.str("alternateName") ?: ""
+        val og: String? = doc.selectFirst("meta[property=og:image]")?.attr("content")
+        val sitePoster: String? = ld?.str("image") ?: og
         val siteYear = ld?.str("startDate")?.take(4)?.toIntOrNull()
-        val sitePlot = doc.selectFirst("p.whitespace-pre-line")?.text()?.trim()
-            ?.takeIf { it.length > 20 } ?: ld?.str("description")
+        val plotSite: String? = doc.selectFirst("p.whitespace-pre-line")?.text()?.trim()
+        val sitePlot: String? = if (!plotSite.isNullOrBlank() && plotSite.length > 20) plotSite else ld?.str("description")
 
         // Sitedeki sezonlar ve bölümler (sadece sitede olanlar)
         val seasonNums = doc.select("#bolumler a[href*=sezon=]").mapNotNull {
             Regex("sezon=(\\d+)").find(it.attr("href"))?.groupValues?.get(1)?.toIntOrNull()
         }.distinct().sorted()
-        val siteEps: List<SiteEp> =
-            if (seasonNums.isEmpty()) doc.siteEpisodes()
-            else coroutineScope {
-                seasonNums.map { n ->
-                    async {
-                        try {
-                            app.get("$url?sezon=$n", headers = hdrs).document.siteEpisodes()
-                        } catch (e: Exception) {
-                            emptyList<SiteEp>()
-                        }
-                    }
-                }.awaitAll()
-            }.flatten()
+        val siteEps = ArrayList<SiteEp>()
+        if (seasonNums.isEmpty()) {
+            siteEps.addAll(doc.siteEpisodes())
+        } else {
+            for (n in seasonNums) {
+                try {
+                    siteEps.addAll(app.get("$url?sezon=$n", headers = hdrs).document.siteEpisodes())
+                } catch (e: Exception) {
+                }
+            }
+        }
         val eps = siteEps.distinctBy { it.season to it.episode }
             .sortedWith(compareBy({ it.season }, { it.episode }))
 
         // TMDB
         val posterFile = sitePoster?.substringAfterLast('/')?.substringBeforeLast('.')
         val tmdbId = findTmdbTv(listOf(altTitle, siteTitle), siteYear, posterFile)
-        val tv = tmdbId?.let {
+        val tv: JSONObject? = tmdbId?.let {
             tmdbGet(
                 "$tmdbApi/tv/$it?api_key=$tmdbKey&language=tr-TR" +
                         "&append_to_response=credits,videos&include_video_language=tr,en,null"
             )
         }
-        val seasonJson: Map<Int, JSONObject?> =
-            if (tmdbId == null) emptyMap()
-            else coroutineScope {
-                eps.map { it.season }.distinct().map { s ->
-                    async {
-                        s to tmdbGet("$tmdbApi/tv/$tmdbId/season/$s?api_key=$tmdbKey&language=tr-TR")
-                    }
-                }.awaitAll()
-            }.toMap()
+        val seasonJson = HashMap<Int, JSONObject?>()
+        if (tmdbId != null) {
+            for (s in eps.map { it.season }.distinct()) {
+                seasonJson[s] = tmdbGet("$tmdbApi/tv/$tmdbId/season/$s?api_key=$tmdbKey&language=tr-TR")
+            }
+        }
 
         val episodes = eps.map { e ->
-            val t = seasonJson[e.season]?.optJSONArray("episodes")?.let { arr ->
+            val t: JSONObject? = seasonJson[e.season]?.optJSONArray("episodes")?.let { arr ->
                 (0 until arr.length()).map { arr.getJSONObject(it) }
                     .firstOrNull { it.optInt("episode_number") == e.episode }
             }
@@ -338,11 +339,11 @@ class Dizibol : MainAPI() {
             }
         }
 
-        val poster = tv?.str("poster_path")?.let { "$tmdbImg/w500$it" } ?: sitePoster
-        val backdrop = tv?.str("backdrop_path")?.let { "$tmdbImg/w1280$it" } ?: og
-        val plot = tv?.str("overview") ?: sitePlot
+        val poster: String? = tv?.str("poster_path")?.let { "$tmdbImg/w500$it" } ?: sitePoster
+        val backdrop: String? = tv?.str("backdrop_path")?.let { "$tmdbImg/w1280$it" } ?: og
+        val plot: String? = tv?.str("overview") ?: sitePlot
         val year = tv?.str("first_air_date")?.take(4)?.toIntOrNull() ?: siteYear
-        val tags = tv?.optJSONArray("genres")?.let { a ->
+        val tags: List<String> = tv?.optJSONArray("genres")?.let { a ->
             (0 until a.length()).mapNotNull { a.getJSONObject(it).str("name") }
         } ?: doc.select("a[href*=/tur/]").map { it.text().trim() }.distinct()
         val rating = tv?.optDouble("vote_average")?.takeIf { it > 0 }
@@ -357,7 +358,7 @@ class Dizibol : MainAPI() {
             }
         val cast: List<Pair<Actor, String?>> =
             tmdbCast?.takeIf { it.isNotEmpty() } ?: doc.siteCast()
-        val trailerKey = tv?.optJSONObject("videos")?.optJSONArray("results")?.let { a ->
+        val trailerKey: String? = tv?.optJSONObject("videos")?.optJSONArray("results")?.let { a ->
             (0 until a.length()).map { a.getJSONObject(it) }
                 .firstOrNull { it.optString("site") == "YouTube" && it.optString("type") == "Trailer" }
                 ?.str("key")
