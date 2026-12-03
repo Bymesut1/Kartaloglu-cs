@@ -170,6 +170,36 @@ private fun isTurkish(lang: String): Boolean {
     return l == "tr" || l == "tur" || l.startsWith("turk")
 }
 
+// dosyaload.com yeni oynatıcı: <script id="dl-player-options" type="application/json">{source,tracks,...}</script>
+private val DL_OPTIONS = Regex(
+    """<script[^>]*id=["']dl-player-options["'][^>]*>(.*?)</script>""",
+    setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+)
+
+private data class DlOptions(val source: String?, val tracks: List<Pair<String, String>>)
+
+private fun dosyaloadOptions(html: String, embed: String): DlOptions? = runCatching {
+    val json = DL_OPTIONS.find(html)?.groupValues?.get(1)?.trim() ?: return@runCatching null
+    val o = JSONObject(json)
+    val origin = URI(embed).let { "${it.scheme}://${it.host}" }
+    fun abs(raw: String): String? {
+        val r = raw.trim()
+        if (r.isEmpty()) return null
+        return if (r.startsWith("/") && !r.startsWith("//")) origin + r else absUrl(r, embed)
+    }
+    val source = abs(o.optString("source"))
+    val arr = o.optJSONArray("tracks")
+    val tracks = (0 until (arr?.length() ?: 0)).mapNotNull { i ->
+        val tr = arr?.optJSONObject(i) ?: return@mapNotNull null
+        val kind = tr.optString("kind")
+        if (kind.isNotEmpty() && !kind.equals("captions", true) && !kind.equals("subtitles", true)) return@mapNotNull null
+        val url = abs(tr.optString("file")) ?: return@mapNotNull null
+        val lang = tr.optString("language").ifBlank { subLang(tr.optString("label") + " " + url) }
+        url to lang
+    }
+    DlOptions(source, tracks)
+}.getOrNull()
+
 private data class SiteEpisode(
     val href: String,
     val name: String,
@@ -887,7 +917,7 @@ class DiziFilmIzle : MainAPI() {
         scanSubs(text, pageUrl, seenSubs, subCb)
 
         val allEmbeds = Regex("""https?://[^"'\s<>]+/embed/[^"'\s<>]+""")
-            .findAll(text).map { it.value }.filter { it != pageUrl }.toList()
+            .findAll(text).map { it.value }.filter { it != pageUrl }.distinct().toList()
         val currentEpisode = Regex("""/bolum-(\d+)""").find(pageUrl)?.groupValues?.get(1)?.toIntOrNull()
         val embeds = currentEpisode?.let { number -> allEmbeds.getOrNull(number - 1)?.let { setOf(it) } }
             ?: allEmbeds.toSet()
@@ -904,6 +934,12 @@ class DiziFilmIzle : MainAPI() {
                 if (cookieHeader.isNotBlank()) put("Cookie", cookieHeader)
                 if (embedOrigin.isNotBlank()) put("Origin", embedOrigin)
             }
+            val dl = dosyaloadOptions(player, embed)
+            dl?.tracks?.forEach { (url, lang) ->
+                if (seenSubs.add(url)) {
+                    subCb.invoke(newSubtitleFile(lang, url) { this.headers = subHeaders(embed) })
+                }
+            }
             scanSubs(player, embed, seenSubs, subCb)
             val clear = decryptBePlayer(player)
             val video = clear?.let {
@@ -917,6 +953,16 @@ class DiziFilmIzle : MainAPI() {
                     (clear ?: "null").take(1500).replace("\n", " ")
             )
             if (video != null && video.startsWith("http")) emit(video, "Vidmixi", embed, playerHeaders)
+            val dlSource = dl?.source
+            if (dlSource != null) {
+                // Tarayıcı /list ve /m3u isteklerine çerez gerekmeden ulaşıyorsa çerezi segment sunucularına sızdırma.
+                val lean = if (embedOrigin.isNotBlank()) mapOf("Origin" to embedOrigin) else emptyMap()
+                val open = runCatching {
+                    app.get(dlSource, headers = browserHeaders + lean, referer = embed).code == 200
+                }.getOrDefault(false)
+                android.util.Log.i("DiziFilmIzle", "dosyaload source=$dlSource openWithoutCookie=$open tracks=${dl?.tracks?.size}")
+                emit(dlSource, "Dosyaload", embed, if (open) lean else playerHeaders)
+            }
         }
 
         for (m in MEDIA.findAll(text)) emit(m.value, "Direct", pageUrl)
