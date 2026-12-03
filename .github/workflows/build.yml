@@ -69,6 +69,7 @@ jobs:
           cp Pizle720/build/*.cs3 out/
           cp SinemaCC/build/*.cs3 out/
           cp Sine5/build/*.cs3 out/
+          cp Dizibal/build/*.cs3 out/
           cp Dizifilmi/build/*.cs3 out/
           cp YouTubeOriginal/build/*.cs3 out/
           cp build/plugins.json out/
