@@ -14,7 +14,7 @@ class SinemaCC : MainAPI() {
     override var lang = "tr"
     override val hasMainPage = true
     override val hasQuickSearch = false
-    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
+    override val supportedTypes = setOf(TvType.Movie)
 
     private val tmdbKey = "000316508321ce461cf81e7c6815eec7"
     private val tmdbApi = "https://api.themoviedb.org/3"
@@ -55,7 +55,7 @@ class SinemaCC : MainAPI() {
         "/tur/suc-filmleri/" to "Suç",
         "/tur/tarihi-filmler/" to "Tarih",
         "/tur/western-filmleri/" to "Western",
-        // "/tur/yetiskin-filmler/" to "Yetişkin +18",
+        "/tur/yetiskin-filmler/" to "Yetişkin +18",
 
         // Yapımcı / platform
         "/kanal/netflix/" to "Netflix",
@@ -75,25 +75,15 @@ class SinemaCC : MainAPI() {
         "/ulke/ingiltere/" to "İngiltere",
         "/ulke/fransa/" to "Fransa",
         "/ulke/italya/" to "İtalya",
-        "/ulke/rusya/" to "Rusya",
-
-        // Diziler (TMDB)
-        "tmdb:trending/tv/week" to "Diziler • Haftanın Trendleri",
-        "tmdb:tv/popular" to "Diziler • Popüler",
-        "tmdb:tv/top_rated" to "Diziler • En Yüksek Puanlı",
-        "tmdb:tv/on_the_air" to "Diziler • Yayında"
+        "/ulke/rusya/" to "Rusya"
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val items: List<SearchResponse> = if (request.data.startsWith("tmdb:")) {
-            tmdbTvList(request.data.removePrefix("tmdb:"), page)
-        } else {
-            val url = if (page <= 1) "$mainUrl${request.data}"
-            else "$mainUrl${request.data.trimEnd('/')}/page/$page/"
-            app.get(url, referer = "$mainUrl/").document
-                .select("div.film_kutusu")
-                .mapNotNull { it.toSearchResult() }
-        }
+        val url = if (page <= 1) "$mainUrl${request.data}"
+        else "$mainUrl${request.data.trimEnd('/')}/page/$page/"
+        val items = app.get(url, referer = "$mainUrl/").document
+            .select("div.film_kutusu")
+            .mapNotNull { it.toSearchResult() }
         return newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
     }
 
@@ -114,36 +104,12 @@ class SinemaCC : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val q = URLEncoder.encode(query, "UTF-8")
-        val site = app.get("$mainUrl/arama/?s=$q", referer = "$mainUrl/").document
+        return app.get("$mainUrl/arama/?s=$q", referer = "$mainUrl/").document
             .select("div.film_kutusu").mapNotNull { it.toSearchResult() }
-        val tv = runCatching {
-            app.get("$tmdbApi/search/tv?api_key=$tmdbKey&language=tr-TR&query=$q")
-                .parsedSafe<TmdbTvList>()?.results.orEmpty().mapNotNull { it.toSearch() }
-        }.getOrDefault(emptyList())
-        return site + tv
-    }
-
-    // ---------------------------------------------------------------- TMDB DİZİ LİSTESİ
-    private suspend fun tmdbTvList(path: String, page: Int): List<SearchResponse> {
-        return app.get("$tmdbApi/$path?api_key=$tmdbKey&language=tr-TR&page=$page")
-            .parsedSafe<TmdbTvList>()?.results.orEmpty().mapNotNull { it.toSearch() }
-    }
-
-    private fun TmdbTvItem.toSearch(): SearchResponse? {
-        val n = name ?: return null
-        val tvId = id ?: return null
-        val poster = posterPath?.let { "$tmdbImg/w500$it" }
-        return newTvSeriesSearchResponse(n, "tmdbtv:$tvId", TvType.TvSeries) {
-            this.posterUrl = poster
-        }
     }
 
     // ---------------------------------------------------------------- LOAD
     override suspend fun load(url: String): LoadResponse? {
-        if (url.startsWith("tmdbtv:")) {
-            return loadSeries(url.removePrefix("tmdbtv:").toIntOrNull() ?: return null)
-        }
-
         val doc = app.get(url, referer = "$mainUrl/").document
         val title = doc.selectFirst("h1.baslik")?.text()?.trim()?.removeSuffix(" İzle")?.trim()
             ?: return null
@@ -206,63 +172,6 @@ class SinemaCC : MainAPI() {
         }
     }
 
-    // ---------------------------------------------------------------- TMDB DİZİ DETAYI + BÖLÜMLER
-    private suspend fun loadSeries(id: Int): LoadResponse? {
-        val tv = app.get("$tmdbApi/tv/$id?api_key=$tmdbKey&language=tr-TR&append_to_response=credits,videos")
-            .parsedSafe<TmdbTv>() ?: return null
-        val title = tv.name ?: return null
-
-        val episodes: List<Episode> = tv.seasons.orEmpty()
-            .filter { (it.seasonNumber ?: 0) > 0 }
-            .amap { s ->
-                val sn = s.seasonNumber ?: return@amap emptyList<Episode>()
-                val season = app.get("$tmdbApi/tv/$id/season/$sn?api_key=$tmdbKey&language=tr-TR")
-                    .parsedSafe<TmdbSeason>()
-                season?.episodes.orEmpty().mapNotNull { e ->
-                    val en = e.episodeNumber ?: return@mapNotNull null
-                    val epName = e.name
-                    val epDesc = e.overview
-                    val epStill = e.stillPath?.let { "$tmdbImg/w300$it" }
-                    val epRuntime = e.runtime
-                    val epDate = e.airDate
-                    newEpisode("tmdbep:$id:$sn:$en") {
-                        this.name = epName
-                        this.season = sn
-                        this.episode = en
-                        this.posterUrl = epStill
-                        this.description = epDesc
-                        this.runTime = epRuntime
-                        addDate(epDate)
-                    }
-                }
-            }.flatten()
-
-        val actors: List<Pair<Actor, String?>> = tv.credits?.cast.orEmpty().take(30).mapNotNull { c ->
-            val n = c.name ?: return@mapNotNull null
-            Actor(n, c.profilePath?.let { "$tmdbImg/w185$it" }) to c.character
-        }
-        val trailerUrl = tv.videos?.results.orEmpty()
-            .firstOrNull { it.site == "YouTube" && it.type == "Trailer" }?.key
-            ?.let { "https://www.youtube.com/watch?v=$it" }
-        val poster = tv.posterPath?.let { "$tmdbImg/w500$it" }
-        val backdrop = tv.backdropPath?.let { "$tmdbImg/w1280$it" }
-        val plotV = tv.overview
-        val yearV = tv.firstAirDate?.take(4)?.toIntOrNull()
-        val tagsV = tv.genres.orEmpty().mapNotNull { it.name }
-        val ratingV = tv.voteAverage
-
-        return newTvSeriesLoadResponse(title, "tmdbtv:$id", TvType.TvSeries, episodes) {
-            this.posterUrl = poster
-            this.backgroundPosterUrl = backdrop
-            this.plot = plotV
-            this.year = yearV
-            this.tags = tagsV
-            this.score = Score.from10(ratingV)
-            addActors(actors)
-            trailerUrl?.let { addTrailer(it) }
-        }
-    }
-
     // ---------------------------------------------------------------- LINKLER
     override suspend fun loadLinks(
         data: String,
@@ -270,9 +179,6 @@ class SinemaCC : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        // sinemacc.com'da dizi kaynağı yok; TMDB bölümleri için burada link üretilmiyor.
-        if (data.startsWith("tmdbep:")) return false
-
         val doc = app.get(data, referer = "$mainUrl/").document
         var found = false
         for (fr in doc.select("iframe[data-vsrc]")) {
@@ -352,37 +258,4 @@ class SinemaCC : MainAPI() {
         @JsonProperty("credits") val credits: TmdbCredits? = null,
         @JsonProperty("videos") val videos: TmdbVideos? = null
     )
-
-    data class TmdbTvItem(
-        @JsonProperty("id") val id: Int? = null,
-        @JsonProperty("name") val name: String? = null,
-        @JsonProperty("poster_path") val posterPath: String? = null
-    )
-    data class TmdbTvList(@JsonProperty("results") val results: List<TmdbTvItem>? = null)
-
-    data class TmdbGenre(@JsonProperty("name") val name: String? = null)
-    data class TmdbSeasonInfo(@JsonProperty("season_number") val seasonNumber: Int? = null)
-    data class TmdbTv(
-        @JsonProperty("name") val name: String? = null,
-        @JsonProperty("overview") val overview: String? = null,
-        @JsonProperty("poster_path") val posterPath: String? = null,
-        @JsonProperty("backdrop_path") val backdropPath: String? = null,
-        @JsonProperty("first_air_date") val firstAirDate: String? = null,
-        @JsonProperty("vote_average") val voteAverage: Double? = null,
-        @JsonProperty("genres") val genres: List<TmdbGenre>? = null,
-        @JsonProperty("seasons") val seasons: List<TmdbSeasonInfo>? = null,
-        @JsonProperty("credits") val credits: TmdbCredits? = null,
-        @JsonProperty("videos") val videos: TmdbVideos? = null
-    )
-
-    data class TmdbEpisode(
-        @JsonProperty("name") val name: String? = null,
-        @JsonProperty("overview") val overview: String? = null,
-        @JsonProperty("episode_number") val episodeNumber: Int? = null,
-        @JsonProperty("season_number") val seasonNumber: Int? = null,
-        @JsonProperty("still_path") val stillPath: String? = null,
-        @JsonProperty("air_date") val airDate: String? = null,
-        @JsonProperty("runtime") val runtime: Int? = null
-    )
-    data class TmdbSeason(@JsonProperty("episodes") val episodes: List<TmdbEpisode>? = null)
 }
