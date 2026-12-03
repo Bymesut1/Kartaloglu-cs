@@ -453,26 +453,57 @@ class Dizifilmi : MainAPI() {
         val quality = Regex("\"label\"\\s*:\\s*\"(\\d+)").find(text)?.groupValues?.get(1)?.toIntOrNull()
             ?: Qualities.Unknown.value
 
+        val hdrs = mapOf(
+            "Origin" to origin,
+            "Referer" to "$origin/",
+            "User-Agent" to UA,
+            "Accept" to "*/*"
+        )
+
         files.forEach { file ->
-            val type = if (file.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+            val isHls = file.contains(".m3u8")
+            val type = if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+            // Bazı CDN sunucuları (örn. didy) 400 dönüyor; çalışan aynı yol başka sunucuda aranır.
+            val finalUrl = if (isHls) pickWorkingUrl(file, hdrs, "$origin/") else file
             callback.invoke(
                 newExtractorLink(
                     name,
                     if (label.isNotBlank()) "$name $label" else name,
-                    file,
+                    finalUrl,
                     type
                 ) {
                     this.referer = "$origin/"
                     this.quality = quality
-                    this.headers = mapOf(
-                        "Origin" to origin,
-                        "Referer" to "$origin/",
-                        "User-Agent" to "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36",
-                        "Accept" to "*/*"
-                    )
+                    this.headers = hdrs
                 }
             )
         }
         return true
+    }
+
+    // ------------------------------------------------------------------ CDN yedekleme
+
+    private val cdnMirrors = listOf("sam", "lisa", "elly", "zico", "didy")
+
+    private suspend fun isPlayable(url: String, hdrs: Map<String, String>, ref: String): Boolean =
+        runCatching {
+            val r = app.get(url, headers = hdrs, referer = ref, timeout = 15)
+            r.code == 200 && r.text.contains("#EXTM3U")
+        }.getOrDefault(false)
+
+    private suspend fun pickWorkingUrl(url: String, hdrs: Map<String, String>, ref: String): String {
+        if (isPlayable(url, hdrs, ref)) return url
+        val m = Regex("^(https?://)([a-z0-9-]+)(\\.tyuopix\\.com/.*)$").find(url) ?: return url
+        for (host in cdnMirrors) {
+            if (host == m.groupValues[2]) continue
+            val alt = m.groupValues[1] + host + m.groupValues[3]
+            if (isPlayable(alt, hdrs, ref)) return alt
+        }
+        return url
+    }
+
+    companion object {
+        private const val UA =
+            "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
     }
 }
