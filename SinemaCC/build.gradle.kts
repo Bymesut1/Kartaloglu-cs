@@ -1,5 +1,9 @@
 version = 1
 
+android {
+    namespace = "com.bymesut1"
+}
+
 cloudstream {
     description = "SinemaCC - Filmler (TMDB oyuncu/dizi desteği)"
     authors = listOf("Bymesut1")
