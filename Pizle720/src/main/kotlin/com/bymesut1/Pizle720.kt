@@ -529,25 +529,57 @@ class Pizle720 : MainAPI() {
         hdr["Origin"] = "https://" + embedUrl.substringAfter("://").substringBefore("/")
         hdr["User-Agent"] = ua
 
-        // Ana listeden çözünürlüğü oku (kalite etiketi için)
-        var quality = Qualities.Unknown.value
+        // Ana liste (/list/...) tek kullanımlık olabiliyor: BİR KEZ biz okuyup içindeki video listelerini (/m3u/...)
+        // doğrudan oynatıcıya veriyoruz. Böylece oynatıcı/önizleme aynı ana listeyi tekrar çekip 404 almaz.
+        val variants = ArrayList<Pair<String, Int>>()
+        var masterText = ""
         try {
-            val master = app.get(loc, headers = hdr).text
-            val h = Regex("""RESOLUTION=\d+x(\d+)""").find(master)?.groupValues?.get(1)?.toIntOrNull()
-            if (h != null) quality = h
+            val r = app.get(loc, headers = hdr)
+            masterText = r.text
+            log("master kod=${r.code} len=${masterText.length}")
         } catch (e: java.util.concurrent.CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            log("master hata ${e.message?.take(60)}")
         }
+        if (masterText.contains("#EXT-X-STREAM-INF")) {
+            val lines = masterText.lines().map { it.trim() }
+            for (i in lines.indices) {
+                if (!lines[i].startsWith("#EXT-X-STREAM-INF")) continue
+                val h = Regex("""RESOLUTION=\d+x(\d+)""").find(lines[i])?.groupValues?.get(1)?.toIntOrNull()
+                val u = lines.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") } ?: continue
+                val abs = if (u.startsWith("http")) u else try {
+                    java.net.URI(loc).resolve(u).toString()
+                } catch (_: Exception) {
+                    continue
+                }
+                variants.add(Pair(abs, h ?: Qualities.Unknown.value))
+            }
+        }
+        log("varyant sayısı=${variants.size}")
 
         val linkName = if (label.isBlank()) name else "$name - $label"
-        callback(
-            newExtractorLink(name, linkName, loc, ExtractorLinkType.M3U8) {
-                this.referer = embedUrl
-                this.quality = quality
-                this.headers = hdr
+        if (variants.isNotEmpty()) {
+            for ((vu, q) in variants.distinctBy { it.first }) {
+                val qn = if (q > 0) " ${q}p" else ""
+                callback(
+                    newExtractorLink(name, "$linkName$qn", vu, ExtractorLinkType.M3U8) {
+                        this.referer = embedUrl
+                        this.quality = q
+                        this.headers = hdr
+                    }
+                )
             }
-        )
+        } else {
+            // Ana liste okunamadıysa eski yöntem: ana liste adresini olduğu gibi ver
+            callback(
+                newExtractorLink(name, linkName, loc, ExtractorLinkType.M3U8) {
+                    this.referer = embedUrl
+                    this.quality = Qualities.Unknown.value
+                    this.headers = hdr
+                }
+            )
+        }
         return true
     }
 
