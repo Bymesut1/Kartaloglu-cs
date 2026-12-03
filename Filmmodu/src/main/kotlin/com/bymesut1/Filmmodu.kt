@@ -666,6 +666,52 @@ class Filmmodu : MainAPI() {
                     }
                 }
             }
+
+            // Yeni dosyaload oynatıcısı: şifreli bePlayer yok, düz JSON (#dl-player-options) var.
+            val dlJson = Regex(
+                """<script[^>]*id=["']dl-player-options["'][^>]*>(.*?)</script>""",
+                setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+            ).find(embedHtml)?.groupValues?.getOrNull(1)?.trim()
+            if (!dlJson.isNullOrBlank()) {
+                val o = JSONObject(dlJson)
+                fun absU(raw: String): String? {
+                    val r = raw.trim()
+                    return when {
+                        r.isEmpty() -> null
+                        r.startsWith("http") -> r
+                        r.startsWith("//") -> "https:$r"
+                        r.startsWith("/") -> hostOrigin + r
+                        else -> "$hostOrigin/$r"
+                    }
+                }
+                val source = absU(o.optString("source"))
+                val tracks = o.optJSONArray("tracks")
+                if (tracks != null) {
+                    for (i in 0 until tracks.length()) {
+                        val tr = tracks.optJSONObject(i) ?: continue
+                        val kind = tr.optString("kind")
+                        if (kind.isNotEmpty() && !kind.equals("captions", true) && !kind.equals("subtitles", true)) continue
+                        val subUrl = absU(tr.optString("file")) ?: continue
+                        if (subUrl.contains("thumbs", ignoreCase = true)) continue
+                        val label = tr.optString("label").takeIf { it.isNotBlank() }
+                            ?: tr.optString("language").takeIf { it.isNotBlank() } ?: "Türkçe"
+                        subtitleCallback.invoke(SubtitleFile(label, subUrl))
+                    }
+                }
+                Log.d("FilmmoduDBG", "dl-player-options source=$source tracks=${tracks?.length()}")
+                if (source != null) {
+                    emitPlaylist(
+                        listUrl = source,
+                        label = "$name (Dosyaload)",
+                        referer = embedUrl,
+                        embedUrl = embedUrl,
+                        cookies = embedCookies,
+                        extraCandidates = emptyList(),
+                        callback = callback
+                    )
+                    return true
+                }
+            }
         } catch (_: Exception) {
         }
 
