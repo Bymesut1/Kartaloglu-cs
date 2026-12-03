@@ -1,4 +1,4 @@
-version = 2
+version = 3
 
 dependencies {
     implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.13.1")
