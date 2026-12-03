@@ -4,6 +4,9 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -144,7 +147,7 @@ class Dizibol : MainAPI() {
         return null
     }
 
-    private fun Document.siteCast(): List<ActorData> =
+    private fun Document.siteCast(): List<Pair<Actor, String?>> =
         select("a[href*=/oyuncu/]").mapNotNull { a ->
             val img = a.selectFirst("img")
             val ps = a.select("p")
@@ -152,8 +155,8 @@ class Dizibol : MainAPI() {
                 ?: img?.attr("alt")?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val role = ps.getOrNull(1)?.text()?.trim()?.takeIf { it.isNotBlank() }
             val pic = img?.attr("src")?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
-            ActorData(Actor(nm, pic), roleString = role)
-        }.distinctBy { it.actor.name }
+            Actor(nm, pic) to role
+        }.distinctBy { it.first.name }
 
     private suspend fun tmdbGet(url: String): JSONObject? =
         try {
@@ -286,12 +289,16 @@ class Dizibol : MainAPI() {
         }.distinct().sorted()
         val siteEps: List<SiteEp> =
             if (seasonNums.isEmpty()) doc.siteEpisodes()
-            else seasonNums.apmap { n ->
-                try {
-                    app.get("$url?sezon=$n", headers = hdrs).document.siteEpisodes()
-                } catch (e: Exception) {
-                    emptyList()
-                }
+            else coroutineScope {
+                seasonNums.map { n ->
+                    async {
+                        try {
+                            app.get("$url?sezon=$n", headers = hdrs).document.siteEpisodes()
+                        } catch (e: Exception) {
+                            emptyList<SiteEp>()
+                        }
+                    }
+                }.awaitAll()
             }.flatten()
         val eps = siteEps.distinctBy { it.season to it.episode }
             .sortedWith(compareBy({ it.season }, { it.episode }))
@@ -307,8 +314,12 @@ class Dizibol : MainAPI() {
         }
         val seasonJson: Map<Int, JSONObject?> =
             if (tmdbId == null) emptyMap()
-            else eps.map { it.season }.distinct().apmap { s ->
-                s to tmdbGet("$tmdbApi/tv/$tmdbId/season/$s?api_key=$tmdbKey&language=tr-TR")
+            else coroutineScope {
+                eps.map { it.season }.distinct().map { s ->
+                    async {
+                        s to tmdbGet("$tmdbApi/tv/$tmdbId/season/$s?api_key=$tmdbKey&language=tr-TR")
+                    }
+                }.awaitAll()
             }.toMap()
 
         val episodes = eps.map { e ->
@@ -336,16 +347,16 @@ class Dizibol : MainAPI() {
         } ?: doc.select("a[href*=/tur/]").map { it.text().trim() }.distinct()
         val rating = tv?.optDouble("vote_average")?.takeIf { it > 0 }
             ?: ld?.optJSONObject("aggregateRating")?.str("ratingValue")?.toDoubleOrNull()
-        val cast: List<ActorData> = tv?.optJSONObject("credits")?.optJSONArray("cast")?.let { a ->
-            (0 until minOf(a.length(), 25)).mapNotNull { i ->
-                val o = a.getJSONObject(i)
-                val nm = o.str("name") ?: return@mapNotNull null
-                ActorData(
-                    Actor(nm, o.str("profile_path")?.let { "$tmdbImg/w185$it" }),
-                    roleString = o.str("character")
-                )
+        val tmdbCast: List<Pair<Actor, String?>>? =
+            tv?.optJSONObject("credits")?.optJSONArray("cast")?.let { a ->
+                (0 until minOf(a.length(), 25)).mapNotNull { i ->
+                    val o = a.getJSONObject(i)
+                    val nm = o.str("name") ?: return@mapNotNull null
+                    Actor(nm, o.str("profile_path")?.let { "$tmdbImg/w185$it" }) to o.str("character")
+                }
             }
-        }?.takeIf { it.isNotEmpty() } ?: doc.siteCast()
+        val cast: List<Pair<Actor, String?>> =
+            tmdbCast?.takeIf { it.isNotEmpty() } ?: doc.siteCast()
         val trailerKey = tv?.optJSONObject("videos")?.optJSONArray("results")?.let { a ->
             (0 until a.length()).map { a.getJSONObject(it) }
                 .firstOrNull { it.optString("site") == "YouTube" && it.optString("type") == "Trailer" }
@@ -441,11 +452,12 @@ class Dizibol : MainAPI() {
                 this.headers = h
             }
         )
-        json.optJSONArray("subs")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                val s = arr.optJSONObject(i) ?: continue
+        val subs = json.optJSONArray("subs")
+        if (subs != null) {
+            for (i in 0 until subs.length()) {
+                val s = subs.optJSONObject(i) ?: continue
                 val src = s.str("src") ?: continue
-                subtitleCallback(SubtitleFile(s.str("label") ?: s.str("lang") ?: "Türkçe", src))
+                subtitleCallback(newSubtitleFile(s.str("label") ?: s.str("lang") ?: "Türkçe", src))
             }
         }
         return true
