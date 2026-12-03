@@ -176,10 +176,14 @@ class Dizibal : MainAPI() {
         val href = cleanUrl(attr("href"))
         if (!cardRegex.matches(href)) return null
         val title = selectFirst("h3")?.text()?.trim()?.takeIf { it.isNotBlank() } ?: return null
-        val imgEl = selectFirst("img")
-        val poster = imgEl?.let { it.attr("src").ifBlank { it.attr("data-src") } }
-            ?.takeIf { it.isNotBlank() }
-        val year = selectFirst("p")?.text()?.let { Regex("""\d{4}""").find(it)?.value?.toIntOrNull() }
+        val imgEl: Element? = selectFirst("img")
+        val imgSrc: String? = imgEl?.attr("src")
+        val imgLazy: String? = imgEl?.attr("data-src")
+        val poster: String? = if (!imgSrc.isNullOrBlank()) imgSrc
+        else if (!imgLazy.isNullOrBlank()) imgLazy
+        else null
+        val yearText: String? = selectFirst("p")?.text()
+        val year = yearText?.let { Regex("""\d{4}""").find(it)?.value?.toIntOrNull() }
 
         return if (href.contains("/movie/")) {
             newMovieSearchResponse(title, href, TvType.Movie) {
@@ -287,13 +291,21 @@ class Dizibal : MainAPI() {
         // Oyuncu kadrosu: isim + görsel + rol
         val actors = ArrayList<Pair<Actor, String?>>()
         val seen = HashSet<String>()
-        doc.select("#cast-grid a[href*=/oyuncu/]").forEach { a ->
+        val castLinks = doc.select("#cast-grid a[href*=/oyuncu/]")
+        for (ci in 0 until castLinks.size) {
+            val a: Element = castLinks[ci]
             val ps = a.select("p")
-            val name = ps.getOrNull(0)?.text()?.trim()?.takeIf { it.isNotBlank() }
-                ?: a.selectFirst("img")?.attr("alt")?.takeIf { it.isNotBlank() }
+            val pName: String? = if (ps.size > 0) ps[0].text().trim() else null
+            val pRole: String? = if (ps.size > 1) ps[1].text().trim() else null
+            val imgEl: Element? = a.selectFirst("img")
+            val imgAlt: String? = imgEl?.attr("alt")
+            val name: String? = if (!pName.isNullOrBlank()) pName
+            else if (!imgAlt.isNullOrBlank()) imgAlt
+            else null
             if (name != null && seen.add(name)) {
-                val image = a.selectFirst("img")?.attr("src")?.takeIf { it.isNotBlank() }
-                val role = ps.getOrNull(1)?.text()?.trim()?.takeIf { it.isNotBlank() }
+                val imgSrc: String? = imgEl?.attr("src")
+                val image: String? = if (!imgSrc.isNullOrBlank()) imgSrc else null
+                val role: String? = if (!pRole.isNullOrBlank()) pRole else null
                 actors.add(Pair(Actor(name, image), role))
             }
         }
@@ -360,20 +372,23 @@ class Dizibal : MainAPI() {
     private fun parseSiteEpisodes(doc: Document): List<SiteEp> {
         val re = Regex("""/season/(\d+)/episode/(\d+)""")
         val out = ArrayList<SiteEp>()
-        doc.select("a.group[href*=/episode/]").forEach { a ->
+        val links = doc.select("a.group[href*=/episode/]")
+        for (li in 0 until links.size) {
+            val a: Element = links[li]
             val href = cleanUrl(a.attr("href"))
-            val m = re.find(href)
-            if (m != null) {
-                out.add(
-                    SiteEp(
-                        season = m.groupValues[1].toInt(),
-                        episode = m.groupValues[2].toInt(),
-                        url = href,
-                        name = a.selectFirst("p")?.text()?.trim()?.takeIf { it.isNotBlank() },
-                        image = a.selectFirst("img")?.attr("src")?.takeIf { it.isNotBlank() }
-                    )
+            val m = re.find(href) ?: continue
+            val nameText: String? = a.selectFirst("p")?.text()?.trim()
+            val imgEl: Element? = a.selectFirst("img")
+            val imgSrc: String? = imgEl?.attr("src")
+            out.add(
+                SiteEp(
+                    season = m.groupValues[1].toInt(),
+                    episode = m.groupValues[2].toInt(),
+                    url = href,
+                    name = if (!nameText.isNullOrBlank()) nameText else null,
+                    image = if (!imgSrc.isNullOrBlank()) imgSrc else null
                 )
-            }
+            )
         }
         return out
     }
@@ -390,9 +405,14 @@ class Dizibal : MainAPI() {
         val siteYear = ld?.str("startDate")?.take(4)?.toIntOrNull()
 
         // Sitedeki sezonlar ve bölümler (sadece sitede olanlar)
-        val seasonNums = doc.select("a[href*=sezon=]").mapNotNull {
-            Regex("""sezon=(\d+)""").find(it.attr("href"))?.groupValues?.get(1)?.toIntOrNull()
-        }.distinct().sorted()
+        val seasonSet = java.util.TreeSet<Int>()
+        val seasonLinks = doc.select("a[href*=sezon=]")
+        for (si in 0 until seasonLinks.size) {
+            val a: Element = seasonLinks[si]
+            Regex("""sezon=(\d+)""").find(a.attr("href"))?.groupValues?.get(1)?.toIntOrNull()
+                ?.let { seasonSet.add(it) }
+        }
+        val seasonNums = seasonSet.toList()
 
         val seasonDocs = seasonNums.amap { n ->
             try {
