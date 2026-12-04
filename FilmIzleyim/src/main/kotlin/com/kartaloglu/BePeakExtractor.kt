@@ -45,7 +45,7 @@ open class BePeakExtractor : ExtractorApi() {
                     var v = document.querySelector('video');
                     if (v) { v.muted = true; v.play(); }
                 } catch (e) {}
-                if (n > 25) clearInterval(t);
+                if (n > 35) clearInterval(t);
             }, 1000);
         })();
     """.trimIndent()
@@ -59,9 +59,10 @@ open class BePeakExtractor : ExtractorApi() {
         val resolver = WebViewResolver(
             interceptUrl = Regex("""/list/[A-Za-z0-9+/=_\-]{20,}"""),
             additionalUrls = listOf(Regex("""\.vtt""")),
+            useOkhttp = false,
             script = autoPlayScript,
             scriptCallback = { },
-            timeout = 30_000L
+            timeout = 40_000L
         )
         val (req, extra) = resolver.resolveUsingWebView(url, referer ?: "https://filmizleyim.com/")
         val m3u8 = req?.url?.toString() ?: return
