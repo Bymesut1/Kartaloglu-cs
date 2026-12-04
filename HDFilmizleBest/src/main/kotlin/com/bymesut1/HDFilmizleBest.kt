@@ -3,10 +3,8 @@ package com.bymesut1
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
-import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import org.json.JSONArray
+import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -63,6 +61,18 @@ class HDFilmizleBest : MainAPI() {
         MainPageData("$y Filmleri", "$mainUrl/yil/$y/")
     } + countries.map { (slug, ad) ->
         MainPageData("$ad Filmleri", "$mainUrl/ulke/$slug/")
+    }
+
+    // ---------------------------------------------------------------- JSON YARDIMCILARI
+    private fun JSONObject.str(key: String): String? {
+        if (isNull(key)) return null
+        val v = optString(key, "")
+        return if (v.isBlank() || v == "null") null else v
+    }
+
+    private fun JSONArray?.objects(): List<JSONObject> {
+        if (this == null) return emptyList()
+        return (0 until length()).mapNotNull { optJSONObject(it) }
     }
 
     // ---------------------------------------------------------------- ANA SAYFA
@@ -130,8 +140,11 @@ class HDFilmizleBest : MainAPI() {
     }
 
     private suspend fun autocomplete(query: String): List<SearchResponse> {
-        val nonce = nonceCache ?: nonceRegex.find(app.get("$mainUrl/").text)
-            ?.groupValues?.get(1).also { nonceCache = it }
+        var nonce = nonceCache
+        if (nonce == null) {
+            nonce = nonceRegex.find(app.get("$mainUrl/").text)?.groupValues?.get(1)
+            nonceCache = nonce
+        }
         val q = URLEncoder.encode(query, "UTF-8")
         val txt = app.get(
             "$mainUrl/ajax/autocomplete/?s=$q&lang=tr",
@@ -141,7 +154,8 @@ class HDFilmizleBest : MainAPI() {
             ),
             referer = "$mainUrl/"
         ).text
-        val html = tryParseJson<AutoResp>(txt)?.kayitlar ?: return emptyList()
+        val html = runCatching { JSONObject(txt).str("kayitlar") }.getOrNull()
+            ?: return emptyList()
         return Jsoup.parse(html).select("a[href]").mapNotNull { a ->
             val href = fixUrlNull(a.attr("href")) ?: return@mapNotNull null
             val isSeries = href.contains("/dizi/")
@@ -257,12 +271,12 @@ class HDFilmizleBest : MainAPI() {
         val imdbId = doc.selectFirst(".imdb-link")?.attr("data-id")?.takeIf { it.startsWith("tt") }
 
         val tvId = findTmdbTv(imdbId, title, siteYear)
-        val tv = tvId?.let { fetchTmdbTv(it) }
+        val tv = if (tvId != null) fetchTmdbTv(tvId) else null
         val tmdbEps = if (tvId != null) tmdbEpisodes(tvId, siteEps.map { it.season }.toSet())
         else emptyMap()
 
         val sitePoster = doc.sitePoster()
-        val poster = tv?.poster_path?.let { "$tmdbImg/w500$it" } ?: sitePoster
+        val poster = tv?.poster?.let { "$tmdbImg/w500$it" } ?: sitePoster
 
         val episodes = siteEps.map { se ->
             val tm = tmdbEps[se.season to se.episode]
@@ -270,30 +284,29 @@ class HDFilmizleBest : MainAPI() {
                 this.name = tm?.name?.takeIf { it.isNotBlank() } ?: se.name
                 this.season = se.season
                 this.episode = se.episode
-                this.posterUrl = tm?.still_path?.let { "$tmdbImg/w300$it" } ?: poster
+                this.posterUrl = tm?.still?.let { "$tmdbImg/w300$it" } ?: poster
                 this.description = tm?.overview?.takeIf { it.isNotBlank() }
-                addDate(tm?.air_date)
+                addDate(tm?.airDate)
             }
         }
 
         val recs = doc.select(".related a.item[href]").mapNotNull { it.toSearchResult() }
             .distinctBy { it.url }
 
-        val tmdbActors = tv?.credits?.cast.orEmpty().filter { !it.name.isNullOrBlank() }.take(25)
-            .map { c ->
-                ActorData(
-                    Actor(c.name.orEmpty(), c.profile_path?.let { "$tmdbImg/w185$it" }),
-                    roleString = c.character?.takeIf { it.isNotBlank() }
-                )
-            }
+        val tmdbActors = tv?.cast.orEmpty().map { c ->
+            ActorData(
+                Actor(c.name, c.profile?.let { "$tmdbImg/w185$it" }),
+                roleString = c.character
+            )
+        }
 
         return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
             this.posterUrl = poster
-            this.backgroundPosterUrl = tv?.backdrop_path?.let { "$tmdbImg/w1280$it" } ?: doc.siteBackdrop()
-            this.year = tv?.first_air_date?.take(4)?.toIntOrNull() ?: siteYear
+            this.backgroundPosterUrl = tv?.backdrop?.let { "$tmdbImg/w1280$it" } ?: doc.siteBackdrop()
+            this.year = tv?.firstAir?.take(4)?.toIntOrNull() ?: siteYear
             this.plot = tv?.overview?.takeIf { it.isNotBlank() } ?: doc.sitePlot()
-            this.tags = tv?.genres?.mapNotNull { it.name }?.takeIf { it.isNotEmpty() } ?: doc.siteTags()
-            (tv?.vote_average?.takeIf { it > 0 } ?: doc.siteScore())?.let { this.score = Score.from10(it) }
+            this.tags = tv?.genres?.takeIf { it.isNotEmpty() } ?: doc.siteTags()
+            (tv?.vote?.takeIf { it > 0 } ?: doc.siteScore())?.let { this.score = Score.from10(it) }
             this.actors = if (tmdbActors.isNotEmpty()) tmdbActors else doc.siteActors()
             this.recommendations = recs
             addTrailer(doc.siteTrailer())
@@ -301,74 +314,100 @@ class HDFilmizleBest : MainAPI() {
     }
 
     // ---------------------------------------------------------------- TMDB
+    private data class TmdbCast(val name: String, val character: String?, val profile: String?)
+
+    private data class TmdbTv(
+        val overview: String?,
+        val poster: String?,
+        val backdrop: String?,
+        val firstAir: String?,
+        val vote: Double?,
+        val genres: List<String>,
+        val cast: List<TmdbCast>
+    )
+
+    private data class TmdbEpisode(
+        val number: Int,
+        val name: String?,
+        val overview: String?,
+        val still: String?,
+        val airDate: String?
+    )
+
+    private suspend fun tmdbJson(path: String, params: String): JSONObject? = runCatching {
+        JSONObject(app.get("$tmdbApi/$path?api_key=$tmdbKey&$params").text)
+    }.getOrNull()
+
+    private fun JSONObject.firstId(): Int? =
+        optJSONArray("results")?.optJSONObject(0)?.optInt("id", 0)?.takeIf { it > 0 }
+
     private suspend fun findTmdbTv(imdbId: String?, title: String, year: Int?): Int? {
         if (!imdbId.isNullOrBlank()) {
-            val r = runCatching {
-                tryParseJson<TmdbFind>(
-                    app.get("$tmdbApi/find/$imdbId?api_key=$tmdbKey&external_source=imdb_id&language=tr-TR").text
-                )
-            }.getOrNull()
-            r?.tv_results?.firstOrNull()?.id?.let { return it }
+            val id = tmdbJson("find/$imdbId", "external_source=imdb_id&language=tr-TR")
+                ?.optJSONArray("tv_results")?.optJSONObject(0)?.optInt("id", 0)
+                ?.takeIf { it > 0 }
+            if (id != null) return id
         }
         val q = URLEncoder.encode(title, "UTF-8")
         if (year != null) {
-            val r = runCatching {
-                tryParseJson<TmdbSearch>(
-                    app.get("$tmdbApi/search/tv?api_key=$tmdbKey&language=tr-TR&query=$q&first_air_date_year=$year").text
-                )
-            }.getOrNull()
-            r?.results?.firstOrNull()?.id?.let { return it }
+            val id = tmdbJson("search/tv", "language=tr-TR&query=$q&first_air_date_year=$year")?.firstId()
+            if (id != null) return id
         }
-        val r = runCatching {
-            tryParseJson<TmdbSearch>(
-                app.get("$tmdbApi/search/tv?api_key=$tmdbKey&language=tr-TR&query=$q").text
-            )
-        }.getOrNull()
-        return r?.results?.firstOrNull()?.id
+        return tmdbJson("search/tv", "language=tr-TR&query=$q")?.firstId()
     }
 
     private suspend fun fetchTmdbTv(id: Int): TmdbTv? {
-        val tr = runCatching {
-            tryParseJson<TmdbTv>(
-                app.get("$tmdbApi/tv/$id?api_key=$tmdbKey&language=tr-TR&append_to_response=credits").text
-            )
-        }.getOrNull() ?: return null
-        if (!tr.overview.isNullOrBlank()) return tr
-        val en = runCatching {
-            tryParseJson<TmdbTv>(app.get("$tmdbApi/tv/$id?api_key=$tmdbKey&language=en-US").text)
-        }.getOrNull()
-        return tr.copy(overview = en?.overview, poster_path = tr.poster_path ?: en?.poster_path)
+        val tr = tmdbJson("tv/$id", "language=tr-TR&append_to_response=credits") ?: return null
+        var overview = tr.str("overview")
+        var poster = tr.str("poster_path")
+        if (overview == null) {
+            val en = tmdbJson("tv/$id", "language=en-US")
+            overview = en?.str("overview")
+            if (poster == null) poster = en?.str("poster_path")
+        }
+        val genres = tr.optJSONArray("genres").objects().mapNotNull { it.str("name") }
+        val cast = tr.optJSONObject("credits")?.optJSONArray("cast").objects().take(25)
+            .mapNotNull { c ->
+                val n = c.str("name") ?: return@mapNotNull null
+                TmdbCast(n, c.str("character"), c.str("profile_path"))
+            }
+        val vote = if (tr.has("vote_average") && !tr.isNull("vote_average"))
+            tr.optDouble("vote_average", 0.0) else null
+        return TmdbTv(
+            overview, poster, tr.str("backdrop_path"), tr.str("first_air_date"),
+            vote, genres, cast
+        )
     }
+
+    private fun parseEpisodes(json: JSONObject?): List<TmdbEpisode> =
+        json?.optJSONArray("episodes").objects().mapNotNull { e ->
+            val n = e.optInt("episode_number", -1)
+            if (n < 0) return@mapNotNull null
+            TmdbEpisode(n, e.str("name"), e.str("overview"), e.str("still_path"), e.str("air_date"))
+        }
 
     private suspend fun tmdbEpisodes(
         tvId: Int,
         seasons: Set<Int>
-    ): Map<Pair<Int, Int>, TmdbEpisode> = coroutineScope {
-        seasons.map { s ->
-            async {
-                var eps = runCatching {
-                    tryParseJson<TmdbSeason>(
-                        app.get("$tmdbApi/tv/$tvId/season/$s?api_key=$tmdbKey&language=tr-TR").text
-                    )?.episodes
-                }.getOrNull().orEmpty()
-                if (eps.any { it.overview.isNullOrBlank() || isGeneric(it.name) }) {
-                    val en = runCatching {
-                        tryParseJson<TmdbSeason>(
-                            app.get("$tmdbApi/tv/$tvId/season/$s?api_key=$tmdbKey&language=en-US").text
-                        )?.episodes
-                    }.getOrNull().orEmpty().associateBy { it.episode_number }
-                    eps = eps.map { e ->
-                        val o = en[e.episode_number]
-                        e.copy(
-                            name = if (isGeneric(e.name)) (o?.name ?: e.name) else e.name,
-                            overview = e.overview?.takeIf { it.isNotBlank() } ?: o?.overview,
-                            still_path = e.still_path ?: o?.still_path
-                        )
-                    }
+    ): Map<Pair<Int, Int>, TmdbEpisode> {
+        val out = mutableMapOf<Pair<Int, Int>, TmdbEpisode>()
+        for (s in seasons) {
+            var eps = parseEpisodes(tmdbJson("tv/$tvId/season/$s", "language=tr-TR"))
+            if (eps.any { it.overview.isNullOrBlank() || isGeneric(it.name) }) {
+                val en = parseEpisodes(tmdbJson("tv/$tvId/season/$s", "language=en-US"))
+                    .associateBy { it.number }
+                eps = eps.map { e ->
+                    val o = en[e.number]
+                    e.copy(
+                        name = if (isGeneric(e.name)) (o?.name ?: e.name) else e.name,
+                        overview = e.overview ?: o?.overview,
+                        still = e.still ?: o?.still
+                    )
                 }
-                eps.mapNotNull { e -> e.episode_number?.let { (s to it) to e } }
             }
-        }.awaitAll().flatten().toMap()
+            eps.forEach { out[s to it.number] = it }
+        }
+        return out
     }
 
     private fun isGeneric(name: String?): Boolean =
@@ -388,7 +427,7 @@ class HDFilmizleBest : MainAPI() {
         val nonce = nonceRegex.find(html)?.groupValues?.get(1) ?: nonceCache.orEmpty()
         if (nonce.isNotBlank()) nonceCache = nonce
 
-        var found: VideoSrcResp? = null
+        var found: JSONObject? = null
         for (mr in 0..1) {
             val text = app.post(
                 "$mainUrl/ajax/videosrc/?id=$postId&lang=tr&mr=$mr",
@@ -400,18 +439,19 @@ class HDFilmizleBest : MainAPI() {
                 ),
                 referer = data
             ).text
-            val r = tryParseJson<VideoSrcResp>(text)
-            if (r != null && r.sonuc == "ok" && !r.src.isNullOrBlank()) {
-                found = r
+            val obj = runCatching { JSONObject(text) }.getOrNull()
+            if (obj != null && obj.optString("sonuc") == "ok" && !obj.str("src").isNullOrBlank()) {
+                found = obj
                 break
             }
         }
         val resp = found ?: return false
-        val src = resp.src ?: return false
+        val src = resp.str("src") ?: return false
 
-        resp.tracks.orEmpty().forEach { t ->
-            val u = t.src ?: return@forEach
-            subtitleCallback.invoke(newSubtitleFile(t.label ?: t.srclang ?: "Altyazı", u))
+        resp.optJSONArray("tracks").objects().forEach { t ->
+            val u = t.str("src") ?: return@forEach
+            val label = t.str("label") ?: t.str("srclang") ?: "Altyazı"
+            subtitleCallback.invoke(newSubtitleFile(label, u))
         }
 
         callback.invoke(
@@ -423,50 +463,4 @@ class HDFilmizleBest : MainAPI() {
         )
         return true
     }
-
-    // ---------------------------------------------------------------- MODELLER
-    data class VideoSrcResp(
-        val sonuc: String? = null,
-        val src: String? = null,
-        val tracks: List<TrackItem>? = null
-    )
-
-    data class TrackItem(
-        val src: String? = null,
-        val srclang: String? = null,
-        val label: String? = null,
-        val forced: Boolean? = null
-    )
-
-    data class AutoResp(val sonuc_kodu: String? = null, val kayitlar: String? = null)
-
-    data class TmdbFind(val tv_results: List<TmdbIdItem>? = null)
-    data class TmdbSearch(val results: List<TmdbIdItem>? = null)
-    data class TmdbIdItem(val id: Int? = null)
-    data class TmdbGenre(val name: String? = null)
-    data class TmdbCast(
-        val name: String? = null,
-        val character: String? = null,
-        val profile_path: String? = null
-    )
-    data class TmdbCredits(val cast: List<TmdbCast>? = null)
-    data class TmdbTv(
-        val id: Int? = null,
-        val name: String? = null,
-        val overview: String? = null,
-        val poster_path: String? = null,
-        val backdrop_path: String? = null,
-        val first_air_date: String? = null,
-        val vote_average: Double? = null,
-        val genres: List<TmdbGenre>? = null,
-        val credits: TmdbCredits? = null
-    )
-    data class TmdbSeason(val episodes: List<TmdbEpisode>? = null)
-    data class TmdbEpisode(
-        val episode_number: Int? = null,
-        val name: String? = null,
-        val overview: String? = null,
-        val still_path: String? = null,
-        val air_date: String? = null
-    )
 }
