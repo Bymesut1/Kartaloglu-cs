@@ -604,7 +604,14 @@ class JetFilmizle : MainAPI() {
         val hasBtns = doc.select("[data-source-index]").isNotEmpty()
         val pageFilmId = doc.selectFirst("input[name=film_id]")?.attr("value")?.trim()?.takeIf { it.isNotBlank() }
         // Asıl yol: sitenin kendi /jetplayer API'si her buton için gerçek oynatıcı adresini verir
-        val apiSrcs = if (hasBtns && pageFilmId != null) fetchApiSources(doc, pageFilmId, data) else emptyList()
+        val pageOrigin = originOf(r.url)
+        val pageCookie = try {
+            r.cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }.ifBlank { null }
+        } catch (e: Throwable) {
+            null
+        }
+        d("sayfa=${r.url.take(80)} film_id=$pageFilmId butonlu=$hasBtns cerez=${pageCookie != null}")
+        val apiSrcs = if (hasBtns && pageFilmId != null) fetchApiSources(doc, pageFilmId, r.url, pageOrigin, pageCookie) else emptyList()
         val srcs = ArrayList<Src>(apiSrcs)
         run {
             val have = apiSrcs.map { it.url }.toHashSet()
@@ -871,14 +878,17 @@ class JetFilmizle : MainAPI() {
         else -> "Kaynak"
     }
 
-    private suspend fun jetPlayerUrl(filmId: String, idx: String, type: String, pageUrl: String): String? {
+    private suspend fun jetPlayerUrl(filmId: String, idx: String, type: String, pageUrl: String, origin: String, cookie: String?): String? {
         // Sitenin JS'i göreli "jetplayer" adresine POST atar (film sayfasından: /film/jetplayer); eski /jetplayer yedek
         var body = ""
-        for (ep in listOf("$mainUrl/film/jetplayer", "$mainUrl/jetplayer")) {
+        // Site başka alan adına yönlendiriyorsa (örn. .now -> .eu) istek sayfanın gerçek adresine atılır
+        val eps = listOf("$origin/film/jetplayer", "$origin/jetplayer", "$mainUrl/film/jetplayer", "$mainUrl/jetplayer").distinct()
+        for (ep in eps) {
             body = try {
                 app.post(
                     ep,
-                    headers = mapOf("X-Requested-With" to "XMLHttpRequest", "User-Agent" to ua, "Origin" to mainUrl),
+                    headers = mapOf("X-Requested-With" to "XMLHttpRequest", "User-Agent" to ua, "Origin" to origin) +
+                        (if (cookie != null) mapOf("Cookie" to cookie) else emptyMap()),
                     referer = pageUrl,
                     data = mapOf("film_id" to filmId, "source_index" to idx, "player_type" to type),
                     timeout = 12L
@@ -891,7 +901,7 @@ class JetFilmizle : MainAPI() {
             if (body.contains("<iframe", true) || body.contains("<source", true)) break
         }
         if (body.isBlank()) return null
-        val doc = org.jsoup.Jsoup.parse(body, "$mainUrl/")
+        val doc = org.jsoup.Jsoup.parse(body, "$origin/")
         val u = doc.selectFirst("iframe[src]")?.absUrl("src")?.takeIf { it.startsWith("http") }
             ?: doc.selectFirst("video source[src], source[src], video[src]")?.absUrl("src")?.takeIf { it.startsWith("http") }
             ?: urlOf(body)?.let { if (it.startsWith("//")) "https:$it" else it }
@@ -899,14 +909,14 @@ class JetFilmizle : MainAPI() {
         return u
     }
 
-    private suspend fun fetchApiSources(doc: Document, filmId: String, pageUrl: String): List<Src> {
+    private suspend fun fetchApiSources(doc: Document, filmId: String, pageUrl: String, origin: String, cookie: String?): List<Src> {
         val btns = doc.select("[data-source-index]").mapNotNull { el ->
             val idx = el.attr("data-source-index").trim()
             val type = el.attr("data-player-type").trim()
             if (idx.isEmpty() || type.isEmpty()) null else Triple(idx, type, el.text().trim())
         }.distinctBy { it.first + "|" + it.second }
         val res = btns.amap { (idx, type, nm) ->
-            val u = jetPlayerUrl(filmId, idx, type, pageUrl)
+            val u = jetPlayerUrl(filmId, idx, type, pageUrl, origin, cookie)
             d("jetplayer $type#$idx $nm -> ${u?.take(110)}")
             if (u == null) null
             else Src(langOfType(type), nm.ifBlank { "Kaynak ${(idx.toIntOrNull() ?: 0) + 1}" }, u)
