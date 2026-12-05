@@ -536,10 +536,15 @@ class AsianDizi : MainAPI() {
 
         val embeds = collectEmbeds(html, doc)
 
+        val dbg = mutableListOf<String>()
         var found = false
         for (embed in embeds) {
-            val ok = runCatching { extractEmbed(embed, data, subtitleCallback, callback) }
-                .getOrDefault(false)
+            val ok = try {
+                extractEmbed(embed, data, subtitleCallback, callback, dbg)
+            } catch (e: Throwable) {
+                dbg.add("EMBED $embed ERR ${e.javaClass.simpleName}: ${e.message?.take(120)}")
+                false
+            }
             if (ok) found = true
         }
 
@@ -548,12 +553,15 @@ class AsianDizi : MainAPI() {
             val iframes = doc.select("iframe").size
             val dataEmbed = doc.select("[data-embed]").size
             val info = "html=${html.length} iframe=$iframes data-embed=$dataEmbed embeds=${embeds.size}"
-            callback.invoke(
-                newExtractorLink(name, "DEBUG $info", "https://debug.invalid/", ExtractorLinkType.VIDEO) {
-                    this.referer = mainUrl
-                    this.quality = Qualities.Unknown.value
-                }
-            )
+            val lines = listOf(info) + dbg
+            for (l in lines) {
+                callback.invoke(
+                    newExtractorLink(name, "DEBUG $l", "https://debug.invalid/", ExtractorLinkType.VIDEO) {
+                        this.referer = mainUrl
+                        this.quality = Qualities.Unknown.value
+                    }
+                )
+            }
             return true
         }
         return found
@@ -563,13 +571,15 @@ class AsianDizi : MainAPI() {
         embedUrl: String,
         referer: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        dbg: MutableList<String>
     ): Boolean {
-        val html = app.get(
+        val resp = app.get(
             embedUrl,
             referer = referer,
             headers = mapOf("User-Agent" to ua)
-        ).text
+        )
+        val html = resp.text
 
         val unpacked = runCatching { getAndUnpack(html) }.getOrNull().orEmpty()
         var blob = (unpacked + "\n" + html).replace("\\/", "/")
@@ -633,6 +643,17 @@ class AsianDizi : MainAPI() {
                 loadExtractor(embedUrl, referer, subtitleCallback) { l -> any = true; callback.invoke(l) }
                 any
             }.getOrDefault(false)
+        }
+        if (!ok) {
+            val head = html.replace(Regex("\\s+"), " ").take(250)
+            val hints = mutableListOf<String>()
+            Regex("(?:fetch|axios\\.get|\\$\\.get|\\$\\.ajax|url)\\s*[(:]\\s*[\"'`]([^\"'`]+)[\"'`]")
+                .findAll(blob).take(6).forEach { hints.add(it.groupValues[1]) }
+            Regex("[\"']file[\"']\\s*:\\s*[\"']([^\"']+)[\"']")
+                .findAll(blob).take(4).forEach { hints.add("file=" + it.groupValues[1]) }
+            Regex("<script[^>]+src=[\"']([^\"']+)[\"']")
+                .findAll(html).take(4).forEach { hints.add("script=" + it.groupValues[1]) }
+            dbg.add("EMBED $embedUrl code=${resp.code} len=${html.length} hints=$hints head=$head")
         }
         return ok
     }
