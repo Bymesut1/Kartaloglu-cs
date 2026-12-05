@@ -2,6 +2,7 @@ package com.bymesut1
 
 import android.util.Base64
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -79,7 +80,7 @@ class FilmizleKing : MainAPI() {
         return newHomePageResponse(request.name, items, hasNext)
     }
 
-    private fun Element.toSearchResult(): SearchResponse? {
+    private suspend fun Element.toSearchResult(): SearchResponse? {
         val a = selectFirst("a.film-card__link") ?: selectFirst("a[href]") ?: return null
         val href = fixUrlNull(a.attr("href")) ?: return null
         val title = selectFirst("h3.film-card__title")?.text()?.trim()
@@ -121,7 +122,7 @@ class FilmizleKing : MainAPI() {
         return if (fixed.contains("/seri/")) loadCollection(fixed, doc) else loadMovie(fixed, doc)
     }
 
-    private fun loadCollection(url: String, doc: Document): LoadResponse? {
+    private suspend fun loadCollection(url: String, doc: Document): LoadResponse? {
         val title = doc.selectFirst("section.collection-header h1")?.text()?.trim()
         if (title.isNullOrBlank()) return null
         val poster = fixUrlNull(doc.selectFirst("div.collection-header__poster img")?.attr("src"))
@@ -232,16 +233,18 @@ class FilmizleKing : MainAPI() {
 
         // ---- Öneriler + koleksiyon filmleri ----
         val recs = mutableListOf<SearchResponse>()
-        doc.select("section.series-section a.series-card").forEach { a ->
-            val href = fixUrlNull(a.attr("href")) ?: return@forEach
-            if (href.trimEnd('/') == url.trimEnd('/')) return@forEach
-            val t = a.selectFirst("span.series-card__title")?.text()?.trim() ?: return@forEach
+        for (a in doc.select("section.series-section a.series-card")) {
+            val href = fixUrlNull(a.attr("href")) ?: continue
+            if (href.trimEnd('/') == url.trimEnd('/')) continue
+            val t = a.selectFirst("span.series-card__title")?.text()?.trim() ?: continue
             val p = fixUrlNull(a.selectFirst("img")?.attr("src"))
             recs.add(newMovieSearchResponse(t, href, TvType.Movie) { this.posterUrl = p })
         }
-        doc.select("section.related-section article.film-card").forEach { el ->
+        for (el in doc.select("section.related-section article.film-card")) {
             el.toSearchResult()?.let { recs.add(it) }
         }
+        val recList = recs.distinctBy { it.url }
+        val trailerUrl = ytKey?.let { "https://www.youtube.com/watch?v=$it" }
 
         return newMovieLoadResponse(title, url, TvType.Movie, url) {
             this.posterUrl = poster
@@ -251,8 +254,8 @@ class FilmizleKing : MainAPI() {
             this.tags = tags
             this.duration = duration
             this.actors = actorList
-            this.recommendations = recs.distinctBy { it.url }
-            if (ytKey != null) addTrailer("https://www.youtube.com/watch?v=$ytKey")
+            this.recommendations = recList
+            if (trailerUrl != null) addTrailer(trailerUrl)
         }
     }
 
