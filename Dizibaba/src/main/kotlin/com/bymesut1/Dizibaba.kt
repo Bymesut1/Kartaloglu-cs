@@ -5,9 +5,6 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -279,20 +276,16 @@ class Dizibaba : MainAPI() {
         if (seasonNums.isEmpty()) {
             siteEps.addAll(parseSiteEpisodes(doc))
         } else {
-            val pages = coroutineScope {
-                seasonNums.map { n ->
-                    async {
-                        runCatching {
-                            app.get(
-                                "$base/?sezon=$n",
-                                headers = baseHeaders,
-                                referer = url
-                            ).document
-                        }.getOrNull()
-                    }
-                }.awaitAll()
+            for (n in seasonNums) {
+                val d = runCatching {
+                    app.get(
+                        "$base/?sezon=$n",
+                        headers = baseHeaders,
+                        referer = url
+                    ).document
+                }.getOrNull() ?: continue
+                siteEps.addAll(parseSiteEpisodes(d))
             }
-            pages.filterNotNull().forEach { siteEps.addAll(parseSiteEpisodes(it)) }
         }
         val uniqueEps = siteEps
             .distinctBy { it.season * 10000 + it.episode }
@@ -315,29 +308,25 @@ class Dizibaba : MainAPI() {
         val seasonsWanted = uniqueEps.map { it.season }.distinct()
         val tmdbSeasons = HashMap<Int, Map<Int, JSONObject>>()
         if (tmdbId != null) {
-            val res = coroutineScope {
-                seasonsWanted.map { sn ->
-                    async {
-                        sn to runCatching {
-                            val j = JSONObject(
-                                app.get(
-                                    "$tmdbApi/tv/$tmdbId/season/$sn?api_key=$tmdbKey&language=tr-TR"
-                                ).text
-                            )
-                            val arr = j.optJSONArray("episodes")
-                            val m = HashMap<Int, JSONObject>()
-                            if (arr != null) {
-                                for (i in 0 until arr.length()) {
-                                    val e = arr.optJSONObject(i) ?: continue
-                                    m[e.optInt("episode_number")] = e
-                                }
-                            }
-                            m as Map<Int, JSONObject>
-                        }.getOrNull()
+            for (sn in seasonsWanted) {
+                val m = runCatching {
+                    val j = JSONObject(
+                        app.get(
+                            "$tmdbApi/tv/$tmdbId/season/$sn?api_key=$tmdbKey&language=tr-TR"
+                        ).text
+                    )
+                    val arr = j.optJSONArray("episodes")
+                    val mm = HashMap<Int, JSONObject>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val e = arr.optJSONObject(i) ?: continue
+                            mm[e.optInt("episode_number")] = e
+                        }
                     }
-                }.awaitAll()
+                    mm
+                }.getOrNull()
+                if (m != null) tmdbSeasons[sn] = m
             }
-            res.forEach { (sn, m) -> if (m != null) tmdbSeasons[sn] = m }
         }
 
         val episodes = uniqueEps.map { se ->
