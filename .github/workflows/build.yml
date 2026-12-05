@@ -76,6 +76,7 @@ jobs:
           cp HDFilmizleBest/build/*.cs3 out/
           cp AsianDizi/build/*.cs3 out/
           cp HDFilmCehennemi2/build/*.cs3 out/
+          cp Dizibaba/build/*.cs3 out/
           cp YouTubeOriginal/build/*.cs3 out/
           cp build/plugins.json out/
           cd out
