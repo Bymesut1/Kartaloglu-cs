@@ -535,18 +535,41 @@ class HDFilmCehennemi2 : MainAPI() {
         val m3u8 = Regex("\"file\":\"(https?://[^\"]+\\.m3u8[^\"]*)\"").find(t)?.groupValues?.get(1)
             ?: return
 
-        for (link in M3u8Helper.generateM3u8(
+        // Tarayıcıdaki istekle aynı başlıklar (yakalamada Referer/Origin vidload.top, UA Android WebView)
+        val streamHeaders = mapOf(
+            "User-Agent" to ua,
+            "Origin" to "https://vidload.top",
+            "Referer" to "https://vidload.top/",
+            "Accept" to "*/*"
+        )
+
+        val links = M3u8Helper.generateM3u8(
             source = "$label VIP",
             streamUrl = m3u8,
             referer = "https://vidload.top/",
-            headers = mapOf("Origin" to "https://vidload.top")
-        )) {
-            callback(link)
+            headers = streamHeaders
+        )
+        if (links.isNotEmpty()) {
+            for (link in links) callback(link)
+        } else {
+            // Doğrulama başarısız olsa bile master linkini doğrudan oynatıcıya ver
+            callback(
+                newExtractorLink("VIP", "$label VIP", m3u8, ExtractorLinkType.M3U8) {
+                    this.referer = "https://vidload.top/"
+                    this.quality = Qualities.Unknown.value
+                    this.headers = streamHeaders
+                }
+            )
         }
 
+        // Altyazılar (Türkçe / İngilizce) — Referer + Origin başlıklarıyla
         val trackRe = Regex("\"file\":\"(https?://[^\"]+\\.vtt[^\"]*)\",\"kind\":\"captions\",\"label\":\"([^\"]*)\"")
         for (tr in trackRe.findAll(t)) {
-            subtitleCallback(newSubtitleFile(tr.groupValues[2], tr.groupValues[1]))
+            subtitleCallback(
+                newSubtitleFile(tr.groupValues[2], tr.groupValues[1]) {
+                    this.headers = streamHeaders
+                }
+            )
         }
     }
 
