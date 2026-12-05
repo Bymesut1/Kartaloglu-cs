@@ -13,7 +13,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 class JetFilmizle : MainAPI() {
-    override var mainUrl = "https://jetfilmizle.now"
+    override var mainUrl = "https://jetfilmizle.eu"
     override var name = "JetFilmizle"
     override var lang = "tr"
     override val hasMainPage = true
