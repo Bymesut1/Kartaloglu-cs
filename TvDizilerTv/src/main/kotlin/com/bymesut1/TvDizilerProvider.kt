@@ -2,16 +2,92 @@ package com.bymesut1
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
+import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.utils.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.downloader.Downloader
+import org.schabi.newpipe.extractor.downloader.Request
+import org.schabi.newpipe.extractor.downloader.Response
+import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import org.schabi.newpipe.extractor.localization.ContentCountry
+import org.schabi.newpipe.extractor.localization.Localization
+import org.schabi.newpipe.extractor.stream.DeliveryMethod
+import org.schabi.newpipe.extractor.stream.StreamInfo
+import org.schabi.newpipe.extractor.stream.StreamType
+import java.net.HttpURLConnection
+import java.net.URL
 import java.net.URLEncoder
 import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.Locale
+
+/** NewPipeExtractor ağ istekleri (YouTubeOriginal'deki ile aynı mantık). */
+class TvYtDownloader : Downloader() {
+    override fun execute(request: Request): Response {
+        val conn = URL(request.url()).openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout = 20000
+            conn.readTimeout = 30000
+            conn.instanceFollowRedirects = true
+            conn.requestMethod = request.httpMethod()
+            conn.setRequestProperty("User-Agent", TvYt.WEB_UA)
+
+            for ((key, values) in request.headers()) {
+                if (key.equals("Accept-Encoding", ignoreCase = true)) continue
+                values.forEachIndexed { i, v ->
+                    if (i == 0) conn.setRequestProperty(key, v) else conn.addRequestProperty(key, v)
+                }
+            }
+
+            val body = request.dataToSend()
+            if (body != null) {
+                conn.doOutput = true
+                conn.outputStream.use { it.write(body) }
+            }
+
+            val code = conn.responseCode
+            if (code == 429) throw ReCaptchaException("reCaptcha Challenge requested", request.url())
+
+            val stream = if (code >= 400) conn.errorStream else conn.inputStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+
+            val headers = HashMap<String, List<String>>()
+            for ((k, v) in conn.headerFields) {
+                if (k != null && v != null) headers[k] = v
+            }
+            return Response(code, conn.responseMessage, headers, text, conn.url.toString())
+        } finally {
+            conn.disconnect()
+        }
+    }
+}
+
+object TvYt {
+    const val WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
+    const val IOS_UA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    const val ANDROID_UA = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip"
+
+    @Volatile
+    private var ready = false
+
+    fun init() {
+        if (!ready) {
+            synchronized(this) {
+                if (!ready) {
+                    NewPipe.init(TvYtDownloader(), Localization("tr", "TR"), ContentCountry("TR"))
+                    ready = true
+                }
+            }
+        }
+    }
+}
 
 class TvDizilerProvider : MainAPI() {
     override var mainUrl = "https://tvdiziler.tv"
@@ -121,13 +197,15 @@ class TvDizilerProvider : MainAPI() {
         if (isMovieUrl(url)) return loadMovie(url, doc)
 
         if (!url.contains("/dizi/")) {
-            val seriesHref = doc.select(".breadcrumb a[href]").firstOrNull {
-                it.attr("href").startsWith("dizi/")
-            }?.attr("href")
-                ?: doc.select("a[href]").firstOrNull {
-                    val h = it.attr("href")
-                    h.startsWith("dizi/") && !h.startsWith("dizi/tur") && !h.contains("tartisma")
-                }?.attr("href")
+            // Bölüm sayfasından dizi sayfasına geç: önce "Dizi sayfasına git" bağlantısı
+            val seriesHref = doc.selectFirst(".series-watch-episode-info-name a[href]")?.attr("href")
+                ?.takeIf { it.contains("dizi/") }
+                ?: doc.select(".breadcrumb a[href]").map { it.attr("href") }
+                    .firstOrNull { it.contains("dizi/") && !it.contains("dizi/tur") }
+                ?: doc.select("a[href]").map { it.attr("href") }
+                    .firstOrNull { h ->
+                        h.contains("dizi/") && !h.contains("dizi/tur") && !h.contains("tartisma")
+                    }
                 ?: return null
             return load(fixUrl(seriesHref))
         }
@@ -153,15 +231,22 @@ class TvDizilerProvider : MainAPI() {
         val siteTrailer = doc.selectFirst("[data-yt]")?.attr("data-yt")?.takeIf { it.isNotBlank() }
 
         // Sitedeki bölümler (sadece bunlar listelenir)
-        val epLinks = doc.select(".series-profile-episode-buttons a[href]").map { fixUrl(it.attr("href")) }
-        var siteEps: List<SiteEp> = emptyList()
-        for (link in epLinks) {
-            siteEps = try {
-                parseSiteEpisodes(app.get(link, headers = hdr, referer = url).document)
-            } catch (e: Exception) {
-                emptyList()
+        val epLinks = doc.select(".series-profile-episode-buttons a[href]")
+            .map { fixUrl(it.attr("href")) }
+            .ifEmpty { doc.select("a[href*=-bolum]").map { fixUrl(it.attr("href")) } }
+            .distinct()
+            .take(6)
+
+        var siteEps: List<SiteEp> = parseSiteEpisodes(doc)
+        if (siteEps.isEmpty()) {
+            for (link in epLinks) {
+                siteEps = try {
+                    parseSiteEpisodes(app.get(link, headers = hdr, referer = url).document)
+                } catch (e: Exception) {
+                    emptyList()
+                }
+                if (siteEps.isNotEmpty()) break
             }
-            if (siteEps.isNotEmpty()) break
         }
 
         // TMDB
@@ -177,8 +262,8 @@ class TvDizilerProvider : MainAPI() {
                 .sortedBy { it.intOrNull("season_number") ?: 0 }
             val siteSeasonNums = siteEps.map { it.season }.distinct()
 
-            // Site tüm bölümleri tek sezonda numaralıyorsa (örn. 234 bölüm = sezon 1)
-            // TMDB'nin çok sezonlu yapısına mutlak numarayla eşleştir.
+            // Site tüm bölümleri tek sezonda numaralıyorsa TMDB'nin çok sezonlu yapısına
+            // mutlak numarayla eşleştir.
             val firstSeasonCount = tmdbSeasons
                 .firstOrNull { it.intOrNull("season_number") == siteSeasonNums[0] }
                 ?.intOrNull("episode_count")
@@ -290,55 +375,209 @@ class TvDizilerProvider : MainAPI() {
         val tabNames = doc.select("ul.tab li[data-number]")
             .associate { it.attr("data-number") to it.text().trim() }
 
-        val srcRegex = Regex("""file\s*:\s*"([^"]+)"(?:\s*,\s*label\s*:\s*"([^"]*)")?""")
-
+        // Tüm kaynak butonları (Tek Part, 1.Part, 2.Part ...) — sayfadaki sırayla
+        val players = LinkedHashMap<String, String>() // yol -> etiket
         for (box in doc.select(".series-watch-alternatives")) {
             val tab = tabNames[box.id()].orEmpty()
             for (btn in box.select("button[data-hhs]")) {
                 val hhs = btn.attr("data-hhs")
                 if (hhs.isBlank() || hhs.contains("404")) continue
-
                 val btnLabel = btn.attr("title").ifBlank { btn.text() }.trim()
-                val sourceName = listOf(tab, btnLabel).filter { it.isNotBlank() }.joinToString(" - ")
-
-                val html = try {
-                    app.get(fixUrl(hhs), headers = hdr, referer = data).text
-                } catch (e: Exception) {
-                    continue
-                }
-
-                for (m in srcRegex.findAll(html)) {
-                    val link = m.groupValues[1].replace("\\/", "/")
-                    if (!link.startsWith("http") || !seen.add(link)) continue
-                    val label = m.groupValues.getOrNull(2).orEmpty()
-                    val isHls = link.contains(".m3u8")
-
-                    callback(
-                        newExtractorLink(
-                            source = name,
-                            name = if (sourceName.isNotBlank()) "$name $sourceName" else name,
-                            url = link,
-                            type = if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                        ) {
-                            this.referer = data
-                            this.quality = getQualityFromName(label)
-                            this.headers = mapOf("Origin" to mainUrl, "User-Agent" to ua)
-                        }
-                    )
-                    found = true
-                }
+                players.putIfAbsent(hhs, listOf(tab, btnLabel).filter { it.isNotBlank() }.joinToString(" - "))
             }
+        }
+        // Kutu dışında kalan butonlar
+        for (btn in doc.select("button[data-hhs]")) {
+            val hhs = btn.attr("data-hhs")
+            if (hhs.isBlank() || hhs.contains("404")) continue
+            players.putIfAbsent(hhs, btn.attr("title").ifBlank { btn.text() }.trim())
+        }
+
+        for ((path, label) in players) {
+            val playerUrl = fixUrl(path)
+            val html = try {
+                app.get(playerUrl, headers = hdr, referer = data).text
+            } catch (e: Exception) {
+                continue
+            }
+            if (emitFromPlayer(html, playerUrl, data, label, subtitleCallback, callback, seen)) found = true
         }
 
         if (!found) {
             for (f in doc.select("iframe[src]")) {
                 val src = fixUrl(f.attr("src"))
-                if (src.contains("recaptcha") || src.contains("404")) continue
+                if (isAdFrame(src)) continue
+                val yt = ytRegex.find(src)?.groupValues?.get(1)
+                if (yt != null) {
+                    if (emitYoutube(yt, "", callback, seen)) found = true
+                    continue
+                }
                 if (loadExtractor(src, data, subtitleCallback, callback)) found = true
             }
         }
         return found
     }
+
+    private val ytRegex = Regex(
+        """(?:youtube(?:-nocookie)?\.com/(?:embed/|watch\?(?:[^"'\s]*&)?v=|v/|shorts/|live/)|youtu\.be/)([\w-]{11})"""
+    )
+    private val fileRegex = Regex(
+        """["']?file["']?\s*:\s*["']([^"']+)["'](?:\s*,\s*["']?label["']?\s*:\s*["']([^"']*)["'])?"""
+    )
+    private val mediaRegex = Regex(
+        """https?://[^\s"'<>\\]+?\.(?:m3u8|mp4|mpd)(?:\?[^\s"'<>\\]*)?"""
+    )
+    private val notVideoRegex = Regex("""(?i)\.(swf|js|css|png|jpe?g|gif|webp|vtt|srt|ico|svg)(\?|$)""")
+
+    private fun isAdFrame(src: String) =
+        src.isBlank() || src.contains("recaptcha") || src.contains("404") ||
+            src.contains("imasdk") || src.contains("doubleclick") || src.contains("googlesyndication")
+
+    /** Oynatıcı sayfasından tüm kaynakları (HLS/MP4/YouTube/iframe) çıkarır. */
+    private suspend fun emitFromPlayer(
+        html: String,
+        playerUrl: String,
+        pageUrl: String,
+        label: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+        seen: HashSet<String>
+    ): Boolean {
+        var found = false
+        val clean = html.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
+
+        val ytIds = LinkedHashSet<String>()
+        ytRegex.findAll(clean).forEach { ytIds.add(it.groupValues[1]) }
+
+        val files = LinkedHashMap<String, String>() // link -> kalite etiketi
+        for (m in fileRegex.findAll(clean)) {
+            var link = m.groupValues[1].trim()
+            val q = m.groupValues.getOrNull(2).orEmpty()
+            if (link.startsWith("//")) link = "https:$link"
+            when {
+                link.startsWith("http") -> {
+                    if (notVideoRegex.containsMatchIn(link)) continue
+                    ytRegex.find(link)?.let { ytIds.add(it.groupValues[1]); continue }
+                    files.putIfAbsent(link, q)
+                }
+                Regex("^[\\w-]{11}$").matches(link) && clean.contains("youtube", ignoreCase = true) ->
+                    ytIds.add(link)
+                link.contains(".m3u8") || link.contains(".mp4") || link.contains(".mpd") ->
+                    files.putIfAbsent(fixUrl(link), q)
+            }
+        }
+        for (m in mediaRegex.findAll(clean)) files.putIfAbsent(m.value, "")
+
+        for ((link, q) in files) {
+            if (emitVideo(link, label, q, pageUrl, callback, seen)) found = true
+        }
+        for (id in ytIds) {
+            if (emitYoutube(id, label, callback, seen)) found = true
+        }
+
+        if (!found) {
+            for (f in Jsoup.parse(html, playerUrl).select("iframe[src]")) {
+                val src = fixUrl(f.attr("src"))
+                if (isAdFrame(src)) continue
+                if (loadExtractor(src, pageUrl, subtitleCallback, callback)) found = true
+            }
+        }
+        return found
+    }
+
+    private suspend fun emitVideo(
+        link: String,
+        label: String,
+        quality: String,
+        pageUrl: String,
+        callback: (ExtractorLink) -> Unit,
+        seen: HashSet<String>
+    ): Boolean {
+        if (!seen.add(link)) return false
+        val lower = link.lowercase(Locale.US)
+        val type = when {
+            lower.contains(".m3u8") -> ExtractorLinkType.M3U8
+            lower.contains(".mpd") -> ExtractorLinkType.DASH
+            else -> ExtractorLinkType.VIDEO
+        }
+        // twimg, Referer gelirse 403 veriyor (tarayıcı sadece Origin gönderiyor)
+        val noReferer = lower.contains("twimg.com")
+
+        callback(
+            newExtractorLink(
+                source = name,
+                name = if (label.isNotBlank()) "$name $label" else name,
+                url = link,
+                type = type
+            ) {
+                this.referer = if (noReferer) "" else pageUrl
+                this.quality = getQualityFromName(quality)
+                this.headers = mapOf("Origin" to mainUrl, "User-Agent" to ua)
+            }
+        )
+        return true
+    }
+
+    /** YouTube bölümleri: YouTubeOriginal'deki gibi NewPipe ile akışları çeker. */
+    private suspend fun emitYoutube(
+        id: String,
+        label: String,
+        callback: (ExtractorLink) -> Unit,
+        seen: HashSet<String>
+    ): Boolean {
+        if (!seen.add("yt:$id")) return false
+        val tag = if (label.isNotBlank()) "$label - YouTube" else "YouTube"
+        return try {
+            withContext(Dispatchers.IO) {
+                TvYt.init()
+                val info = StreamInfo.getInfo("https://www.youtube.com/watch?v=$id")
+                val live = info.streamType == StreamType.LIVE_STREAM ||
+                    info.streamType == StreamType.AUDIO_LIVE_STREAM
+                var ok = false
+
+                val hls = info.hlsUrl
+                if (!hls.isNullOrBlank()) {
+                    callback(
+                        newExtractorLink(name, "$name $tag HLS", hls, ExtractorLinkType.M3U8) {
+                            this.quality = Qualities.Unknown.value
+                            this.headers = mapOf("User-Agent" to if (live) TvYt.WEB_UA else TvYt.IOS_UA)
+                        }
+                    )
+                    ok = true
+                }
+
+                info.videoStreams
+                    .filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
+                    .sortedByDescending { ytHeight(it.resolution) }
+                    .forEach { s ->
+                        val link = s.content
+                        if (!link.isNullOrBlank()) {
+                            val h = ytHeight(s.resolution)
+                            callback(
+                                newExtractorLink(name, "$name $tag ${s.resolution}", link, ExtractorLinkType.VIDEO) {
+                                    this.quality = if (h > 0) h else Qualities.Unknown.value
+                                    this.headers = mapOf(
+                                        "User-Agent" to when {
+                                            link.contains("c=IOS") -> TvYt.IOS_UA
+                                            link.contains("c=ANDROID") -> TvYt.ANDROID_UA
+                                            else -> TvYt.WEB_UA
+                                        }
+                                    )
+                                }
+                            )
+                            ok = true
+                        }
+                    }
+                ok
+            }
+        } catch (e: Exception) {
+            logError(e)
+            false
+        }
+    }
+
+    private fun ytHeight(res: String?): Int =
+        Regex("""(\d{3,4})p""").find(res ?: "")?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
     // ------------------------------------------------------------------ YARDIMCILAR
 
