@@ -1,9 +1,10 @@
 package com.bymesut1
 
-import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
-import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
+import org.json.JSONArray
+import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -96,13 +97,17 @@ class TvDizilerProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val q = URLEncoder.encode(query, "UTF-8")
-        val res = app.post(
-            "$mainUrl/search?qr=$q",
-            headers = hdr + mapOf("X-Requested-With" to "XMLHttpRequest"),
-            referer = "$mainUrl/"
-        ).parsedSafe<SiteSearch>() ?: return emptyList()
+        val text = try {
+            app.post(
+                "$mainUrl/search?qr=$q",
+                headers = hdr + mapOf("X-Requested-With" to "XMLHttpRequest"),
+                referer = "$mainUrl/"
+            ).text
+        } catch (e: Exception) {
+            return emptyList()
+        }
 
-        val html = res.data ?: return emptyList()
+        val html = json(text)?.str("data") ?: return emptyList()
         return Jsoup.parse(html, mainUrl).select(".poster-md")
             .mapNotNull { it.toCard() }
             .distinctBy { it.url }
@@ -162,37 +167,39 @@ class TvDizilerProvider : MainAPI() {
         // TMDB
         val tmdbId = findTmdb("tv", rawTitle, siteYear)
         val det = tmdbId?.let {
-            tryParseJson<TmdbDetails>(
-                tmdb("tv/$it", "&append_to_response=credits,videos&include_video_language=tr,en,null")
-            )
+            json(tmdb("tv/$it", "&append_to_response=credits,videos&include_video_language=tr,en,null"))
         }
 
-        val epMeta = HashMap<Pair<Int, Int>, TmdbEpisode>()
+        val epMeta = HashMap<Pair<Int, Int>, JSONObject>()
         if (tmdbId != null && siteEps.isNotEmpty()) {
-            val tmdbSeasons = det?.seasons.orEmpty()
-                .filter { (it.seasonNumber ?: 0) > 0 }
-                .sortedBy { it.seasonNumber }
+            val tmdbSeasons = det?.optJSONArray("seasons").objs()
+                .filter { (it.intOrNull("season_number") ?: 0) > 0 }
+                .sortedBy { it.intOrNull("season_number") ?: 0 }
             val siteSeasonNums = siteEps.map { it.season }.distinct()
 
-            val firstSeasonCount = tmdbSeasons.firstOrNull { it.seasonNumber == siteSeasonNums[0] }?.episodeCount
+            // Site tüm bölümleri tek sezonda numaralıyorsa (örn. 234 bölüm = sezon 1)
+            // TMDB'nin çok sezonlu yapısına mutlak numarayla eşleştir.
+            val firstSeasonCount = tmdbSeasons
+                .firstOrNull { it.intOrNull("season_number") == siteSeasonNums[0] }
+                ?.intOrNull("episode_count")
             val absolute = siteSeasonNums.size == 1 && tmdbSeasons.size > 1 &&
                 siteEps.maxOf { it.number } > (firstSeasonCount ?: Int.MAX_VALUE)
 
             if (absolute) {
-                val flat = ArrayList<TmdbEpisode>()
+                val flat = ArrayList<JSONObject>()
                 for (s in tmdbSeasons) {
-                    val sn = s.seasonNumber ?: continue
-                    tryParseJson<TmdbSeason>(tmdb("tv/$tmdbId/season/$sn"))?.episodes
-                        ?.sortedBy { it.episodeNumber ?: 0 }
-                        ?.let { flat.addAll(it) }
+                    val sn = s.intOrNull("season_number") ?: continue
+                    json(tmdb("tv/$tmdbId/season/$sn"))?.optJSONArray("episodes").objs()
+                        .sortedBy { it.intOrNull("episode_number") ?: 0 }
+                        .let { flat.addAll(it) }
                 }
                 siteEps.forEach { e ->
                     flat.getOrNull(e.number - 1)?.let { epMeta[e.season to e.number] = it }
                 }
             } else {
                 for (sn in siteSeasonNums) {
-                    tryParseJson<TmdbSeason>(tmdb("tv/$tmdbId/season/$sn"))?.episodes?.forEach { t ->
-                        t.episodeNumber?.let { epMeta[sn to it] = t }
+                    json(tmdb("tv/$tmdbId/season/$sn"))?.optJSONArray("episodes").objs().forEach { t ->
+                        t.intOrNull("episode_number")?.let { epMeta[sn to it] = t }
                     }
                 }
             }
@@ -201,13 +208,13 @@ class TvDizilerProvider : MainAPI() {
         val episodes = siteEps.map { e ->
             val m = epMeta[e.season to e.number]
             newEpisode(e.url) {
-                this.name = m?.name?.takeIf { it.isNotBlank() } ?: "${e.number}. Bölüm"
+                this.name = m?.str("name") ?: "${e.number}. Bölüm"
                 this.season = e.season
                 this.episode = e.number
-                this.posterUrl = m?.stillPath?.let { "$tmdbImg/w300$it" }
-                this.description = m?.overview?.takeIf { it.isNotBlank() }
-                this.runTime = m?.runtime
-                this.date = parseDate(m?.airDate ?: e.date)
+                this.posterUrl = m?.str("still_path")?.let { "$tmdbImg/w300$it" }
+                this.description = m?.str("overview")
+                this.runTime = m?.intOrNull("runtime")?.takeIf { it > 0 }
+                this.date = parseDate(m?.str("air_date") ?: e.date)
             }
         }
 
@@ -217,16 +224,19 @@ class TvDizilerProvider : MainAPI() {
             ActorData(Actor(n, img), roleString = li.selectFirst("p")?.text()?.takeIf { it.isNotBlank() })
         }
 
-        return newTvSeriesLoadResponse(det?.name ?: rawTitle, url, TvType.TvSeries, episodes) {
-            this.posterUrl = det?.posterPath?.let { "$tmdbImg/w500$it" } ?: sitePoster
-            this.backgroundPosterUrl = det?.backdropPath?.let { "$tmdbImg/original$it" }
-            this.plot = det?.overview?.takeIf { it.isNotBlank() } ?: sitePlot
-            this.year = det?.firstAirDate?.take(4)?.toIntOrNull() ?: siteYear
-            this.tags = det?.genres?.mapNotNull { it.name }?.takeIf { it.isNotEmpty() } ?: siteTags
-            this.duration = det?.episodeRunTime?.firstOrNull()
-            this.score = det?.voteAverage?.takeIf { it > 0 }?.let { Score.from10(it) }
-            this.actors = det?.credits.toActors() ?: siteCast.takeIf { it.isNotEmpty() }
-            val yt = det?.videos.youtubeTrailer() ?: siteTrailer
+        val tmdbTags = det?.optJSONArray("genres").objs().mapNotNull { it.str("name") }
+
+        return newTvSeriesLoadResponse(det?.str("name") ?: rawTitle, url, TvType.TvSeries, episodes) {
+            this.posterUrl = det?.str("poster_path")?.let { "$tmdbImg/w500$it" } ?: sitePoster
+            this.backgroundPosterUrl = det?.str("backdrop_path")?.let { "$tmdbImg/original$it" }
+            this.plot = det?.str("overview") ?: sitePlot
+            this.year = det?.str("first_air_date")?.take(4)?.toIntOrNull() ?: siteYear
+            this.tags = tmdbTags.takeIf { it.isNotEmpty() } ?: siteTags
+            this.duration = det?.optJSONArray("episode_run_time")
+                ?.let { if (it.length() > 0) it.optInt(0) else null }?.takeIf { it > 0 }
+            this.score = det?.dblOrNull("vote_average")?.takeIf { it > 0 }?.let { Score.from10(it) }
+            this.actors = det?.optJSONObject("credits").toActors() ?: siteCast.takeIf { it.isNotEmpty() }
+            val yt = det?.optJSONObject("videos").youtubeTrailer() ?: siteTrailer
             if (yt != null) addTrailer("https://www.youtube.com/watch?v=$yt")
         }
     }
@@ -247,21 +257,20 @@ class TvDizilerProvider : MainAPI() {
 
         val tmdbId = findTmdb("movie", rawTitle, siteYear)
         val det = tmdbId?.let {
-            tryParseJson<TmdbDetails>(
-                tmdb("movie/$it", "&append_to_response=credits,videos&include_video_language=tr,en,null")
-            )
+            json(tmdb("movie/$it", "&append_to_response=credits,videos&include_video_language=tr,en,null"))
         }
+        val tmdbTags = det?.optJSONArray("genres").objs().mapNotNull { it.str("name") }
 
-        return newMovieLoadResponse(det?.title ?: rawTitle, url, TvType.Movie, url) {
-            this.posterUrl = det?.posterPath?.let { "$tmdbImg/w500$it" } ?: sitePoster
-            this.backgroundPosterUrl = det?.backdropPath?.let { "$tmdbImg/original$it" }
-            this.plot = det?.overview?.takeIf { it.isNotBlank() } ?: sitePlot
-            this.year = det?.releaseDate?.take(4)?.toIntOrNull() ?: siteYear
-            this.tags = det?.genres?.mapNotNull { it.name }?.takeIf { it.isNotEmpty() } ?: siteTags
-            this.duration = det?.runtime
-            this.score = det?.voteAverage?.takeIf { it > 0 }?.let { Score.from10(it) }
-            this.actors = det?.credits.toActors()
-            val yt = det?.videos.youtubeTrailer()
+        return newMovieLoadResponse(det?.str("title") ?: rawTitle, url, TvType.Movie, url) {
+            this.posterUrl = det?.str("poster_path")?.let { "$tmdbImg/w500$it" } ?: sitePoster
+            this.backgroundPosterUrl = det?.str("backdrop_path")?.let { "$tmdbImg/original$it" }
+            this.plot = det?.str("overview") ?: sitePlot
+            this.year = det?.str("release_date")?.take(4)?.toIntOrNull() ?: siteYear
+            this.tags = tmdbTags.takeIf { it.isNotEmpty() } ?: siteTags
+            this.duration = det?.intOrNull("runtime")?.takeIf { it > 0 }
+            this.score = det?.dblOrNull("vote_average")?.takeIf { it > 0 }?.let { Score.from10(it) }
+            this.actors = det?.optJSONObject("credits").toActors()
+            val yt = det?.optJSONObject("videos").youtubeTrailer()
             if (yt != null) addTrailer("https://www.youtube.com/watch?v=$yt")
         }
     }
@@ -393,6 +402,26 @@ class TvDizilerProvider : MainAPI() {
         null
     }
 
+    // ------------------------------------------------------------------ JSON YARDIMCILARI (org.json)
+
+    private fun json(s: String?): JSONObject? = try {
+        if (s.isNullOrBlank()) null else JSONObject(s)
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun JSONObject.str(k: String): String? =
+        if (!has(k) || isNull(k)) null else optString(k).trim().takeIf { it.isNotEmpty() }
+
+    private fun JSONObject.intOrNull(k: String): Int? =
+        if (!has(k) || isNull(k)) null else optInt(k)
+
+    private fun JSONObject.dblOrNull(k: String): Double? =
+        if (!has(k) || isNull(k)) null else optDouble(k)
+
+    private fun JSONArray?.objs(): List<JSONObject> =
+        if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }
+
     // ------------------------------------------------------------------ TMDB
 
     private suspend fun tmdb(path: String, extra: String = ""): String? = try {
@@ -408,104 +437,38 @@ class TvDizilerProvider : MainAPI() {
             kind == "tv" -> "&first_air_date_year=$year"
             else -> "&year=$year"
         }
-        var list = tryParseJson<TmdbSearch>(tmdb("search/$kind", "&query=$q$yearParam"))?.results
-        if (list.isNullOrEmpty() && year != null) {
-            list = tryParseJson<TmdbSearch>(tmdb("search/$kind", "&query=$q"))?.results
+        var list = json(tmdb("search/$kind", "&query=$q$yearParam"))?.optJSONArray("results").objs()
+        if (list.isEmpty() && year != null) {
+            list = json(tmdb("search/$kind", "&query=$q"))?.optJSONArray("results").objs()
         }
-        if (list.isNullOrEmpty()) return null
+        if (list.isEmpty()) return null
 
         val n = norm(title)
         val exact = list.filter {
-            norm(it.name ?: it.title) == n || norm(it.originalName ?: it.originalTitle) == n
+            norm(it.str("name") ?: it.str("title")) == n ||
+                norm(it.str("original_name") ?: it.str("original_title")) == n
         }
-        return (exact.firstOrNull { it.originCountry?.contains("TR") == true }
-            ?: exact.firstOrNull()
-            ?: list.firstOrNull())?.id
+        val tr = exact.firstOrNull { o ->
+            o.optJSONArray("origin_country")?.let { a ->
+                (0 until a.length()).any { i -> a.optString(i) == "TR" }
+            } == true
+        }
+        return (tr ?: exact.firstOrNull() ?: list.firstOrNull())?.intOrNull("id")
     }
 
-    private fun TmdbCredits?.toActors(): List<ActorData>? =
-        this?.cast.orEmpty()
-            .filter { !it.name.isNullOrBlank() }
+    private fun JSONObject?.toActors(): List<ActorData>? =
+        this?.optJSONArray("cast").objs()
+            .filter { it.str("name") != null }
             .take(25)
             .map {
                 ActorData(
-                    Actor(it.name!!, it.profilePath?.let { p -> "$tmdbImg/w185$p" }),
-                    roleString = it.character?.takeIf { c -> c.isNotBlank() }
+                    Actor(it.str("name")!!, it.str("profile_path")?.let { p -> "$tmdbImg/w185$p" }),
+                    roleString = it.str("character")
                 )
             }.takeIf { it.isNotEmpty() }
 
-    private fun TmdbVideos?.youtubeTrailer(): String? =
-        this?.results.orEmpty()
-            .firstOrNull { it.site == "YouTube" && it.type == "Trailer" }?.key
-            ?: this?.results.orEmpty().firstOrNull { it.site == "YouTube" }?.key
-
-    // ------------------------------------------------------------------ VERİ SINIFLARI
-
-    data class SiteSearch(
-        @JsonProperty("success") val success: Int? = null,
-        @JsonProperty("data") val data: String? = null
-    )
-
-    data class TmdbSearch(@JsonProperty("results") val results: List<TmdbItem>? = null)
-
-    data class TmdbItem(
-        @JsonProperty("id") val id: Int? = null,
-        @JsonProperty("name") val name: String? = null,
-        @JsonProperty("title") val title: String? = null,
-        @JsonProperty("original_name") val originalName: String? = null,
-        @JsonProperty("original_title") val originalTitle: String? = null,
-        @JsonProperty("origin_country") val originCountry: List<String>? = null
-    )
-
-    data class TmdbGenre(@JsonProperty("name") val name: String? = null)
-
-    data class TmdbSeasonInfo(
-        @JsonProperty("season_number") val seasonNumber: Int? = null,
-        @JsonProperty("episode_count") val episodeCount: Int? = null
-    )
-
-    data class TmdbCast(
-        @JsonProperty("name") val name: String? = null,
-        @JsonProperty("character") val character: String? = null,
-        @JsonProperty("profile_path") val profilePath: String? = null
-    )
-
-    data class TmdbCredits(@JsonProperty("cast") val cast: List<TmdbCast>? = null)
-
-    data class TmdbVideo(
-        @JsonProperty("key") val key: String? = null,
-        @JsonProperty("site") val site: String? = null,
-        @JsonProperty("type") val type: String? = null
-    )
-
-    data class TmdbVideos(@JsonProperty("results") val results: List<TmdbVideo>? = null)
-
-    data class TmdbDetails(
-        @JsonProperty("id") val id: Int? = null,
-        @JsonProperty("name") val name: String? = null,
-        @JsonProperty("title") val title: String? = null,
-        @JsonProperty("overview") val overview: String? = null,
-        @JsonProperty("poster_path") val posterPath: String? = null,
-        @JsonProperty("backdrop_path") val backdropPath: String? = null,
-        @JsonProperty("first_air_date") val firstAirDate: String? = null,
-        @JsonProperty("release_date") val releaseDate: String? = null,
-        @JsonProperty("vote_average") val voteAverage: Double? = null,
-        @JsonProperty("runtime") val runtime: Int? = null,
-        @JsonProperty("episode_run_time") val episodeRunTime: List<Int>? = null,
-        @JsonProperty("genres") val genres: List<TmdbGenre>? = null,
-        @JsonProperty("seasons") val seasons: List<TmdbSeasonInfo>? = null,
-        @JsonProperty("credits") val credits: TmdbCredits? = null,
-        @JsonProperty("videos") val videos: TmdbVideos? = null
-    )
-
-    data class TmdbEpisode(
-        @JsonProperty("episode_number") val episodeNumber: Int? = null,
-        @JsonProperty("name") val name: String? = null,
-        @JsonProperty("overview") val overview: String? = null,
-        @JsonProperty("still_path") val stillPath: String? = null,
-        @JsonProperty("air_date") val airDate: String? = null,
-        @JsonProperty("runtime") val runtime: Int? = null
-    )
-
-    data class TmdbSeason(@JsonProperty("episodes") val episodes: List<TmdbEpisode>? = null)
+    private fun JSONObject?.youtubeTrailer(): String? {
+        val vids = this?.optJSONArray("results").objs().filter { it.str("site") == "YouTube" }
+        return (vids.firstOrNull { it.str("type") == "Trailer" } ?: vids.firstOrNull())?.str("key")
+    }
 }
