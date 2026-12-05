@@ -1,5 +1,5 @@
 // Sürüm numarası: her güncellemede 1 artır
-version = 23
+version = 24
 
 android {
     namespace = "com.bymesut1"
@@ -19,5 +19,5 @@ cloudstream {
     status = 1
     tvTypes = listOf("Movie")
     language = "tr"
-    iconUrl = "https://www.google.com/s2/favicons?domain=jetfilmizle.now&sz=%size%"
+    iconUrl = "https://www.google.com/s2/favicons?domain=jetfilmizle.eu&sz=%size%"
 }
