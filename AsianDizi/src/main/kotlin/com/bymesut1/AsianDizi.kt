@@ -534,7 +534,8 @@ class AsianDizi : MainAPI() {
         val html = res.text
         val doc = res.document
 
-        val embeds = collectEmbeds(html, doc)
+        val allEmbeds = collectEmbeds(html, doc)
+        val embeds = allEmbeds.filter { it.contains("embedplyr") }.ifEmpty { allEmbeds.toList() }
 
         val dbg = mutableListOf<String>()
         var found = false
@@ -582,7 +583,7 @@ class AsianDizi : MainAPI() {
         val html = resp.text
 
         val unpacked = runCatching { getAndUnpack(html) }.getOrNull().orEmpty()
-        var blob = (unpacked + "\n" + html).replace("\\/", "/")
+        var blob = (unpacked + "\n" + html).replace("\\/", "/").replace("\\", "")
 
         // atob("...") ile gizlenmiş adresler
         Regex("atob\\([\"']([A-Za-z0-9+/=]+)[\"']\\)").findAll(blob).forEach { m ->
