@@ -395,7 +395,7 @@ class HDFilmCehennemi2 : MainAPI() {
                     }
                 }
             }
-            // Sezon bilgileri (sadece sitede olan sezonlar)
+            // Sezon bilgileri (sadece sitede olan sezonlar) — paralel
             val seasonNums = siteEps.map { it.season }.distinct()
             val results = seasonNums.amap { n -> n to tmdb("/tv/$tmdbId/season/$n", "language=tr-TR") }
             for (r in results) {
@@ -458,6 +458,8 @@ class HDFilmCehennemi2 : MainAPI() {
         else -> code.uppercase()
     }
 
+    private class Src(val src: String, val label: String)
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -480,7 +482,8 @@ class HDFilmCehennemi2 : MainAPI() {
             return false
         }
 
-        var found = false
+        // Önce tüm kaynak adreslerini topla
+        val sources = ArrayList<Src>()
         val done = HashSet<String>()
         val langs = obj.keys()
         while (langs.hasNext()) {
@@ -503,21 +506,30 @@ class HDFilmCehennemi2 : MainAPI() {
 
                 val note = v.optString("note").let { if (it == "null") "" else it }
                 val label = langLabel(code) + (if (note.isNotBlank()) " $note" else "")
-                found = true
-                try {
-                    when {
-                        "vidload" in src -> vidload(src, label, subtitleCallback, callback)
-                        "vidmoly" in src -> jwHls(src, "$label Moly", callback)
-                        else -> loadExtractor(src, "$mainUrl/", subtitleCallback, callback)
-                    }
-                } catch (_: Throwable) {
-                }
+                sources.add(Src(src, label))
             }
         }
-        return found
+        if (sources.isEmpty()) return false
+
+        // Hepsini AYNI ANDA çöz (hızlı açılış)
+        sources.amap { s2 ->
+            try {
+                when {
+                    "vidload" in s2.src -> vidload(s2.src, s2.label, subtitleCallback, callback)
+                    "vidmoly" in s2.src -> vidmoly(s2.src, s2.label, callback)
+                    else -> loadExtractor(s2.src, "$mainUrl/", subtitleCallback, callback)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return true
     }
 
-    /** VIP = vidload.top (JWPlayer, açık HLS + altyazılar) */
+    /**
+     * VIP = vidload.top (JWPlayer, açık HLS + altyazılar).
+     * Sadece MASTER playlist verilir: ses grubu + otomatik kalite içinde kalır.
+     * (Önceden kalitelere bölünüyordu, bu yüzden 1080p/480p linklerinde ses yoktu.)
+     */
     private suspend fun vidload(
         embedUrl: String,
         label: String,
@@ -535,7 +547,7 @@ class HDFilmCehennemi2 : MainAPI() {
         val m3u8 = Regex("\"file\":\"(https?://[^\"]+\\.m3u8[^\"]*)\"").find(t)?.groupValues?.get(1)
             ?: return
 
-        // Tarayıcıdaki istekle aynı başlıklar (yakalamada Referer/Origin vidload.top, UA Android WebView)
+        // Tarayıcıdaki istekle aynı başlıklar (Referer/Origin vidload.top, UA Android WebView)
         val streamHeaders = mapOf(
             "User-Agent" to ua,
             "Origin" to "https://vidload.top",
@@ -543,24 +555,14 @@ class HDFilmCehennemi2 : MainAPI() {
             "Accept" to "*/*"
         )
 
-        val links = M3u8Helper.generateM3u8(
-            source = "$label VIP",
-            streamUrl = m3u8,
-            referer = "https://vidload.top/",
-            headers = streamHeaders
+        // Doğrulama/indirme yok: master doğrudan oynatıcıya gider (hızlı başlar)
+        callback(
+            newExtractorLink("VIP", "$label VIP", m3u8, ExtractorLinkType.M3U8) {
+                this.referer = "https://vidload.top/"
+                this.quality = Qualities.Unknown.value
+                this.headers = streamHeaders
+            }
         )
-        if (links.isNotEmpty()) {
-            for (link in links) callback(link)
-        } else {
-            // Doğrulama başarısız olsa bile master linkini doğrudan oynatıcıya ver
-            callback(
-                newExtractorLink("VIP", "$label VIP", m3u8, ExtractorLinkType.M3U8) {
-                    this.referer = "https://vidload.top/"
-                    this.quality = Qualities.Unknown.value
-                    this.headers = streamHeaders
-                }
-            )
-        }
 
         // Altyazılar (Türkçe / İngilizce) — Referer + Origin başlıklarıyla
         val trackRe = Regex("\"file\":\"(https?://[^\"]+\\.vtt[^\"]*)\",\"kind\":\"captions\",\"label\":\"([^\"]*)\"")
@@ -573,8 +575,8 @@ class HDFilmCehennemi2 : MainAPI() {
         }
     }
 
-    /** Moly = vidmoly (JWPlayer, sources:[{file:'...m3u8'}]) */
-    private suspend fun jwHls(embedUrl: String, label: String, callback: (ExtractorLink) -> Unit) {
+    /** Moly = vidmoly (JWPlayer, sources:[{file:'...m3u8'}]) — master doğrudan verilir. */
+    private suspend fun vidmoly(embedUrl: String, label: String, callback: (ExtractorLink) -> Unit) {
         val res = app.get(embedUrl, headers = mapOf("User-Agent" to ua), referer = "$mainUrl/")
         val fileRe = Regex("""file\s*:\s*["']([^"']+\.m3u8[^"']*)["']""")
         var m3u8 = fileRe.find(res.text)?.groupValues?.get(1)
@@ -586,13 +588,13 @@ class HDFilmCehennemi2 : MainAPI() {
 
         val base = Regex("^(https?://[^/]+)").find(res.url)?.value
             ?: Regex("^(https?://[^/]+)").find(embedUrl)?.value ?: mainUrl
-        for (link in M3u8Helper.generateM3u8(
-            source = label,
-            streamUrl = m3u8,
-            referer = "$base/",
-            headers = mapOf("Origin" to base)
-        )) {
-            callback(link)
-        }
+
+        callback(
+            newExtractorLink("Moly", "$label Moly", m3u8, ExtractorLinkType.M3U8) {
+                this.referer = "$base/"
+                this.quality = Qualities.Unknown.value
+                this.headers = mapOf("Origin" to base)
+            }
+        )
     }
 }
