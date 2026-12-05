@@ -4,8 +4,6 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.utils.*
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -457,7 +455,11 @@ class TvDizilerProvider : MainAPI() {
             when {
                 link.startsWith("http") -> {
                     if (notVideoRegex.containsMatchIn(link)) continue
-                    ytRegex.find(link)?.let { ytIds.add(it.groupValues[1]); continue }
+                    val yt = ytRegex.find(link)
+                    if (yt != null) {
+                        ytIds.add(yt.groupValues[1])
+                        continue
+                    }
                     files.putIfAbsent(link, q)
                 }
                 Regex("^[\\w-]{11}$").matches(link) && clean.contains("youtube", ignoreCase = true) ->
@@ -528,48 +530,45 @@ class TvDizilerProvider : MainAPI() {
         if (!seen.add("yt:$id")) return false
         val tag = if (label.isNotBlank()) "$label - YouTube" else "YouTube"
         return try {
-            withContext(Dispatchers.IO) {
-                TvYt.init()
-                val info = StreamInfo.getInfo("https://www.youtube.com/watch?v=$id")
-                val live = info.streamType == StreamType.LIVE_STREAM ||
-                    info.streamType == StreamType.AUDIO_LIVE_STREAM
-                var ok = false
+            TvYt.init()
+            val info = StreamInfo.getInfo("https://www.youtube.com/watch?v=$id")
+            val live = info.streamType == StreamType.LIVE_STREAM ||
+                info.streamType == StreamType.AUDIO_LIVE_STREAM
+            var ok = false
 
-                val hls = info.hlsUrl
-                if (!hls.isNullOrBlank()) {
-                    callback(
-                        newExtractorLink(name, "$name $tag HLS", hls, ExtractorLinkType.M3U8) {
-                            this.quality = Qualities.Unknown.value
-                            this.headers = mapOf("User-Agent" to if (live) TvYt.WEB_UA else TvYt.IOS_UA)
-                        }
-                    )
-                    ok = true
-                }
-
-                info.videoStreams
-                    .filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
-                    .sortedByDescending { ytHeight(it.resolution) }
-                    .forEach { s ->
-                        val link = s.content
-                        if (!link.isNullOrBlank()) {
-                            val h = ytHeight(s.resolution)
-                            callback(
-                                newExtractorLink(name, "$name $tag ${s.resolution}", link, ExtractorLinkType.VIDEO) {
-                                    this.quality = if (h > 0) h else Qualities.Unknown.value
-                                    this.headers = mapOf(
-                                        "User-Agent" to when {
-                                            link.contains("c=IOS") -> TvYt.IOS_UA
-                                            link.contains("c=ANDROID") -> TvYt.ANDROID_UA
-                                            else -> TvYt.WEB_UA
-                                        }
-                                    )
-                                }
-                            )
-                            ok = true
-                        }
+            val hls = info.hlsUrl
+            if (!hls.isNullOrBlank()) {
+                callback(
+                    newExtractorLink(name, "$name $tag HLS", hls, ExtractorLinkType.M3U8) {
+                        this.quality = Qualities.Unknown.value
+                        this.headers = mapOf("User-Agent" to if (live) TvYt.WEB_UA else TvYt.IOS_UA)
                     }
-                ok
+                )
+                ok = true
             }
+
+            val progressive = info.videoStreams
+                .filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
+                .sortedByDescending { ytHeight(it.resolution) }
+            for (s in progressive) {
+                val link = s.content
+                if (link.isNullOrBlank()) continue
+                val h = ytHeight(s.resolution)
+                callback(
+                    newExtractorLink(name, "$name $tag ${s.resolution}", link, ExtractorLinkType.VIDEO) {
+                        this.quality = if (h > 0) h else Qualities.Unknown.value
+                        this.headers = mapOf(
+                            "User-Agent" to when {
+                                link.contains("c=IOS") -> TvYt.IOS_UA
+                                link.contains("c=ANDROID") -> TvYt.ANDROID_UA
+                                else -> TvYt.WEB_UA
+                            }
+                        )
+                    }
+                )
+                ok = true
+            }
+            ok
         } catch (e: Exception) {
             logError(e)
             false
