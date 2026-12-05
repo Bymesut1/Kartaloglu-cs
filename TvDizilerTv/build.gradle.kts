@@ -1,15 +1,25 @@
+// use an integer for version numbers
 version = 1
 
 cloudstream {
-    description = "tvdiziler.tv: yerli diziler, bilgiler TMDB'den"
-    authors = listOf("Bymesut1")
-    status = 1
-    tvTypes = listOf("TvSeries", "Movie")
     language = "tr"
-    requiresResources = false
+    description = "TvDiziler - Yerli diziler (TMDB bilgileri, oyuncu görselli)"
+    authors = listOf("Bymesut1")
+
+    /**
+     * Status int as the following:
+     * 0: Down
+     * 1: Ok
+     * 2: Slow
+     * 3: Beta only
+     */
+    status = 1
+
+    tvTypes = listOf("TvSeries", "Movie")
+
     iconUrl = "https://www.google.com/s2/favicons?domain=tvdiziler.tv&sz=%size%"
 }
 
 android {
-    namespace = "com.kartaloglu"
+    namespace = "com.bymesut1"
 }
