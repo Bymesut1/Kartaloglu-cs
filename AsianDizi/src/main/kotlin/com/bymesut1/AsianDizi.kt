@@ -458,14 +458,70 @@ class AsianDizi : MainAPI() {
     }
 
     // ------------------------------------------------------------------
-    // LİNKLER (embedplyr -> JWPlayer packer -> m3u8)
+    // LİNKLER (embed bulma -> m3u8 / extractor)
     // ------------------------------------------------------------------
+    private fun b64(raw: String): String? = runCatching {
+        val s = raw.trim().replace('-', '+').replace('_', '/').trimEnd('=')
+        val padded = s + "=".repeat((4 - s.length % 4) % 4)
+        String(Base64.decode(padded, Base64.DEFAULT)).trim()
+    }.getOrNull()
+
+    // Hem ters çevrilmiş hem düz base64 dener
     private fun decodeEmbed(raw: String): String? {
-        return runCatching {
-            val rev = raw.trim().reversed().trimEnd('=')
-            val padded = rev + "=".repeat((4 - rev.length % 4) % 4)
-            String(Base64.decode(padded, Base64.DEFAULT)).trim()
-        }.getOrNull()?.takeIf { it.startsWith("http") }
+        val r = raw.trim()
+        if (r.startsWith("http")) return r
+        if (r.startsWith("//")) return "https:$r"
+        val rev = b64(r.reversed())
+        if (rev != null && rev.startsWith("http")) return rev
+        val plain = b64(r)
+        if (plain != null && plain.startsWith("http")) return plain
+        return null
+    }
+
+    private fun isJunkUrl(u: String): Boolean {
+        val l = u.lowercase()
+        return l.contains("youtube.com") || l.contains("youtu.be") || l.contains("google") ||
+                l.contains("facebook") || l.contains("twitter") || l.contains("t.me/") ||
+                l.contains("wp.com") || l.contains("tmdb.org") || l.endsWith(".jpg") ||
+                l.endsWith(".png") || l.endsWith(".webp") || l.endsWith(".css") || l.endsWith(".js")
+    }
+
+    private fun collectEmbeds(html: String, doc: Document): LinkedHashSet<String> {
+        val out = LinkedHashSet<String>()
+        val norm = html.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
+
+        // 1) Herhangi bir elementin data-* / src özelliklerindeki embed
+        for (el in doc.getAllElements()) {
+            for (attr in el.attributes()) {
+                val k = attr.key.lowercase()
+                if (k == "data-embed" || k == "data-src" || k == "data-url" || k == "data-iframe" ||
+                    k == "data-player" || k == "data-video" || k == "data-source" || k == "data-link" ||
+                    (k == "src" && el.tagName() == "iframe")
+                ) {
+                    decodeEmbed(attr.value)?.let { if (!isJunkUrl(it)) out.add(it) }
+                }
+            }
+        }
+
+        // 2) HTML / script içinde açık embedplyr adresleri
+        Regex("https?://[^\"'\\s<>\\\\]*embedplyr[^\"'\\s<>\\\\]*").findAll(norm)
+            .forEach { out.add(it.value) }
+
+        // 3) Script içindeki tırnaklı base64 benzeri dizeler
+        var tried = 0
+        for (m in Regex("[\"']([A-Za-z0-9+/=_-]{24,})[\"']").findAll(norm)) {
+            if (tried++ > 400) break
+            decodeEmbed(m.groupValues[1])?.let { if (!isJunkUrl(it)) out.add(it) }
+        }
+
+        // 4) JSON içinde embed/iframe/player anahtarları
+        Regex("\"(?:embed|embedUrl|embed_url|iframe|player|playerUrl|url|src)\"\\s*:\\s*\"(https?://[^\"]+)\"")
+            .findAll(norm).forEach { m ->
+                val u = m.groupValues[1]
+                if (!isJunkUrl(u) && !u.startsWith(mainUrl)) out.add(u)
+            }
+
+        return out
     }
 
     override suspend fun loadLinks(
@@ -474,20 +530,31 @@ class AsianDizi : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val doc = app.get(data, headers = siteHeaders).document
+        val res = app.get(data, headers = siteHeaders)
+        val html = res.text
+        val doc = res.document
 
-        val embeds = LinkedHashSet<String>()
-        doc.select("iframe[data-embed]").forEach { f ->
-            decodeEmbed(f.attr("data-embed"))?.let { embeds.add(it) }
-        }
-        doc.select("iframe[src*=embedplyr]").forEach { f ->
-            val src = f.attr("src").trim()
-            if (src.startsWith("http")) embeds.add(src)
-        }
+        val embeds = collectEmbeds(html, doc)
 
         var found = false
         for (embed in embeds) {
-            if (extractEmbed(embed, data, subtitleCallback, callback)) found = true
+            val ok = runCatching { extractEmbed(embed, data, subtitleCallback, callback) }
+                .getOrDefault(false)
+            if (ok) found = true
+        }
+
+        if (!found) {
+            // DEBUG: ne bulunduğunu göster ki sorun anlaşılsın
+            val iframes = doc.select("iframe").size
+            val dataEmbed = doc.select("[data-embed]").size
+            val info = "html=${html.length} iframe=$iframes data-embed=$dataEmbed embeds=${embeds.size}"
+            callback.invoke(
+                newExtractorLink(name, "DEBUG $info", "https://debug.invalid/", ExtractorLinkType.VIDEO) {
+                    this.referer = mainUrl
+                    this.quality = Qualities.Unknown.value
+                }
+            )
+            return true
         }
         return found
     }
@@ -505,7 +572,12 @@ class AsianDizi : MainAPI() {
         ).text
 
         val unpacked = runCatching { getAndUnpack(html) }.getOrNull().orEmpty()
-        val blob = (unpacked + "\n" + html).replace("\\/", "/")
+        var blob = (unpacked + "\n" + html).replace("\\/", "/")
+
+        // atob("...") ile gizlenmiş adresler
+        Regex("atob\\([\"']([A-Za-z0-9+/=]+)[\"']\\)").findAll(blob).forEach { m ->
+            b64(m.groupValues[1])?.let { blob += "\n$it" }
+        }
 
         // Altyazı (varsa)
         Regex("\\{[^{}]*\"kind\"\\s*:\\s*\"captions\"[^{}]*\\}").findAll(blob).forEach { m ->
@@ -514,6 +586,12 @@ class AsianDizi : MainAPI() {
             val label = Regex("\"label\"\\s*:\\s*\"([^\"]+)\"").find(obj)?.groupValues?.get(1) ?: "Türkçe"
             if (file != null) subtitleCallback.invoke(newSubtitleFile(label, file))
         }
+
+        val hdrs = mapOf(
+            "Origin" to (Regex("^(https?://[^/]+)").find(embedUrl)?.groupValues?.get(1) ?: "https://embedplyr.xyz"),
+            "User-Agent" to ua
+        )
+        val ref = Regex("^(https?://[^/]+)").find(embedUrl)?.groupValues?.get(1)?.plus("/") ?: embedReferer
 
         val m3u8s = Regex("https?://[^\"'\\s<>\\\\]+?\\.m3u8[^\"'\\s<>\\\\]*")
             .findAll(blob).map { it.value }.distinct().toList()
@@ -524,15 +602,37 @@ class AsianDizi : MainAPI() {
                 ?: Qualities.Unknown.value
             callback.invoke(
                 newExtractorLink(name, name, link, ExtractorLinkType.M3U8) {
-                    this.referer = embedReferer
+                    this.referer = ref
                     this.quality = q
-                    this.headers = mapOf(
-                        "Origin" to "https://embedplyr.xyz",
-                        "User-Agent" to ua
-                    )
+                    this.headers = hdrs
                 }
             )
             ok = true
+        }
+
+        // mp4 doğrudan dosyalar
+        if (!ok) {
+            val mp4s = Regex("https?://[^\"'\\s<>\\\\]+?\\.mp4[^\"'\\s<>\\\\]*")
+                .findAll(blob).map { it.value }.distinct().toList()
+            for (link in mp4s) {
+                callback.invoke(
+                    newExtractorLink(name, name, link, ExtractorLinkType.VIDEO) {
+                        this.referer = ref
+                        this.quality = Qualities.Unknown.value
+                        this.headers = hdrs
+                    }
+                )
+                ok = true
+            }
+        }
+
+        // Hiçbiri yoksa CloudStream'in hazır extractor'larına bırak
+        if (!ok) {
+            ok = runCatching {
+                var any = false
+                loadExtractor(embedUrl, referer, subtitleCallback) { l -> any = true; callback.invoke(l) }
+                any
+            }.getOrDefault(false)
         }
         return ok
     }
