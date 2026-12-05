@@ -1,8 +1,8 @@
 package com.bymesut1
 
 import android.util.Base64
-import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -203,7 +203,7 @@ class AsianDizi : MainAPI() {
                 if (res.isEmpty()) continue
 
                 val exact = res.firstOrNull { r ->
-                    val names = listOf(r.name, r.originalName, r.title, r.originalTitle).map { norm(it) }
+                    val names = listOf(r.name, r.original_name, r.title, r.original_title).map { norm(it) }
                     names.any { it.isNotBlank() && it in wanted }
                 }
                 if (exact?.id != null) return exact.id
@@ -244,11 +244,11 @@ class AsianDizi : MainAPI() {
                     .parsedSafe<AdTmdbSeason>()
             }.getOrNull()?.episodes.orEmpty()
         }
-        val enMap = en.filter { it.episodeNumber != null }.associateBy { it.episodeNumber!! }
+        val enMap = en.filter { it.episode_number != null }.associateBy { it.episode_number!! }
 
         val out = LinkedHashMap<Int, AdTmdbEpisode>()
         for (e in tr) {
-            val n = e.episodeNumber ?: continue
+            val n = e.episode_number ?: continue
             val fb = enMap[n]
             out[n] = e.copy(
                 overview = e.overview?.takeIf { it.isNotBlank() } ?: fb?.overview,
@@ -360,7 +360,7 @@ class AsianDizi : MainAPI() {
             s.cast.map { n ->
                 val c = byKey[nameKey(n)]
                 ActorData(
-                    Actor(n, c?.profilePath?.let { "$img185$it" }),
+                    Actor(n, c?.profile_path?.let { "$img185$it" }),
                     roleString = c?.character?.takeIf { it.isNotBlank() }
                 )
             }
@@ -368,19 +368,19 @@ class AsianDizi : MainAPI() {
             tmdbCast.take(15).mapNotNull { c ->
                 val n = c.name ?: return@mapNotNull null
                 ActorData(
-                    Actor(n, c.profilePath?.let { "$img185$it" }),
+                    Actor(n, c.profile_path?.let { "$img185$it" }),
                     roleString = c.character?.takeIf { it.isNotBlank() }
                 )
             }
         }
 
         return newMovieLoadResponse(s.title, url, TvType.Movie, url) {
-            this.posterUrl = s.poster ?: d?.posterPath?.let { "$img500$it" }
-            this.backgroundPosterUrl = s.backdrop ?: d?.backdropPath?.let { "$img1280$it" }
-            this.year = s.year ?: d?.releaseDate?.take(4)?.toIntOrNull()
+            this.posterUrl = s.poster ?: d?.poster_path?.let { "$img500$it" }
+            this.backgroundPosterUrl = s.backdrop ?: d?.backdrop_path?.let { "$img1280$it" }
+            this.year = s.year ?: d?.release_date?.take(4)?.toIntOrNull()
             this.plot = s.plot ?: d?.overview
             this.tags = s.genres.ifEmpty { d?.genres?.mapNotNull { it.name } ?: emptyList() }
-            this.score = toScore(s.rating) ?: toScore(d?.voteAverage)
+            this.score = toScore(s.rating) ?: toScore(d?.vote_average)
             this.duration = d?.runtime
             this.actors = actorList
             this.recommendations = s.recs
@@ -424,10 +424,10 @@ class AsianDizi : MainAPI() {
                     ?: te?.name
                 this.season = e.season
                 this.episode = e.episode
-                this.posterUrl = te?.stillPath?.let { "$img300$it" }
+                this.posterUrl = te?.still_path?.let { "$img300$it" }
                 this.description = te?.overview?.takeIf { it.isNotBlank() }
                 this.runTime = te?.runtime
-                addDate(te?.airDate)
+                addDate(te?.air_date)
             }
         }
 
@@ -436,7 +436,7 @@ class AsianDizi : MainAPI() {
             tmdbCast.take(20).mapNotNull { c ->
                 val n = c.name ?: return@mapNotNull null
                 ActorData(
-                    Actor(n, c.profilePath?.let { "$img185$it" }),
+                    Actor(n, c.profile_path?.let { "$img185$it" }),
                     roleString = c.character?.takeIf { it.isNotBlank() }
                 )
             }
@@ -445,12 +445,12 @@ class AsianDizi : MainAPI() {
         }
 
         return newTvSeriesLoadResponse(s.title, url, TvType.TvSeries, episodes) {
-            this.posterUrl = d?.posterPath?.let { "$img500$it" } ?: s.poster
-            this.backgroundPosterUrl = d?.backdropPath?.let { "$img1280$it" } ?: s.backdrop
-            this.year = d?.firstAirDate?.take(4)?.toIntOrNull() ?: s.year
+            this.posterUrl = d?.poster_path?.let { "$img500$it" } ?: s.poster
+            this.backgroundPosterUrl = d?.backdrop_path?.let { "$img1280$it" } ?: s.backdrop
+            this.year = d?.first_air_date?.take(4)?.toIntOrNull() ?: s.year
             this.plot = d?.overview?.takeIf { it.isNotBlank() } ?: s.plot
             this.tags = d?.genres?.mapNotNull { it.name }?.takeIf { it.isNotEmpty() } ?: s.genres
-            this.score = toScore(d?.voteAverage) ?: toScore(s.rating)
+            this.score = toScore(d?.vote_average) ?: toScore(s.rating)
             this.actors = actorList
             this.recommendations = s.recs
             addTrailer(trailerOf(d) ?: s.trailer)
@@ -539,84 +539,84 @@ class AsianDizi : MainAPI() {
 }
 
 // ----------------------------------------------------------------------
-// VERİ SINIFLARI
+// VERİ SINIFLARI (JsonProperty yok; alan adları JSON ile birebir aynı)
 // ----------------------------------------------------------------------
 data class AdSuggestResp(
-    @JsonProperty("results") val results: List<AdSuggestItem>? = null
+    val results: List<AdSuggestItem>? = null
 )
 
 data class AdSuggestItem(
-    @JsonProperty("title") val title: String? = null,
-    @JsonProperty("slug") val slug: String? = null,
-    @JsonProperty("type") val type: String? = null,
-    @JsonProperty("year") val year: String? = null,
-    @JsonProperty("poster") val poster: String? = null
+    val title: String? = null,
+    val slug: String? = null,
+    val type: String? = null,
+    val year: String? = null,
+    val poster: String? = null
 )
 
 data class AdTmdbSearch(
-    @JsonProperty("results") val results: List<AdTmdbSearchItem>? = null
+    val results: List<AdTmdbSearchItem>? = null
 )
 
 data class AdTmdbSearchItem(
-    @JsonProperty("id") val id: Int? = null,
-    @JsonProperty("name") val name: String? = null,
-    @JsonProperty("original_name") val originalName: String? = null,
-    @JsonProperty("title") val title: String? = null,
-    @JsonProperty("original_title") val originalTitle: String? = null,
-    @JsonProperty("first_air_date") val firstAirDate: String? = null,
-    @JsonProperty("release_date") val releaseDate: String? = null
+    val id: Int? = null,
+    val name: String? = null,
+    val original_name: String? = null,
+    val title: String? = null,
+    val original_title: String? = null,
+    val first_air_date: String? = null,
+    val release_date: String? = null
 )
 
 data class AdTmdbDetail(
-    @JsonProperty("id") val id: Int? = null,
-    @JsonProperty("name") val name: String? = null,
-    @JsonProperty("title") val title: String? = null,
-    @JsonProperty("overview") val overview: String? = null,
-    @JsonProperty("poster_path") val posterPath: String? = null,
-    @JsonProperty("backdrop_path") val backdropPath: String? = null,
-    @JsonProperty("vote_average") val voteAverage: Double? = null,
-    @JsonProperty("first_air_date") val firstAirDate: String? = null,
-    @JsonProperty("release_date") val releaseDate: String? = null,
-    @JsonProperty("runtime") val runtime: Int? = null,
-    @JsonProperty("genres") val genres: List<AdTmdbGenre>? = null,
-    @JsonProperty("credits") val credits: AdTmdbCredits? = null,
-    @JsonProperty("videos") val videos: AdTmdbVideos? = null
+    val id: Int? = null,
+    val name: String? = null,
+    val title: String? = null,
+    val overview: String? = null,
+    val poster_path: String? = null,
+    val backdrop_path: String? = null,
+    val vote_average: Double? = null,
+    val first_air_date: String? = null,
+    val release_date: String? = null,
+    val runtime: Int? = null,
+    val genres: List<AdTmdbGenre>? = null,
+    val credits: AdTmdbCredits? = null,
+    val videos: AdTmdbVideos? = null
 )
 
 data class AdTmdbGenre(
-    @JsonProperty("id") val id: Int? = null,
-    @JsonProperty("name") val name: String? = null
+    val id: Int? = null,
+    val name: String? = null
 )
 
 data class AdTmdbCredits(
-    @JsonProperty("cast") val cast: List<AdTmdbCast>? = null
+    val cast: List<AdTmdbCast>? = null
 )
 
 data class AdTmdbCast(
-    @JsonProperty("name") val name: String? = null,
-    @JsonProperty("character") val character: String? = null,
-    @JsonProperty("profile_path") val profilePath: String? = null
+    val name: String? = null,
+    val character: String? = null,
+    val profile_path: String? = null
 )
 
 data class AdTmdbVideos(
-    @JsonProperty("results") val results: List<AdTmdbVideo>? = null
+    val results: List<AdTmdbVideo>? = null
 )
 
 data class AdTmdbVideo(
-    @JsonProperty("key") val key: String? = null,
-    @JsonProperty("site") val site: String? = null,
-    @JsonProperty("type") val type: String? = null
+    val key: String? = null,
+    val site: String? = null,
+    val type: String? = null
 )
 
 data class AdTmdbSeason(
-    @JsonProperty("episodes") val episodes: List<AdTmdbEpisode>? = null
+    val episodes: List<AdTmdbEpisode>? = null
 )
 
 data class AdTmdbEpisode(
-    @JsonProperty("episode_number") val episodeNumber: Int? = null,
-    @JsonProperty("name") val name: String? = null,
-    @JsonProperty("overview") val overview: String? = null,
-    @JsonProperty("still_path") val stillPath: String? = null,
-    @JsonProperty("air_date") val airDate: String? = null,
-    @JsonProperty("runtime") val runtime: Int? = null
+    val episode_number: Int? = null,
+    val name: String? = null,
+    val overview: String? = null,
+    val still_path: String? = null,
+    val air_date: String? = null,
+    val runtime: Int? = null
 )
