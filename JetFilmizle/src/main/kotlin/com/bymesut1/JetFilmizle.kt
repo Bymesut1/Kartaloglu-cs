@@ -243,7 +243,7 @@ class JetFilmizle : MainAPI() {
     private val playerHostRe = Regex("""(?i)(videopark|godrive|workers\.dev|ok\.ru|vidmoly|moly|streamtape|strtape|stape|mail\.ru|dzen|voe\.sx|dood|mixdrop|filemoon|byse|pixeldrain|upstream|sibnet|vmpx|playerx)""")
 
     private fun findPostId(s: String): String? {
-        Regex("""videopark\.top/(?:vip|oplayer)/\?id=(\d+)""").find(s)?.let { return it.groupValues[1] }
+        Regex("""videopark\.top/(?:vip|oplayer|apollo|go)/\?id=(\d+)""").find(s)?.let { return it.groupValues[1] }
         val pats = listOf(
             """(?i)(?:post[_-]?id|postid|movie[_-]?id|film[_-]?id|video[_-]?id|content[_-]?id|data-id|data-post|data-film|data-movie)["'\s:=\]\[]+["']?(\d{4,8})""",
             """(?i)shortlink[^>]*[?&]p=(\d{4,8})""",
@@ -374,6 +374,7 @@ class JetFilmizle : MainAPI() {
                 else -> "Kaynak"
             }
             val u = when (nm.lowercase()) {
+                "apollo" -> pid?.let { "https://videopark.top/apollo/?id=$it" }
                 "vip" -> pid?.let { "https://videopark.top/vip/?id=$it" }
                 "oplay" -> pid?.let { "https://videopark.top/oplayer/?id=$it" }
                 "gold" -> pid?.let { "https://videopark.top/go/?id=$it" }
@@ -395,7 +396,7 @@ class JetFilmizle : MainAPI() {
         var n = 0
         for (el in doc.allElements) {
             val t = el.text().trim()
-            if (t in listOf("Gold", "Vip", "OPlay", "OkRu", "Moly", "STape", "Aby", "Ok.ru", "TR-EN") && el.children().size <= 2) {
+            if (t in listOf("Apollo", "Gold", "Vip", "OPlay", "OkRu", "Moly", "STape", "Aby", "Ok.ru", "TR-EN") && el.children().size <= 2) {
                 d("buton: ${el.outerHtml().take(350)}")
                 if (++n >= 6) break
             }
@@ -428,7 +429,7 @@ class JetFilmizle : MainAPI() {
         val r = app.get(
             pageUrl,
             interceptor = WebViewResolver(
-                Regex("""(?i)videopark\.top/(?:vip|oplayer)/\?id=\d+"""),
+                Regex("""(?i)videopark\.top/(?:vip|oplayer|apollo|go)/\?id=\d+"""),
                 userAgent = null,
                 useOkhttp = false,
                 timeout = 25_000L
@@ -566,6 +567,8 @@ class JetFilmizle : MainAPI() {
             u.contains("playerx.info", true) -> extractPlayerX(u, s.lang, s.name, cb)
             // videopark apollo: uzantısız HLS master listesi (1080p/720p/360p varyantları)
             u.contains("videopark.top/apollo/hls/", true) -> emitHlsAny(u, s.lang, s.name, listOf("https://videopark.top", mainUrl), cb)
+            // Apollo: videopark.top/apollo/?id=.. -> POST get_video.php -> hlsUrl (uzantısız HLS master)
+            u.contains("videopark.top/apollo", true) -> extractApollo(u, s.lang, s.name, cb)
             u.contains("videopark.top/go/", true) -> extractGold(u, s.lang, s.name, cb)
             u.contains("videopark.top", true) -> extractVideopark(u, s.lang, s.name, cb)
             // Vip / OPlay: workers.dev/m/... sayfası içinde <video><source ...mpegurl> var
@@ -605,7 +608,7 @@ class JetFilmizle : MainAPI() {
         val srcs = ArrayList<Src>(apiSrcs)
         run {
             val have = apiSrcs.map { it.url }.toHashSet()
-            val guessRe = Regex("""(?i)videopark\.top/(?:vip|oplayer|go)/\?id=""")
+            val guessRe = Regex("""(?i)videopark\.top/(?:vip|oplayer|go|apollo)/\?id=""")
             for (x in collectSources(doc, html)) {
                 // API çalışıyorsa film kimliğinden tahmin edilen (yanlış olabilen) adresler atlanır
                 if (apiSrcs.isNotEmpty() && guessRe.containsMatchIn(x.url)) continue
@@ -822,7 +825,8 @@ class JetFilmizle : MainAPI() {
             return false
         }
         val h = mapOf("User-Agent" to ua, "Referer" to "https://ok.ru/")
-        val hls = meta.optString("hlsManifestUrl").ifBlank { meta.optString("hlsMasterPlaylistUrl") }.replace("\\/", "/")
+        val hls = meta.optString("hlsManifestUrl").ifBlank { meta.optString("hlsMasterPlaylistUrl") }
+            .ifBlank { meta.optString("ondemandHls") }.replace("\\/", "/")
         if (hls.startsWith("http") && emitHls(hls, label, "Ok.Ru", "https://ok.ru", callback)) return true
         val vids = meta.optJSONArray("videos") ?: return false
         var ok = false
@@ -868,19 +872,25 @@ class JetFilmizle : MainAPI() {
     }
 
     private suspend fun jetPlayerUrl(filmId: String, idx: String, type: String, pageUrl: String): String? {
-        val body = try {
-            app.post(
-                "$mainUrl/jetplayer",
-                headers = mapOf("X-Requested-With" to "XMLHttpRequest", "User-Agent" to ua, "Origin" to mainUrl),
-                referer = pageUrl,
-                data = mapOf("film_id" to filmId, "source_index" to idx, "player_type" to type),
-                timeout = 12L
-            ).text
-        } catch (e: Exception) {
-            if (e is java.util.concurrent.CancellationException) throw e
-            d("jetplayer hata ${e.javaClass.simpleName} $type#$idx")
-            return null
+        // Sitenin JS'i göreli "jetplayer" adresine POST atar (film sayfasından: /film/jetplayer); eski /jetplayer yedek
+        var body = ""
+        for (ep in listOf("$mainUrl/film/jetplayer", "$mainUrl/jetplayer")) {
+            body = try {
+                app.post(
+                    ep,
+                    headers = mapOf("X-Requested-With" to "XMLHttpRequest", "User-Agent" to ua, "Origin" to mainUrl),
+                    referer = pageUrl,
+                    data = mapOf("film_id" to filmId, "source_index" to idx, "player_type" to type),
+                    timeout = 12L
+                ).text
+            } catch (e: Exception) {
+                if (e is java.util.concurrent.CancellationException) throw e
+                d("jetplayer hata ${e.javaClass.simpleName} $ep $type#$idx")
+                ""
+            }
+            if (body.contains("<iframe", true) || body.contains("<source", true)) break
         }
+        if (body.isBlank()) return null
         val doc = org.jsoup.Jsoup.parse(body, "$mainUrl/")
         val u = doc.selectFirst("iframe[src]")?.absUrl("src")?.takeIf { it.startsWith("http") }
             ?: doc.selectFirst("video source[src], source[src], video[src]")?.absUrl("src")?.takeIf { it.startsWith("http") }
@@ -1149,6 +1159,48 @@ class JetFilmizle : MainAPI() {
         }
         // 4) hiçbiri olmazsa WebView ile yakala
         val cap = webViewHls(u, "$mainUrl/") ?: return false
+        return emitHlsAny(cap, label, src, listOf(base, mainUrl), cb)
+    }
+
+    // ---- Apollo: videopark.top/apollo/?id=.. ----
+    // Sayfa POST apollo/get_video.php (id=..) ile {"hlsUrl":"hls/..."} alır; adres apollo/ altına göredir.
+    // hls/... uzantısız HLS master listesidir (360p/720p/1080p varyantları), parçalar harici CDN'den gelir.
+    private suspend fun extractApollo(u: String, label: String, src: String, cb: (ExtractorLink) -> Unit): Boolean {
+        val base = originOf(u)
+        val id = Regex("""[?&]id=(\d+)""").find(u)?.groupValues?.get(1) ?: return false
+        val pageUrl = "$base/apollo/?id=$id"
+        var hls: String? = null
+        try {
+            val r = app.post(
+                "$base/apollo/get_video.php",
+                headers = mapOf(
+                    "User-Agent" to ua,
+                    "X-Requested-With" to "XMLHttpRequest",
+                    "Origin" to base,
+                    "Accept" to "application/json, text/javascript, */*; q=0.01"
+                ),
+                referer = pageUrl,
+                data = mapOf("id" to id),
+                timeout = 12L
+            )
+            val h = JSONObject(r.text).optString("hlsUrl").replace("\\/", "/").trim()
+            d("apollo api ${r.code} hls=${h.take(60)}")
+            if (h.isNotBlank()) {
+                hls = when {
+                    h.startsWith("http") -> h
+                    h.startsWith("//") -> "https:$h"
+                    h.startsWith("/") -> base + h
+                    else -> "$base/apollo/$h"
+                }
+            }
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
+            d("apollo api hata ${e.javaClass.simpleName}")
+        }
+        if (hls != null && emitHlsAny(hls, label, src, listOf(base, mainUrl), cb)) return true
+        // API cevap vermezse sayfayı WebView ile açıp oynatıcının istediği HLS adresini yakala
+        val cap = webViewHls(pageUrl, "$mainUrl/", Regex("""(?i)/apollo/hls/|\.m3u8""")) ?: return false
+        d("apollo webview yakalama: ${cap.take(80)}")
         return emitHlsAny(cap, label, src, listOf(base, mainUrl), cb)
     }
 
