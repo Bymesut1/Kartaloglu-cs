@@ -4,7 +4,10 @@ import android.util.Base64
 import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
@@ -13,6 +16,8 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.io.OutputStream
+import java.util.concurrent.TimeUnit
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -610,8 +615,21 @@ class TekFullFilmizle : MainAPI() {
 
                     // Cronet "data:" şemasını desteklemiyor (ERR_UNKNOWN_URL_SCHEME);
                     // playlist'i 127.0.0.1 üzerinde küçük bir sunucudan gerçek URL olarak veriyoruz.
+                    val segHeaders = mapOf(
+                        "User-Agent" to userAgent,
+                        "Referer" to "$origin/",
+                        "Origin" to origin
+                    )
                     val localUrl = try {
-                        LocalPlaylistServer.serve(fixed)
+                        LocalPlaylistServer.serve(fixed, segHeaders) {
+                            // Parça 404/403 verirse taze token ile playlist'i yeniden çöz
+                            try {
+                                runBlocking { fetchLoadvidPlaylist(url) }
+                                    ?.let { LocalPlaylistServer.segmentsOf(it) }
+                            } catch (e: Exception) {
+                                null
+                            }
+                        }
                     } catch (e: Exception) {
                         log("yerel sunucu başlamadı", e)
                         null
@@ -651,6 +669,37 @@ class TekFullFilmizle : MainAPI() {
 
         // 4) Son çare: hazır extractor'lar
         return loadExtractor(url, pageUrl, subtitleCallback, callback)
+    }
+
+    /** Platin playlist'ini sıfırdan (taze token ile) çözer; segment 404 olursa yenileme için kullanılır. */
+    private suspend fun fetchLoadvidPlaylist(url: String): String? {
+        val origin = "https://cdn.loadvid.com"
+        val pageResp = app.get(url, referer = "$mainUrl/", headers = baseHeaders)
+        val html = pageResp.text
+        val csrf = pageResp.document.selectFirst("meta[name=csrf-token]")?.attr("content") ?: ""
+        val hash = Regex("""videoHash:\s*'([^']+)'""").find(html)?.groupValues?.get(1)
+            ?: url.substringAfterLast("/")
+        val token = Regex("""videoToken:\s*'([^']*)'""").find(html)?.groupValues?.get(1)
+        val thumb = Regex("""thumbnailUrl:\s*'([^']+)'""").find(html)?.groupValues?.get(1)
+        val baseDir = thumb?.substringBeforeLast("/")?.plus("/")
+        if (token.isNullOrBlank()) return null
+        val body = JSONObject().put("token", token).put("hash", hash).toString()
+            .toRequestBody("application/json".toMediaTypeOrNull())
+        val resp = app.post(
+            "$origin/videos/resolve-token",
+            headers = mapOf(
+                "User-Agent" to userAgent,
+                "X-CSRF-TOKEN" to csrf,
+                "X-Requested-With" to "XMLHttpRequest",
+                "Accept" to "application/vnd.apple.mpegurl,*/*",
+                "Origin" to origin
+            ),
+            referer = url,
+            cookies = pageResp.cookies,
+            requestBody = body
+        )
+        val text = resp.text
+        return if (text.contains("#EXTM3U")) absolutize(text, baseDir) else null
     }
 
     /** m3u8 içindeki göreli adresleri mutlak adrese çevirir. */
@@ -765,19 +814,74 @@ class TekFullFilmizle : MainAPI() {
     }
 }
 
-/** Media playlist'i http://127.0.0.1:PORT/ID.m3u8 olarak sunan minik sunucu. */
+/**
+ * Media playlist'i http://127.0.0.1:PORT/ID.m3u8 olarak sunan ve segmentleri
+ * /s/ID/INDEX üzerinden vekil (proxy) olarak çeken minik sunucu.
+ * Segment 404/403/5xx verirse tekrar dener, gerekirse taze playlist ile yeniden dener;
+ * böylece oynatıcı hata verip başka kaynağa (Gold) geçmez.
+ */
 private object LocalPlaylistServer {
-    private val playlists = ConcurrentHashMap<String, ByteArray>()
+    private class Entry(
+        val playlist: ByteArray,
+        @Volatile var segs: List<String>,
+        val headers: Map<String, String>,
+        val refresh: (() -> List<String>?)?
+    )
+
+    private val entries = object : LinkedHashMap<String, Entry>(16, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?): Boolean = size > 12
+    }
     private var server: ServerSocket? = null
 
-    @Synchronized
-    fun serve(content: String): String {
-        if (playlists.size > 30) playlists.clear()
-        val id = java.util.UUID.randomUUID().toString().replace("-", "")
-        playlists[id] = content.toByteArray(Charsets.UTF_8)
-        val s = ensureStarted()
-        return "http://127.0.0.1:${s.localPort}/$id.m3u8"
+    private val client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
     }
+
+    private val mapUriRegex = Regex("URI=\"([^\"]+)\"")
+
+    /** Playlist'teki segment (ve EXT-X-MAP) adreslerini sırayla döndürür. */
+    fun segmentsOf(text: String): List<String> {
+        val out = mutableListOf<String>()
+        for (line in text.lines()) {
+            val l = line.trim()
+            if (l.isEmpty()) continue
+            if (l.startsWith("#EXT-X-MAP")) {
+                mapUriRegex.find(l)?.let { out.add(it.groupValues[1]) }
+            } else if (!l.startsWith("#")) {
+                out.add(l)
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun serve(content: String, headers: Map<String, String>, refresh: (() -> List<String>?)?): String {
+        val s = ensureStarted()
+        val port = s.localPort
+        val id = java.util.UUID.randomUUID().toString().replace("-", "")
+        val segs = segmentsOf(content)
+        var idx = 0
+        val rewritten = content.lines().joinToString("\n") { line ->
+            val l = line.trim()
+            when {
+                l.isEmpty() -> line
+                l.startsWith("#EXT-X-MAP") -> mapUriRegex.replace(line) {
+                    "URI=\"http://127.0.0.1:$port/s/$id/${idx++}\""
+                }
+                l.startsWith("#") -> line
+                else -> "http://127.0.0.1:$port/s/$id/${idx++}"
+            }
+        }
+        entries[id] = Entry(rewritten.toByteArray(Charsets.UTF_8), segs, headers, refresh)
+        return "http://127.0.0.1:$port/$id.m3u8"
+    }
+
+    @Synchronized
+    private fun entry(id: String): Entry? = entries[id]
 
     private fun ensureStarted(): ServerSocket {
         server?.let { if (!it.isClosed) return it }
@@ -795,31 +899,109 @@ private object LocalPlaylistServer {
         return s
     }
 
+    private fun open(e: Entry, idx: Int, range: String?): okhttp3.Response? {
+        var refreshed = false
+        for (attempt in 0 until 5) {
+            val url = e.segs.getOrNull(idx) ?: return null
+            try {
+                val rb = Request.Builder().url(url)
+                e.headers.forEach { (k, v) -> rb.header(k, v) }
+                if (range != null) rb.header("Range", range)
+                val r = client.newCall(rb.build()).execute()
+                if (r.code in 200..299) return r
+                Log.d("TekFull", "segment HTTP ${r.code} idx=$idx deneme=$attempt: $url")
+                r.close()
+            } catch (ex: Exception) {
+                Log.d("TekFull", "segment hata idx=$idx deneme=$attempt: ${ex.message}")
+            }
+            // 2 başarısız denemeden sonra taze playlist al
+            if (attempt >= 1 && !refreshed && e.refresh != null) {
+                refreshed = true
+                try {
+                    e.refresh.invoke()?.let { fresh ->
+                        if (idx < fresh.size) {
+                            e.segs = fresh
+                            Log.d("TekFull", "playlist yenilendi (${fresh.size} parça)")
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            try { Thread.sleep(300L * (attempt + 1)) } catch (_: InterruptedException) {}
+        }
+        return null
+    }
+
     private fun handle(c: Socket) {
         try {
             c.use { sock ->
                 val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
                 val first = reader.readLine() ?: return
+                var range: String? = null
                 while (true) {
                     val l = reader.readLine()
                     if (l.isNullOrEmpty()) break
+                    if (l.startsWith("Range:", ignoreCase = true)) range = l.substringAfter(":").trim()
                 }
                 val parts = first.split(" ")
                 val isHead = parts.getOrNull(0) == "HEAD"
-                val id = parts.getOrNull(1)?.trim('/')?.removeSuffix(".m3u8")
-                val body = id?.let { playlists[it] }
+                val path = parts.getOrNull(1)?.trim('/') ?: ""
                 val out = sock.getOutputStream()
+
+                if (path.startsWith("s/")) {
+                    val seg = path.removePrefix("s/").split("/")
+                    val e = seg.getOrNull(0)?.let { entry(it) }
+                    val idx = seg.getOrNull(1)?.toIntOrNull()
+                    if (e == null || idx == null) {
+                        notFound(out); return
+                    }
+                    val resp = open(e, idx, range)
+                    if (resp == null) {
+                        out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                        out.flush(); return
+                    }
+                    resp.use { r ->
+                        val body = r.body
+                        val len = body?.contentLength() ?: -1L
+                        val status = if (r.code == 206) "206 Partial Content" else "200 OK"
+                        val sb = StringBuilder("HTTP/1.1 $status\r\nContent-Type: ${r.header("Content-Type") ?: "video/mp2t"}\r\n")
+                        if (len >= 0) sb.append("Content-Length: $len\r\n")
+                        r.header("Content-Range")?.let { sb.append("Content-Range: $it\r\n") }
+                        sb.append("Connection: close\r\n\r\n")
+                        out.write(sb.toString().toByteArray())
+                        if (!isHead && body != null) copy(body.byteStream(), out)
+                        out.flush()
+                    }
+                    return
+                }
+
+                val id = path.removeSuffix(".m3u8")
+                val body = entry(id)?.playlist
                 if (body == null) {
-                    out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    notFound(out)
                 } else {
                     val head = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n" +
                             "Content-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
                     out.write(head.toByteArray())
                     if (!isHead) out.write(body)
+                    out.flush()
                 }
-                out.flush()
             }
         } catch (_: Exception) {
+        }
+    }
+
+    private fun notFound(out: OutputStream) {
+        out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+        out.flush()
+    }
+
+    private fun copy(input: java.io.InputStream, out: OutputStream) {
+        val buf = ByteArray(32 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            out.write(buf, 0, n)
         }
     }
 }
