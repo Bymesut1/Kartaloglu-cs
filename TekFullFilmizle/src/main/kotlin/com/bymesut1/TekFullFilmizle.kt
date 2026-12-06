@@ -838,7 +838,10 @@ private object LocalPlaylistServer {
         @Volatile var segs: List<String>,
         val headers: Map<String, String>,
         val refresh: (() -> List<String>?)?
-    )
+    ) {
+        /** Sunucuda kalıcı olarak bulunmayan (404) parça indeksleri */
+        val missing: MutableSet<Int> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    }
 
     private val entries = object : LinkedHashMap<String, Entry>(16, 0.75f, false) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?): Boolean = size > 12
@@ -911,30 +914,60 @@ private object LocalPlaylistServer {
         return s
     }
 
-    private fun open(e: Entry, idx: Int, range: String?): okhttp3.Response? {
-        var refreshed = false
-        for (attempt in 0 until 5) {
-            val url = e.segs.getOrNull(idx) ?: return null
-            try {
-                val rb = Request.Builder().url(url)
-                e.headers.forEach { (k, v) -> rb.header(k, v) }
-                if (range != null) rb.header("Range", range)
-                val r = client.newCall(rb.build()).execute()
-                if (r.code in 200..299) return r
-                Log.d("TekFull", "segment HTTP ${r.code} idx=$idx deneme=$attempt: $url")
+    private fun tryGet(e: Entry, url: String, range: String?): Pair<okhttp3.Response?, Int> {
+        return try {
+            val rb = Request.Builder().url(url)
+            e.headers.forEach { (k, v) -> rb.header(k, v) }
+            if (range != null) rb.header("Range", range)
+            val r = client.newCall(rb.build()).execute()
+            if (r.code in 200..299) {
+                r to r.code
+            } else {
+                val c = r.code
                 r.close()
-            } catch (ex: Exception) {
-                Log.d("TekFull", "segment hata idx=$idx deneme=$attempt: ${ex.message}")
+                null to c
             }
-            // 2 başarısız denemeden sonra taze playlist al
-            if (attempt >= 1 && !refreshed && e.refresh != null) {
+        } catch (ex: Exception) {
+            Log.d("TekFull", "segment ağ hatası: ${ex.message}")
+            null to -1
+        }
+    }
+
+    private val mirrorRegex = Regex("stream-baby(\\d+)\\.top")
+
+    private fun open(e: Entry, idx: Int, range: String?): okhttp3.Response? {
+        if (idx in e.missing) return null
+        var refreshed = false
+        for (attempt in 0 until 4) {
+            val url = e.segs.getOrNull(idx) ?: return null
+            val (resp, code) = tryGet(e, url, range)
+            if (resp != null) return resp
+            Log.d("TekFull", "segment HTTP $code idx=$idx deneme=$attempt: $url")
+
+            if (code == 404 || code == 410) {
+                // Parça bu sunucuda yok: yedek sunucuları dene, yoksa kalıcı eksik say
+                val cur = mirrorRegex.find(url)?.groupValues?.get(1)
+                if (cur != null) {
+                    for (n in 1..6) {
+                        if (n.toString() == cur) continue
+                        val alt = url.replace(mirrorRegex, "stream-baby$n.top")
+                        val (r2, _) = tryGet(e, alt, range)
+                        if (r2 != null) {
+                            Log.d("TekFull", "segment yedek sunucudan alındı idx=$idx: $alt")
+                            return r2
+                        }
+                    }
+                }
+                e.missing.add(idx)
+                Log.d("TekFull", "segment kalıcı eksik, atlanacak idx=$idx")
+                return null
+            }
+
+            if (code == 403 && !refreshed && e.refresh != null) {
                 refreshed = true
                 try {
                     e.refresh.invoke()?.let { fresh ->
-                        if (idx < fresh.size) {
-                            e.segs = fresh
-                            Log.d("TekFull", "playlist yenilendi (${fresh.size} parça)")
-                        }
+                        if (idx < fresh.size) e.segs = fresh
                     }
                 } catch (_: Exception) {
                 }
@@ -942,6 +975,18 @@ private object LocalPlaylistServer {
             try { Thread.sleep(300L * (attempt + 1)) } catch (_: InterruptedException) {}
         }
         return null
+    }
+
+    /** Boş (null paketli) geçerli bir MPEG-TS: eksik parçanın yerine konur, oynatıcı hata vermeden devam eder. */
+    private val filler: ByteArray by lazy {
+        val pkt = ByteArray(188) { 0xFF.toByte() }
+        pkt[0] = 0x47
+        pkt[1] = 0x1F
+        pkt[2] = 0xFF.toByte()
+        pkt[3] = 0x10
+        val out = ByteArray(188 * 400)
+        for (i in 0 until 400) System.arraycopy(pkt, 0, out, i * 188, 188)
+        out
     }
 
     private fun handle(c: Socket) {
@@ -969,7 +1014,14 @@ private object LocalPlaylistServer {
                     }
                     val resp = open(e, idx, range)
                     if (resp == null) {
-                        out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                        if (idx > 0) {
+                            // Eksik parçayı boş TS ile geç (video kesilmesin)
+                            val head = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: ${filler.size}\r\nConnection: close\r\n\r\n"
+                            out.write(head.toByteArray())
+                            if (!isHead) out.write(filler)
+                        } else {
+                            out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                        }
                         out.flush(); return
                     }
                     resp.use { r ->
