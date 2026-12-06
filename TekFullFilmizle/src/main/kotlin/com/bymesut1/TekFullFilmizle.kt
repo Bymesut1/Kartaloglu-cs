@@ -4,7 +4,6 @@ import android.util.Base64
 import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
-import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -624,7 +623,7 @@ class TekFullFilmizle : MainAPI() {
                         LocalPlaylistServer.serve(fixed, segHeaders) {
                             // Parça 404/403 verirse taze token ile playlist'i yeniden çöz
                             try {
-                                runBlocking { fetchLoadvidPlaylist(url) }
+                                fetchLoadvidPlaylist(url)
                                     ?.let { LocalPlaylistServer.segmentsOf(it) }
                             } catch (e: Exception) {
                                 null
@@ -671,34 +670,47 @@ class TekFullFilmizle : MainAPI() {
         return loadExtractor(url, pageUrl, subtitleCallback, callback)
     }
 
-    /** Platin playlist'ini sıfırdan (taze token ile) çözer; segment 404 olursa yenileme için kullanılır. */
-    private suspend fun fetchLoadvidPlaylist(url: String): String? {
+    private val refreshClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /** Platin playlist'ini sıfırdan (taze token ile) çözer. Bloklayan (suspend olmayan) sürüm; segment 404 olursa yenileme için kullanılır. */
+    private fun fetchLoadvidPlaylist(url: String): String? {
         val origin = "https://cdn.loadvid.com"
-        val pageResp = app.get(url, referer = "$mainUrl/", headers = baseHeaders)
-        val html = pageResp.text
-        val csrf = pageResp.document.selectFirst("meta[name=csrf-token]")?.attr("content") ?: ""
+        val pageReq = Request.Builder().url(url)
+            .header("User-Agent", userAgent)
+            .header("Referer", "$mainUrl/")
+            .build()
+        val html: String
+        val cookie: String
+        refreshClient.newCall(pageReq).execute().use { r ->
+            html = r.body?.string() ?: ""
+            cookie = r.headers("Set-Cookie").joinToString("; ") { it.substringBefore(";") }
+        }
+        val csrf = Jsoup.parse(html).selectFirst("meta[name=csrf-token]")?.attr("content") ?: ""
         val hash = Regex("""videoHash:\s*'([^']+)'""").find(html)?.groupValues?.get(1)
             ?: url.substringAfterLast("/")
         val token = Regex("""videoToken:\s*'([^']*)'""").find(html)?.groupValues?.get(1)
         val thumb = Regex("""thumbnailUrl:\s*'([^']+)'""").find(html)?.groupValues?.get(1)
         val baseDir = thumb?.substringBeforeLast("/")?.plus("/")
         if (token.isNullOrBlank()) return null
+
         val body = JSONObject().put("token", token).put("hash", hash).toString()
             .toRequestBody("application/json".toMediaTypeOrNull())
-        val resp = app.post(
-            "$origin/videos/resolve-token",
-            headers = mapOf(
-                "User-Agent" to userAgent,
-                "X-CSRF-TOKEN" to csrf,
-                "X-Requested-With" to "XMLHttpRequest",
-                "Accept" to "application/vnd.apple.mpegurl,*/*",
-                "Origin" to origin
-            ),
-            referer = url,
-            cookies = pageResp.cookies,
-            requestBody = body
-        )
-        val text = resp.text
+        val postReq = Request.Builder().url("$origin/videos/resolve-token")
+            .header("User-Agent", userAgent)
+            .header("X-CSRF-TOKEN", csrf)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Accept", "application/vnd.apple.mpegurl,*/*")
+            .header("Origin", origin)
+            .header("Referer", url)
+            .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
+            .post(body)
+            .build()
+        val text = refreshClient.newCall(postReq).execute().use { it.body?.string() ?: "" }
         return if (text.contains("#EXTM3U")) absolutize(text, baseDir) else null
     }
 
