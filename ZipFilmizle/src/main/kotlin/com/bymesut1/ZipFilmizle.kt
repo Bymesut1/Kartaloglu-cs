@@ -4,15 +4,134 @@ import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
+import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.concurrent.thread
 
 // DEBUG: logcat'e "ZipFilmizle" etiketiyle kayıt düşer (sorun çözülünce false yap).
 private const val DEBUG = true
 // true yaparsan hiç kaynak bulunamayınca listede "🐞" hata satırları görünür.
-private const val SHOW_DEBUG_LINKS = true
+private const val SHOW_DEBUG_LINKS = false
 private const val TAG = "ZipFilmizle"
+
+// LoadVid m3u8'i adres olarak değil, POST cevabında METİN olarak veriyor; parçalar da ".png" gibi
+// gizlenmiş. Oynatıcı bunu açabilsin diye telefonda küçük bir yerel sunucu çalışır:
+// listeyi sunar, parçaları indirir ve baştaki sahte PNG verisini atar.
+private object LocalHls {
+    private class Item(val url: String, val text: String?, val headers: Map<String, String>)
+
+    private val items = ConcurrentHashMap<String, Item>()
+    private val counter = java.util.concurrent.atomic.AtomicInteger()
+    private var server: ServerSocket? = null
+
+    @Synchronized
+    private fun port(): Int {
+        server?.takeIf { !it.isClosed }?.let { return it.localPort }
+        val s = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        server = s
+        thread(isDaemon = true) {
+            while (!s.isClosed) {
+                val c = runCatching { s.accept() }.getOrNull() ?: continue
+                thread(isDaemon = true) { serve(c) }
+            }
+        }
+        return s.localPort
+    }
+
+    private fun add(item: Item, ext: String): String {
+        val id = "${counter.incrementAndGet()}.$ext"
+        items[id] = item
+        return "http://127.0.0.1:${port()}/$id"
+    }
+
+    fun playlist(text: String, base: String, headers: Map<String, String>): String =
+        add(Item(base, rewrite(text, base, headers), headers), "m3u8")
+
+    private fun rewrite(text: String, base: String, headers: Map<String, String>): String {
+        fun abs(u: String) = runCatching { URI(base).resolve(u).toString() }.getOrDefault(u)
+        var variant = false
+        return text.lines().joinToString("\n") { raw ->
+            val line = raw.trim()
+            when {
+                line.isEmpty() -> line
+                line.startsWith("#") -> {
+                    if (line.startsWith("#EXT-X-STREAM-INF")) variant = true
+                    Regex("URI=\"([^\"]+)\"").replace(line) { "URI=\"${abs(it.groupValues[1])}\"" }
+                }
+                else -> {
+                    val ext = if (variant) "m3u8" else "ts"
+                    variant = false
+                    add(Item(abs(line), null, headers), ext)
+                }
+            }
+        }
+    }
+
+    private fun tsOffset(b: ByteArray): Int {
+        val sync = 0x47.toByte()
+        var i = 0
+        while (i + 564 < b.size) {
+            if (b[i] == sync && b[i + 188] == sync && b[i + 376] == sync && b[i + 564] == sync) return i
+            i++
+        }
+        return 0
+    }
+
+    private fun serve(socket: Socket) {
+        try {
+            socket.use { c ->
+                val reader = c.getInputStream().bufferedReader()
+                val first = reader.readLine() ?: return
+                while (!reader.readLine().isNullOrEmpty()) { /* başlıkları geç */ }
+                val method = first.substringBefore(" ")
+                val id = first.substringAfter(" /").substringBefore(" ").substringBefore("?")
+                val item = items[id]
+                var type = "application/vnd.apple.mpegurl"
+                var body = ByteArray(0)
+                var status = "200 OK"
+                try {
+                    if (item == null) {
+                        status = "404 Not Found"
+                    } else if (item.text != null) {
+                        body = item.text.toByteArray()
+                    } else {
+                        val res = runBlocking { app.get(item.url, headers = item.headers, timeout = 30L) }
+                        if (res.code !in 200..299) {
+                            status = "502 Bad Gateway"
+                        } else if (id.endsWith(".m3u8")) {
+                            body = rewrite(res.text, item.url, item.headers).toByteArray()
+                        } else {
+                            val data = res.body.bytes()
+                            val off = tsOffset(data)
+                            body = data.copyOfRange(off, data.size)
+                            type = "video/mp2t"
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.d(TAG, "yerel sunucu hatası: ${e.message}")
+                    status = "502 Bad Gateway"
+                }
+                val out = c.getOutputStream()
+                out.write(
+                    "HTTP/1.1 $status\r\nContent-Type: $type\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray()
+                )
+                if (method != "HEAD") out.write(body)
+                out.flush()
+            }
+        } catch (ignored: Exception) {
+            // oynatıcı bağlantıyı kapattı
+        }
+    }
+}
 
 class ZipFilmizle : MainAPI() {
     override var mainUrl = "https://www.zipfilmizle.org"
@@ -90,8 +209,6 @@ class ZipFilmizle : MainAPI() {
 
     // getVideo ile alınan kaynak adresi -> o oturumun çerezleri (master.txt çerezsiz "security error" veriyor)
     private val fireCookies = java.util.concurrent.ConcurrentHashMap<String, String>()
-    // Gerçekten iframe'i olan kaynak sayfaları -> linkten çıkarılan kaynak adı
-    private val framedNames = java.util.concurrent.ConcurrentHashMap<String, String>()
     @Volatile private var vidmolyTried = false
     @Volatile private var vidmolyOk = false
     private val UA_FLOW =
@@ -125,7 +242,8 @@ class ZipFilmizle : MainAPI() {
         val u = url.lowercase()
         return when {
             "matrudas" in u || "vidmoly" in u -> "Vidmoly"
-            "drewimplemnt" in u -> "Bronz"
+            "drewimplemnt" in u || "hexload" in u || "/bronze/" in u -> "Bronz"
+            "loadvid" in u -> "LoadVid"
             "97bf1" in u -> "FASTM"
             else -> runCatching { URI(url).host.removePrefix("www.") }.getOrDefault("ZipFilmizle")
         }
@@ -409,6 +527,8 @@ class ZipFilmizle : MainAPI() {
         try {
             val page = app.get(clean, referer = referer, headers = mapOf("Sec-Fetch-Dest" to "iframe", "User-Agent" to UA_FLOW), timeout = 15L)
             cookies = page.cookies
+            // Bazı filmlerde sayfa doğrudan BRONZ/hexload adresine yönleniyor (302)
+            if (page.url.contains("hexload")) return page.url
             val html = page.text.replace("\\/", "/")
             log("fireplayer sayfa kod=${page.code} uzunluk=${html.length}")
             Regex("""["']([^"'\s]*do=getVideo[^"'\s]*)["']""").findAll(html).forEach { m ->
@@ -546,6 +666,83 @@ class ZipFilmizle : MainAPI() {
         return viaWebView(name, hexUrl, referer, callback)
     }
 
+    // LoadVid: sayfadaki videoToken + videoHash, /videos/resolve-token adresine POST edilir;
+    // cevap doğrudan m3u8 metnidir.
+    private suspend fun loadvid(
+        url: String,
+        referer: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        return try {
+            val origin = originOf(url).trimEnd('/')
+            val page = app.get(url, referer = referer, headers = mapOf("User-Agent" to UA_FLOW), timeout = 15L)
+            val html = page.text
+            fun config(key: String) = Regex("""\b$key\s*:\s*['"]([^'"]*)['"]""").find(html)
+                ?.groupValues?.get(1)?.replace("\\/", "/")?.takeIf { it.isNotBlank() }
+
+            val hash = config("videoHash") ?: url.substringBefore("?").trimEnd('/').substringAfterLast("/")
+            val token = config("videoToken")
+            val headers = mapOf("User-Agent" to UA_FLOW, "Referer" to "$origin/", "Origin" to origin)
+
+            if (token == null) {
+                val direct = config("videoUrl") ?: run {
+                    dbg("loadvid: videoToken bulunamadı kod=${page.code}")
+                    return false
+                }
+                return emitM3u8("LoadVid", direct, "$origin/", callback, headers, single = true)
+            }
+
+            val csrf = page.document.selectFirst("meta[name=csrf-token]")?.attr("content").orEmpty()
+            val json = JSONObject().put("token", token).put("hash", hash).toString()
+            val res = app.post(
+                "$origin/videos/resolve-token",
+                headers = mapOf(
+                    "User-Agent" to UA_FLOW,
+                    "Accept" to "application/vnd.apple.mpegurl,*/*",
+                    "X-CSRF-TOKEN" to csrf,
+                    "Origin" to origin
+                ),
+                referer = url,
+                cookies = page.cookies,
+                requestBody = json.toRequestBody("application/json".toMediaTypeOrNull()),
+                timeout = 15L
+            )
+            val m3u8 = res.text
+            if (!m3u8.contains("#EXTM3U")) {
+                dbg("loadvid: resolve-token kod=${res.code} ${m3u8.take(120)}")
+                return false
+            }
+
+            // Altyazı varsa ekle (yoksa / okunamazsa sorun değil)
+            runCatching {
+                val txt = app.get("$origin/videos/subtitles/$hash", referer = url, timeout = 10L).text
+                val list = JSONObject(txt).optJSONArray("subtitles")
+                for (i in 0 until (list?.length() ?: 0)) {
+                    val o = list?.optJSONObject(i) ?: continue
+                    val file = listOf("url", "file", "src").map { o.optString(it) }
+                        .firstOrNull { it.isNotBlank() } ?: continue
+                    val language = listOf("label", "language", "lang").map { o.optString(it) }
+                        .firstOrNull { it.isNotBlank() } ?: "Türkçe"
+                    subtitleCallback(SubtitleFile(language, URI(url).resolve(file).toString()))
+                }
+            }
+
+            val local = LocalHls.playlist(m3u8, url, headers)
+            log("loadvid hazır: $local")
+            callback(
+                newExtractorLink("LoadVid", "LoadVid", local, ExtractorLinkType.M3U8) {
+                    this.referer = "$origin/"
+                    this.quality = Qualities.Unknown.value
+                }
+            )
+            true
+        } catch (e: Exception) {
+            dbg("loadvid hatası: ${e.message}")
+            false
+        }
+    }
+
     // Vidmoly (matrudas): master.txt sunucu tarafında başlık/çerez kontrolü yapıyor ("security error").
     // Link şifreli değil; WebView'in gerçek isteği (UA, Referer, Origin, Sec-*, çerez) birebir yakalanıp
     // oynatıcıya aynen verilir. Hangi başlıkların gerekli olduğu logcat'e yazılır.
@@ -652,7 +849,11 @@ class ZipFilmizle : MainAPI() {
         val lower = url.lowercase()
         log("handleEmbed[$depth] $name -> $url (referer=$referer)")
 
-        if (mediaRegex.containsMatchIn(lower)) {
+        if (lower.contains("loadvid") && lower.contains("/videos/play/")) {
+            return loadvid(url, referer, subtitleCallback, callback)
+        }
+
+        if (mediaRegex.containsMatchIn(lower) && !lower.contains("/bronze/")) {
             return emitMedia(name, url, referer, callback)
         }
 
@@ -795,7 +996,6 @@ class ZipFilmizle : MainAPI() {
         var ok = false
         for (frame in frames) {
             if (!seen.add(frame)) continue
-            framedNames.putIfAbsent(pageUrl, sourceName(frame, label))
             val r = try {
                 handleEmbed(frame, label, pageUrl, subtitleCallback, callback)
             } catch (e: Exception) {
@@ -835,7 +1035,6 @@ class ZipFilmizle : MainAPI() {
     ): Boolean {
         log("loadLinks data=$data")
         dbgBuf.clear()
-        framedNames.clear()
         vidmolyTried = false
         vidmolyOk = false
 
@@ -878,19 +1077,6 @@ class ZipFilmizle : MainAPI() {
                     bronzDone = true
                 }
                 if (emitted.add(link.name + "|" + link.url)) callback(link)
-            }
-        }
-
-        // Link üretemeyen kaynaklar en sona, sadece adıyla eklenir (sitedeki gibi; seçilince oynamaz)
-        entries.forEachIndexed { i, e ->
-            val nm = framedNames[e.key]
-            if (!hasLinks[i] && nm != null) {
-                callback(
-                    newExtractorLink(nm, nm, e.key, ExtractorLinkType.VIDEO) {
-                        this.referer = "$base/"
-                        this.quality = Qualities.Unknown.value
-                    }
-                )
             }
         }
 
