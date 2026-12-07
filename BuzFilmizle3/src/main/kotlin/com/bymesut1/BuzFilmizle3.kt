@@ -7,6 +7,8 @@ import com.lagradost.cloudstream3.utils.*
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URI
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 
 // DEBUG: logcat'e "BuzFilmizle3" etiketiyle kayıt düşer (sorun çözülünce false yap).
 private const val DEBUG = true
@@ -109,7 +111,7 @@ class BuzFilmizle3 : MainAPI() {
         return when {
             "matrudas" in u || "vidmoly" in u -> "Vidmoly"
             "drewimplemnt" in u -> "Bronz"
-            "97bf1" in u -> "FASTM"
+            "97bf1" in u || "loadvid" in u -> "FASTM"
             else -> runCatching { URI(url).host.removePrefix("www.") }.getOrDefault("BuzFilm")
         }
     }
@@ -377,6 +379,125 @@ class BuzFilmizle3 : MainAPI() {
             java.net.URLEncoder.encode(java.net.URLDecoder.decode(name, "UTF-8"), "UTF-8").replace("+", "%20")
         }.getOrDefault(name)
         return s.substring(0, idx + 1) + enc
+    }
+
+    // ---------------------------------------------------------------- FASTM (cdn.loadvid.com)
+    // Sayfa videoyu URL olarak değil, POST /videos/resolve-token cevabında m3u8 METNİ olarak veriyor
+    // (parçalar stream-baby1.top üzerinde, uzantısı .png). Oynatıcıya metin verilemediği için
+    // playlist yalnızca bu cihazda, 127.0.0.1 üzerinde küçük bir sunucuyla servis edilir.
+    private val localPlaylists = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private var localServer: java.net.ServerSocket? = null
+
+    @Synchronized
+    private fun ensureLocalServer(): Int {
+        localServer?.let { if (!it.isClosed) return it.localPort }
+        val ss = java.net.ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
+        localServer = ss
+        Thread {
+            while (!ss.isClosed) {
+                try {
+                    val s = ss.accept()
+                    Thread { serveLocal(s) }.apply { isDaemon = true }.start()
+                } catch (e: Exception) {
+                    break
+                }
+            }
+        }.apply { isDaemon = true }.start()
+        return ss.localPort
+    }
+
+    private fun serveLocal(s: java.net.Socket) {
+        try {
+            s.use {
+                val reader = it.getInputStream().bufferedReader()
+                val first = reader.readLine() ?: return
+                while (true) {
+                    val l = reader.readLine()
+                    if (l.isNullOrEmpty()) break
+                }
+                val id = first.split(" ").getOrNull(1).orEmpty()
+                    .substringBefore("?").trim('/').removeSuffix(".m3u8")
+                val body = localPlaylists[id]
+                val out = it.getOutputStream()
+                if (body == null) {
+                    out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                } else {
+                    val bytes = body.toByteArray(Charsets.UTF_8)
+                    out.write(
+                        ("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n" +
+                            "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
+                    )
+                    out.write(bytes)
+                }
+                out.flush()
+            }
+        } catch (e: Exception) {
+            log("yerel sunucu hata: ${e.message}")
+        }
+    }
+
+    private suspend fun loadVid(
+        pageUrl: String,
+        referer: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val name = "FASTM"
+        return try {
+            val origin = originOf(pageUrl).trimEnd('/')
+            val page = app.get(
+                pageUrl,
+                referer = referer,
+                headers = mapOf("User-Agent" to UA_FLOW, "Sec-Fetch-Dest" to "iframe"),
+                timeout = 15L
+            )
+            val html = page.text
+            val csrf = Regex("""name=["']csrf-token["']\s+content=["']([^"']+)["']""")
+                .find(html)?.groupValues?.get(1).orEmpty()
+            val hash = Regex("""videoHash\s*:\s*['"]([^'"]+)['"]""").find(html)?.groupValues?.get(1)
+                ?: pageUrl.substringBefore("?").trimEnd('/').substringAfterLast("/")
+            val token = Regex("""videoToken\s*:\s*['"]([^'"]+)['"]""").find(html)?.groupValues?.get(1)
+            log("loadvid sayfa kod=${page.code} csrf=${csrf.isNotBlank()} hash=$hash token=${token?.length}")
+            if (token == null) {
+                dbg("loadvid: videoToken bulunamadı $pageUrl")
+                return false
+            }
+
+            val json = org.json.JSONObject().put("token", token).put("hash", hash).toString()
+            val res = app.post(
+                "$origin/videos/resolve-token",
+                requestBody = json.toRequestBody("application/json".toMediaType()),
+                headers = mapOf(
+                    "X-CSRF-TOKEN" to csrf,
+                    "Accept" to "application/vnd.apple.mpegurl,*/*",
+                    "Origin" to origin,
+                    "User-Agent" to UA_FLOW
+                ),
+                referer = pageUrl,
+                cookies = page.cookies,
+                timeout = 20L
+            )
+            val m3u8 = res.text
+            log("loadvid resolve-token kod=${res.code} uzunluk=${m3u8.length} ${m3u8.take(80).replace("\n", " ")}")
+            if (!m3u8.contains("#EXTM3U")) {
+                dbg("loadvid: geçersiz m3u8 cevabı kod=${res.code} ${m3u8.take(80).replace("\n", " ")}")
+                return false
+            }
+
+            val id = hash
+            localPlaylists[id] = m3u8
+            val port = ensureLocalServer()
+            val local = "http://127.0.0.1:$port/$id.m3u8"
+            log("loadvid yerel playlist: $local")
+            // Parçalar tarayıcıda Referer=cdn.loadvid.com / Origin ile isteniyor; aynısı verilir
+            emitM3u8(
+                name, local, "$origin/", callback,
+                mapOf("Origin" to origin, "User-Agent" to UA_FLOW),
+                single = true
+            )
+        } catch (e: Exception) {
+            dbg("loadvid hata: ${e.message}")
+            false
+        }
     }
 
     // FirePlayer: sayfa videoyu "?do=getVideo" POST isteğiyle veriyor.
@@ -659,6 +780,13 @@ class BuzFilmizle3 : MainAPI() {
         if (hexUrl != null) {
             if (hexload(name, hexUrl, url, callback)) return true
             dbg("hexload çözülemedi ($name): $hexUrl")
+            return false
+        }
+
+        // FASTM: cdn.loadvid.com/videos/play/<hash>
+        if (lower.contains("loadvid.com/videos/play/")) {
+            if (loadVid(url, referer, callback)) return true
+            dbg("loadvid çözülemedi: $url")
             return false
         }
 
