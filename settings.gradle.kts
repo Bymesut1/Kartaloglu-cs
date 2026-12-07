@@ -3,7 +3,6 @@ rootProject.name = "Kartaloglu-cs"
 include("DiziMom")
 include("MailRu")
 include("FilmDozu")
-include("CizgiMax")
 include("HDFilmCehennemi")
 include("Filmmakinesi")
 include("Okru")
