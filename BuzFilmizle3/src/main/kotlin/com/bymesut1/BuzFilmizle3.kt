@@ -345,7 +345,7 @@ class BuzFilmizle3 : MainAPI() {
                 for (withOrigin in listOf(false, true)) {
                     val h = mk(r, withOrigin)
                     val head = try {
-                        app.get(url, referer = r, headers = h, timeout = 10L).text.take(300)
+                        app.get(url, referer = r, headers = h, timeout = 5L).text.take(300)
                     } catch (e: Exception) {
                         "HATA ${e.message}"
                     }
@@ -448,7 +448,7 @@ class BuzFilmizle3 : MainAPI() {
                 pageUrl,
                 referer = referer,
                 headers = mapOf("User-Agent" to UA_FLOW, "Sec-Fetch-Dest" to "iframe"),
-                timeout = 15L
+                timeout = 8L
             )
             val html = page.text
             val csrf = Regex("""name=["']csrf-token["']\s+content=["']([^"']+)["']""")
@@ -474,7 +474,7 @@ class BuzFilmizle3 : MainAPI() {
                 ),
                 referer = pageUrl,
                 cookies = page.cookies,
-                timeout = 20L
+                timeout = 10L
             )
             val m3u8 = res.text
             log("loadvid resolve-token kod=${res.code} uzunluk=${m3u8.length} ${m3u8.take(80).replace("\n", " ")}")
@@ -511,7 +511,7 @@ class BuzFilmizle3 : MainAPI() {
         var cookies: Map<String, String> = emptyMap()
         val apis = LinkedHashSet<String>()
         try {
-            val page = app.get(clean, referer = referer, headers = mapOf("Sec-Fetch-Dest" to "iframe", "User-Agent" to UA_FLOW), timeout = 15L)
+            val page = app.get(clean, referer = referer, headers = mapOf("Sec-Fetch-Dest" to "iframe", "User-Agent" to UA_FLOW), timeout = 8L)
             cookies = page.cookies
             val html = page.text.replace("\\/", "/")
             log("fireplayer sayfa kod=${page.code} uzunluk=${html.length}")
@@ -543,7 +543,7 @@ class BuzFilmizle3 : MainAPI() {
                         ),
                         referer = clean,
                         cookies = cookies,
-                        timeout = 15L
+                        timeout = 8L
                     )
                     postCk = pr.cookies
                     pr.text
@@ -575,7 +575,7 @@ class BuzFilmizle3 : MainAPI() {
                     h["User-Agent"] = UA_FLOW
                     if (ckStr.isNotBlank()) h["Cookie"] = ckStr
                     val okc = try {
-                        app.get(c, referer = clean, headers = h, timeout = 10L).text.take(300).contains("#EXTM3U")
+                        app.get(c, referer = clean, headers = h, timeout = 5L).text.take(300).contains("#EXTM3U")
                     } catch (e: Exception) {
                         false
                     }
@@ -609,7 +609,7 @@ class BuzFilmizle3 : MainAPI() {
 
         var cookies: Map<String, String> = emptyMap()
         try {
-            val page = app.get(hexUrl, referer = referer, timeout = 15L)
+            val page = app.get(hexUrl, referer = referer, timeout = 8L)
             cookies = page.cookies
             log("hexload sayfa kod=${page.code} uzunluk=${page.text.length}")
             dumpBody("hexload", page.text, 8000)
@@ -636,7 +636,7 @@ class BuzFilmizle3 : MainAPI() {
                 ),
                 referer = hexUrl,
                 cookies = cookies,
-                timeout = 15L
+                timeout = 8L
             ).text
             log("hexload download -> ${body.take(500).replace("\n", " ")}")
             val txt = body.replace("\\/", "/").replace("\\u0026", "&")
@@ -663,7 +663,7 @@ class BuzFilmizle3 : MainAPI() {
             log("Vidmoly: WebView isteği yakalanıyor: $playerUrl")
             val resolver = WebViewResolver(
                 Regex("""(?i)/(?:master|playlist|index)\.txt|\.m3u8"""),
-                timeout = 20_000L
+                timeout = 12_000L
             )
             val (req, _) = resolver.resolveUsingWebView(url = playerUrl, referer = referer) { true }
             if (req == null) {
@@ -697,7 +697,7 @@ class BuzFilmizle3 : MainAPI() {
 
             // Yakalanan başlıklarla uygulama tarafında doğrulama
             val head = try {
-                app.get(media, referer = ref, headers = hdr, timeout = 10L).text.take(300)
+                app.get(media, referer = ref, headers = hdr, timeout = 5L).text.take(300)
             } catch (e: Exception) {
                 "HATA ${e.message}"
             }
@@ -728,7 +728,7 @@ class BuzFilmizle3 : MainAPI() {
             log("WebView deneniyor: $url")
             val resolver = WebViewResolver(
                 Regex("""(?i)\.(?:m3u8|mp4|mpd)(?:[?#].*)?$|/(?:master|playlist|index)\.txt"""),
-                timeout = 15_000L
+                timeout = 8_000L
             )
             val captured = app.get(url, referer = referer, interceptor = resolver).url
             log("WebView yakaladı: $captured")
@@ -824,7 +824,7 @@ class BuzFilmizle3 : MainAPI() {
                     "Accept" to "text/html,application/xhtml+xml,*/*",
                     "Sec-Fetch-Dest" to "iframe"
                 ),
-                timeout = 15L
+                timeout = 8L
             )
         } catch (e: Exception) {
             dbg("istek hatası ($name): ${e.message}")
@@ -966,11 +966,18 @@ class BuzFilmizle3 : MainAPI() {
         val seen: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
         // Üç kaynak AYNI ANDA denenir; linkler kovalarda toplanır, sonra sırayla verilir
+        val emitted = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val bronzDone = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun emitNow(link: ExtractorLink) {
+            if (link.name.contains("bronz", true) && !bronzDone.compareAndSet(false, true)) return
+            if (emitted.add(link.name + "|" + link.url)) callback(link)
+        }
+
         val entries = pages.entries.toList()
         val buckets = entries.map { java.util.Collections.synchronizedList(mutableListOf<ExtractorLink>()) }
         val results = entries.indices.toList().amap { i ->
             try {
-                processPage(entries[i].key, entries[i].value, firstDoc, base, seen, subtitleCallback) { buckets[i].add(it) }
+                processPage(entries[i].key, entries[i].value, firstDoc, base, seen, subtitleCallback) { link -> buckets[i].add(link); emitNow(link) }
             } catch (e: Exception) {
                 dbg("kaynak hatası (${entries[i].value}): ${e.message}")
                 false
@@ -979,19 +986,6 @@ class BuzFilmizle3 : MainAPI() {
         // Gerçekten link üretip üretmediğine bakılır (bazı çıkarıcılar link vermeden "true" döner)
         val hasLinks = buckets.map { it.isNotEmpty() }
         val found = hasLinks.any { it }
-
-        // Sıra: Vidmoly, FASTM, BRONZ. Aynı link iki kez, BRONZ birden fazla gösterilmez.
-        val emitted = HashSet<String>()
-        var bronzDone = false
-        buckets.forEach { b ->
-            b.toList().forEach { link ->
-                if (link.name.contains("bronz", true)) {
-                    if (bronzDone) return@forEach
-                    bronzDone = true
-                }
-                if (emitted.add(link.name + "|" + link.url)) callback(link)
-            }
-        }
 
         // Link üretemeyen kaynaklar en sona, sadece adıyla eklenir (sitedeki gibi; seçilince oynamaz)
         entries.forEachIndexed { i, e ->
