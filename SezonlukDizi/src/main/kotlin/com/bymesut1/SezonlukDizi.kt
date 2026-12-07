@@ -9,17 +9,14 @@ import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.startCoroutine
 
 class SezonlukDizi : MainAPI() {
     override var mainUrl = "https://sezonlukdizi.cc"
@@ -349,12 +346,21 @@ class SezonlukDizi : MainAPI() {
     }
 
     // Ana sayfa ve liste sayfaları önbellekte tutulur:
-    //  - aynı sayfayı isteyen iki satır tek indirme yapar (kilit)
     //  - süresi dolmuş (bayat) kopya varsa ANINDA gösterilir, yenisi arka planda indirilir
     //  - sonraki liste sayfası arka planda önceden indirilir
+    // NOT: kotlinx.coroutines bu modülde yok; arka plan işleri yalnızca Kotlin stdlib (startCoroutine) ile yürütülür.
     private val pageCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Document>>()
-    private val pageLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
-    private val bg = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inflight: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    // Arka planda (ayrı thread) bir suspend işi çalıştırır; hata olursa sessizce yutulur
+    private fun bg(block: suspend () -> Unit) {
+        kotlin.concurrent.thread(isDaemon = true) {
+            try {
+                block.startCoroutine(Continuation(EmptyCoroutineContext) { })
+            } catch (e: Throwable) {
+            }
+        }
+    }
 
     private suspend fun fetchDoc(url: String): Document? {
         val d = listGet(url)?.doc ?: return null
@@ -369,21 +375,20 @@ class SezonlukDizi : MainAPI() {
             val age = System.currentTimeMillis() - hit.first
             if (age < ttlMs) return hit.second
             if (age < 1_800_000L) {
-                bg.launch {
-                    val mu = pageLocks.getOrPut(url) { Mutex() }
-                    if (mu.tryLock()) {
-                        try { fetchDoc(url) } catch (e: Exception) { } finally { mu.unlock() }
+                if (inflight.add(url)) {
+                    bg {
+                        try {
+                            fetchDoc(url)
+                        } catch (e: Exception) {
+                        } finally {
+                            inflight.remove(url)
+                        }
                     }
                 }
                 return hit.second
             }
         }
-        val mu = pageLocks.getOrPut(url) { Mutex() }
-        return mu.withLock {
-            val again = pageCache[url]
-            if (again != null && System.currentTimeMillis() - again.first < ttlMs) again.second
-            else fetchDoc(url) ?: again?.second ?: throw ErrorLoadingException("Sayfa açılamadı")
-        }
+        return fetchDoc(url) ?: hit?.second ?: throw ErrorLoadingException("Sayfa açılamadı")
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
@@ -401,7 +406,7 @@ class SezonlukDizi : MainAPI() {
         val doc = cachedDoc("$key&s=$page")
         val list = cards(doc.selectFirst(".afis") ?: doc.body())
         val hasNext = list.isNotEmpty() && page < maxPage(doc)
-        if (hasNext) bg.launch { try { cachedDoc("$key&s=${page + 1}") } catch (e: Exception) { } }
+        if (hasNext) bg { try { cachedDoc("$key&s=${page + 1}") } catch (e: Exception) { } }
         return homeOf(request.name, list, hasNext)
     }
 
@@ -448,7 +453,7 @@ class SezonlukDizi : MainAPI() {
                         top.forEach { c ->
                             posterCache[norm(c.name)]?.takeIf { it.isNotBlank() }?.let { c.posterUrl = it }
                         }
-                        bg.launch {
+                        bg {
                             top.amap { c ->
                                 val tp = try { tmdbPosterFor(c.name) } catch (e: Exception) { null }
                                 if (!tp.isNullOrBlank()) c.posterUrl = tp
