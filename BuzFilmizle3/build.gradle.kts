@@ -1,5 +1,5 @@
 // BuzFilmizle3 sürümünü her güncellemede artır
-version = 14
+version = 15
 
 android {
     namespace = "com.bymesut1"
