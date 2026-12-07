@@ -558,6 +558,10 @@ class Filmmodu : MainAPI() {
         val sourcesArr = runCatching { JSONArray(dataKRaw) }.getOrNull() ?: return false
         var foundAny = false
 
+        // Site bazı içeriklerde /px için cihaz doğrulaması (cz çerezi) istiyor
+        val cookies = pageResp.cookies.toMutableMap()
+        var cihazDenendi = false
+
         for (idx in 0 until sourcesArr.length()) {
             val src = sourcesArr.optJSONObject(idx) ?: continue
             val idVal = src.optInt("i", -1).takeIf { it >= 0 } ?: continue
@@ -565,7 +569,7 @@ class Filmmodu : MainAPI() {
             if (src.optString("y").isNotBlank()) continue // Skip YouTube trailers
 
             try {
-                val pxText = app.post(
+                suspend fun callPx() = app.post(
                     "$mainUrl/px",
                     headers = mapOf(
                         "X-CSRF-TOKEN" to csrf,
@@ -573,14 +577,35 @@ class Filmmodu : MainAPI() {
                         "Accept" to "application/json",
                         "Referer" to data
                     ),
-                    cookies = pageResp.cookies,
-                    data = mapOf(
-                        "i" to idVal.toString(),
-                        "s" to sigVal
-                    )
-                ).text
+                    cookies = cookies,
+                    data = mapOf("i" to idVal.toString(), "s" to sigVal)
+                )
 
-                val embedUrl = runCatching { JSONObject(pxText).optString("u") }.getOrNull()
+                var pxResp = callPx()
+
+                if (pxResp.code == 403 && pxResp.text.contains("dogrula") && !cihazDenendi) {
+                    cihazDenendi = true
+                    val cr = app.post(
+                        "$mainUrl/cihaz",
+                        headers = mapOf(
+                            "Accept" to "application/json",
+                            "X-CSRF-TOKEN" to csrf,
+                            "Referer" to data
+                        ),
+                        cookies = cookies,
+                        json = mapOf(
+                            "gpu" to "Google Inc. (ARM) ANGLE (ARM, Mali-G77 MC9, OpenGL ES 3.2)",
+                            "dokunma" to 5
+                        )
+                    )
+                    cookies.putAll(cr.cookies)
+                    Log.d("FilmmoduDBG", "cihaz code=${cr.code} body=${cr.text.take(100)} cookies=${cr.cookies.keys}")
+                    pxResp = callPx()
+                }
+
+                Log.d("FilmmoduDBG", "px code=${pxResp.code} body=${pxResp.text.take(150)}")
+
+                val embedUrl = runCatching { JSONObject(pxResp.text).optString("u") }.getOrNull()
                     ?.takeIf { it.isNotBlank() } ?: continue
 
                 if (dosyaloadOnly && !embedUrl.contains("dosyaload", ignoreCase = true)) {
@@ -591,7 +616,8 @@ class Filmmodu : MainAPI() {
                 if (extractEmbedStream(embedUrl, subtitleCallback, callback)) {
                     foundAny = true
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.d("FilmmoduDBG", "source $idx failed: ${e.message}")
             }
         }
 
