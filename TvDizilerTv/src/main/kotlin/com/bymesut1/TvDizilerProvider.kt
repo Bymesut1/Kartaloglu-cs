@@ -309,6 +309,10 @@ class TvDizilerProvider : MainAPI() {
 
         val tmdbTags = det?.optJSONArray("genres").objs().mapNotNull { it.str("name") }
 
+        // Fragman: CS'in YouTube extractor'ü yerine NewPipe HLS linki
+        val trailerHls = (det?.optJSONObject("videos").youtubeTrailer() ?: siteTrailer)
+            ?.let { ytTrailerHls(it) }
+
         return newTvSeriesLoadResponse(det?.str("name") ?: rawTitle, url, TvType.TvSeries, episodes) {
             this.posterUrl = det?.str("poster_path")?.let { "$tmdbImg/w500$it" } ?: sitePoster
             this.backgroundPosterUrl = det?.str("backdrop_path")?.let { "$tmdbImg/original$it" }
@@ -319,8 +323,7 @@ class TvDizilerProvider : MainAPI() {
                 ?.let { if (it.length() > 0) it.optInt(0) else null }?.takeIf { it > 0 }
             this.score = det?.dblOrNull("vote_average")?.takeIf { it > 0 }?.let { Score.from10(it) }
             this.actors = det?.optJSONObject("credits").toActors() ?: siteCast.takeIf { it.isNotEmpty() }
-            val yt = det?.optJSONObject("videos").youtubeTrailer() ?: siteTrailer
-            if (yt != null) addTrailer("https://www.youtube.com/watch?v=$yt")
+            if (trailerHls != null) addTrailer(trailerHls, null, true)
         }
     }
 
@@ -344,6 +347,8 @@ class TvDizilerProvider : MainAPI() {
         }
         val tmdbTags = det?.optJSONArray("genres").objs().mapNotNull { it.str("name") }
 
+        val trailerHls = det?.optJSONObject("videos").youtubeTrailer()?.let { ytTrailerHls(it) }
+
         return newMovieLoadResponse(det?.str("title") ?: rawTitle, url, TvType.Movie, url) {
             this.posterUrl = det?.str("poster_path")?.let { "$tmdbImg/w500$it" } ?: sitePoster
             this.backgroundPosterUrl = det?.str("backdrop_path")?.let { "$tmdbImg/original$it" }
@@ -353,8 +358,7 @@ class TvDizilerProvider : MainAPI() {
             this.duration = det?.intOrNull("runtime")?.takeIf { it > 0 }
             this.score = det?.dblOrNull("vote_average")?.takeIf { it > 0 }?.let { Score.from10(it) }
             this.actors = det?.optJSONObject("credits").toActors()
-            val yt = det?.optJSONObject("videos").youtubeTrailer()
-            if (yt != null) addTrailer("https://www.youtube.com/watch?v=$yt")
+            if (trailerHls != null) addTrailer(trailerHls, null, true)
         }
     }
 
@@ -405,9 +409,10 @@ class TvDizilerProvider : MainAPI() {
             for (f in doc.select("iframe[src]")) {
                 val src = fixUrl(f.attr("src"))
                 if (isAdFrame(src)) continue
-                val yt = ytRegex.find(src)?.groupValues?.get(1)
-                if (yt != null) {
-                    if (emitYoutube(yt, "", callback, seen)) found = true
+                if (isYoutube(src)) {
+                    // YouTube: sadece NewPipe
+                    val id = ytRegex.find(src)?.groupValues?.get(1)
+                    if (id != null && emitYoutube(id, "", callback, seen)) found = true
                     continue
                 }
                 if (loadExtractor(src, data, subtitleCallback, callback)) found = true
@@ -426,6 +431,13 @@ class TvDizilerProvider : MainAPI() {
         """https?://[^\s"'<>\\]+?\.(?:m3u8|mp4|mpd)(?:\?[^\s"'<>\\]*)?"""
     )
     private val notVideoRegex = Regex("""(?i)\.(swf|js|css|png|jpe?g|gif|webp|vtt|srt|ico|svg)(\?|$)""")
+
+    /** YouTube bağlantısı mı? (bu bağlantılar sadece NewPipe ile açılır) */
+    private fun isYoutube(url: String): Boolean {
+        val u = url.lowercase(Locale.US)
+        return u.contains("youtube.com") || u.contains("youtube-nocookie.com") ||
+            u.contains("youtu.be") || u.contains("googlevideo.com")
+    }
 
     private fun isAdFrame(src: String) =
         src.isBlank() || src.contains("recaptcha") || src.contains("404") ||
@@ -455,9 +467,9 @@ class TvDizilerProvider : MainAPI() {
             when {
                 link.startsWith("http") -> {
                     if (notVideoRegex.containsMatchIn(link)) continue
-                    val yt = ytRegex.find(link)
-                    if (yt != null) {
-                        ytIds.add(yt.groupValues[1])
+                    if (isYoutube(link)) {
+                        val yt = ytRegex.find(link)
+                        if (yt != null) ytIds.add(yt.groupValues[1])
                         continue
                     }
                     files.putIfAbsent(link, q)
@@ -468,7 +480,9 @@ class TvDizilerProvider : MainAPI() {
                     files.putIfAbsent(fixUrl(link), q)
             }
         }
-        for (m in mediaRegex.findAll(clean)) files.putIfAbsent(m.value, "")
+        for (m in mediaRegex.findAll(clean)) {
+            if (!isYoutube(m.value)) files.putIfAbsent(m.value, "")
+        }
 
         for ((link, q) in files) {
             if (emitVideo(link, label, q, pageUrl, callback, seen)) found = true
@@ -477,10 +491,11 @@ class TvDizilerProvider : MainAPI() {
             if (emitYoutube(id, label, callback, seen)) found = true
         }
 
-        if (!found) {
+        // Hiçbir şey bulunamadıysa iframe'lere bak (YouTube iframe'leri asla loadExtractor'a gitmez)
+        if (!found && ytIds.isEmpty()) {
             for (f in Jsoup.parse(html, playerUrl).select("iframe[src]")) {
                 val src = fixUrl(f.attr("src"))
-                if (isAdFrame(src)) continue
+                if (isAdFrame(src) || isYoutube(src)) continue
                 if (loadExtractor(src, pageUrl, subtitleCallback, callback)) found = true
             }
         }
@@ -520,7 +535,7 @@ class TvDizilerProvider : MainAPI() {
         return true
     }
 
-    /** YouTube bölümleri: YouTubeOriginal'deki gibi NewPipe ile akışları çeker. */
+    /** YouTube bölümleri: sadece NewPipe (YouTubeOriginal ile aynı mantık). Hata olursa 1 kez daha dener. */
     private suspend fun emitYoutube(
         id: String,
         label: String,
@@ -529,50 +544,65 @@ class TvDizilerProvider : MainAPI() {
     ): Boolean {
         if (!seen.add("yt:$id")) return false
         val tag = if (label.isNotBlank()) "$label - YouTube" else "YouTube"
-        return try {
-            TvYt.init()
-            val info = StreamInfo.getInfo("https://www.youtube.com/watch?v=$id")
-            val live = info.streamType == StreamType.LIVE_STREAM ||
-                info.streamType == StreamType.AUDIO_LIVE_STREAM
-            var ok = false
 
-            val hls = info.hlsUrl
-            if (!hls.isNullOrBlank()) {
-                callback(
-                    newExtractorLink(name, "$name $tag HLS", hls, ExtractorLinkType.M3U8) {
-                        this.quality = Qualities.Unknown.value
-                        this.headers = mapOf("User-Agent" to if (live) TvYt.WEB_UA else TvYt.IOS_UA)
-                    }
-                )
-                ok = true
+        var info: StreamInfo? = null
+        for (attempt in 1..2) {
+            try {
+                TvYt.init()
+                info = StreamInfo.getInfo("https://www.youtube.com/watch?v=$id")
+                break
+            } catch (e: Exception) {
+                if (attempt == 2) logError(e)
             }
-
-            val progressive = info.videoStreams
-                .filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
-                .sortedByDescending { ytHeight(it.resolution) }
-            for (s in progressive) {
-                val link = s.content
-                if (link.isNullOrBlank()) continue
-                val h = ytHeight(s.resolution)
-                callback(
-                    newExtractorLink(name, "$name $tag ${s.resolution}", link, ExtractorLinkType.VIDEO) {
-                        this.quality = if (h > 0) h else Qualities.Unknown.value
-                        this.headers = mapOf(
-                            "User-Agent" to when {
-                                link.contains("c=IOS") -> TvYt.IOS_UA
-                                link.contains("c=ANDROID") -> TvYt.ANDROID_UA
-                                else -> TvYt.WEB_UA
-                            }
-                        )
-                    }
-                )
-                ok = true
-            }
-            ok
-        } catch (e: Exception) {
-            logError(e)
-            false
         }
+        val si = info ?: return false
+
+        val live = si.streamType == StreamType.LIVE_STREAM ||
+            si.streamType == StreamType.AUDIO_LIVE_STREAM
+        var ok = false
+
+        val hls = si.hlsUrl
+        if (!hls.isNullOrBlank()) {
+            callback(
+                newExtractorLink(name, "$name $tag HLS", hls, ExtractorLinkType.M3U8) {
+                    this.quality = Qualities.Unknown.value
+                    this.headers = mapOf("User-Agent" to if (live) TvYt.WEB_UA else TvYt.IOS_UA)
+                }
+            )
+            ok = true
+        }
+
+        val progressive = si.videoStreams
+            .filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
+            .sortedByDescending { ytHeight(it.resolution) }
+        for (s in progressive) {
+            val link = s.content
+            if (link.isNullOrBlank()) continue
+            val h = ytHeight(s.resolution)
+            callback(
+                newExtractorLink(name, "$name $tag ${s.resolution}", link, ExtractorLinkType.VIDEO) {
+                    this.quality = if (h > 0) h else Qualities.Unknown.value
+                    this.headers = mapOf(
+                        "User-Agent" to when {
+                            link.contains("c=IOS") -> TvYt.IOS_UA
+                            link.contains("c=ANDROID") -> TvYt.ANDROID_UA
+                            else -> TvYt.WEB_UA
+                        }
+                    )
+                }
+            )
+            ok = true
+        }
+        return ok
+    }
+
+    /** Fragman için NewPipe HLS linki (yoksa null → fragman eklenmez). */
+    private fun ytTrailerHls(id: String): String? = try {
+        TvYt.init()
+        StreamInfo.getInfo("https://www.youtube.com/watch?v=$id").hlsUrl?.takeIf { it.isNotBlank() }
+    } catch (e: Exception) {
+        logError(e)
+        null
     }
 
     private fun ytHeight(res: String?): Int =
