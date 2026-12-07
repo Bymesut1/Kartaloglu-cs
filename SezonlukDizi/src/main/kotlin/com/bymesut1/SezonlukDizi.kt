@@ -9,6 +9,12 @@ import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
@@ -311,15 +317,73 @@ class SezonlukDizi : MainAPI() {
             hasNext = hasNext
         )
 
-    // Ana sayfa ve liste sayfaları kısa süre önbellekte tutulur: iki ana sayfa satırı aynı sayfayı bir kez indirir, geri dönüşte anında açılır
-    private val pageCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Document>>()
+    // ---- HIZLI LİSTE İSTEĞİ (sadece ana sayfa / liste / arama için; video bağlantılarının get()'i değişmedi) ----
+    // Eski get(): herhangi bir hata/zaman aşımında hemen CloudflareKiller (WebView) yoluna düşüyor ve "needCf" bir kez
+    // true olunca sonsuza dek o yavaş yolda kalıyordu. Bu yüzden arama bazen boş/geç dönüyordu.
+    // Burada: kısa zaman aşımıyla düz istek, bir kez tekrar, ancak Cloudflare kontrolü GÖRÜLÜRSE CloudflareKiller;
+    // kontrol bayrağı 2 dakika sonra kendiliğinden sıfırlanır.
+    private class ListRes(val code: Int, val len: Int, val doc: Document)
 
-    private suspend fun cachedDoc(url: String, ttlMs: Long = 180_000L): Document {
-        pageCache[url]?.let { if (System.currentTimeMillis() - it.first < ttlMs) return it.second }
-        val d = get(url).document
-        if (pageCache.size > 40) pageCache.clear()
+    @Volatile private var listCfUntil = 0L
+
+    private suspend fun listGet(url: String): ListRes? {
+        if (System.currentTimeMillis() >= listCfUntil) {
+            for (attempt in 0..1) {
+                try {
+                    val r = app.get(url, headers = hdr(), referer = "$mainUrl/", timeout = 7L)
+                    if (isChallenge(r.code, r.text)) {
+                        listCfUntil = System.currentTimeMillis() + 120_000L
+                        break
+                    }
+                    if (r.code in 200..299) return ListRes(r.code, r.text.length, r.document)
+                } catch (e: Exception) {
+                }
+            }
+        }
+        return try {
+            val r = app.get(url, headers = hdr(), referer = "$mainUrl/", interceptor = cf, timeout = 15L)
+            if (r.code in 200..299) ListRes(r.code, r.text.length, r.document) else null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    // Ana sayfa ve liste sayfaları önbellekte tutulur:
+    //  - aynı sayfayı isteyen iki satır tek indirme yapar (kilit)
+    //  - süresi dolmuş (bayat) kopya varsa ANINDA gösterilir, yenisi arka planda indirilir
+    //  - sonraki liste sayfası arka planda önceden indirilir
+    private val pageCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Document>>()
+    private val pageLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+    private val bg = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private suspend fun fetchDoc(url: String): Document? {
+        val d = listGet(url)?.doc ?: return null
+        if (pageCache.size > 60) pageCache.clear()
         pageCache[url] = System.currentTimeMillis() to d
         return d
+    }
+
+    private suspend fun cachedDoc(url: String, ttlMs: Long = 300_000L): Document {
+        val hit = pageCache[url]
+        if (hit != null) {
+            val age = System.currentTimeMillis() - hit.first
+            if (age < ttlMs) return hit.second
+            if (age < 1_800_000L) {
+                bg.launch {
+                    val mu = pageLocks.getOrPut(url) { Mutex() }
+                    if (mu.tryLock()) {
+                        try { fetchDoc(url) } catch (e: Exception) { } finally { mu.unlock() }
+                    }
+                }
+                return hit.second
+            }
+        }
+        val mu = pageLocks.getOrPut(url) { Mutex() }
+        return mu.withLock {
+            val again = pageCache[url]
+            if (again != null && System.currentTimeMillis() - again.first < ttlMs) again.second
+            else fetchDoc(url) ?: again?.second ?: throw ErrorLoadingException("Sayfa açılamadı")
+        }
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
@@ -336,7 +400,9 @@ class SezonlukDizi : MainAPI() {
         }
         val doc = cachedDoc("$key&s=$page")
         val list = cards(doc.selectFirst(".afis") ?: doc.body())
-        return homeOf(request.name, list, list.isNotEmpty() && page < maxPage(doc))
+        val hasNext = list.isNotEmpty() && page < maxPage(doc)
+        if (hasNext) bg.launch { try { cachedDoc("$key&s=${page + 1}") } catch (e: Exception) { } }
+        return homeOf(request.name, list, hasNext)
     }
 
     // ---------------- Arama ----------------
@@ -355,33 +421,48 @@ class SezonlukDizi : MainAPI() {
             "$liste?adi=${encQ(q)}$sfx",
             "$liste?adi=${URLEncoder.encode(q, "UTF-8")}$sfx"
         ).distinct()
-        val responses = urls.amap { u ->
-            try {
-                get(u, t = 10L)
-            } catch (e: Exception) {
-                d("istek hatası ${e.javaClass.simpleName}: ${e.message}")
-                null
-            }
-        }
-        for (r in responses) {
-            if (r == null) continue
-            val doc = r.document
-            val list = cards(doc.selectFirst(".afis") ?: doc.body())
-            d("kod=${r.code} uzunluk=${r.text.length} başlık='${doc.title()}' afis=${doc.select(".afis").size} kart=${list.size}")
-            if (list.isNotEmpty()) {
-                if (tmdbOn) {
-                    // Sadece sitede bulunan diziler listelenir; afişleri TMDB'den alınır (bulunamazsa sitenin afişi kalır)
-                    list.take(8).amap { c ->
-                        val tp = try { tmdbPosterFor(c.name) } catch (e: Exception) { null }
-                        if (!tp.isNullOrBlank()) c.posterUrl = tp
-                        c
-                    }
+        // Sonuç gelmezse (istek hatası / yarım sayfa) bir kez daha denenir; gerçekten sonuç yoksa beklemeden biter
+        for (attempt in 0..1) {
+            var failed = false
+            val responses = urls.amap { u ->
+                try {
+                    listGet(u)
+                } catch (e: Exception) {
+                    d("istek hatası ${e.javaClass.simpleName}: ${e.message}")
+                    null
                 }
-                val out = newSearchResponseList(list, page < maxPage(doc))
-                if (searchCache.size > 30) searchCache.clear()
-                searchCache[cacheKey] = out
-                return out
             }
+            for (r in responses) {
+                if (r == null) {
+                    failed = true
+                    continue
+                }
+                if (r.len < 1500) failed = true
+                val doc = r.doc
+                val list = cards(doc.selectFirst(".afis") ?: doc.body())
+                d("kod=${r.code} uzunluk=${r.len} başlık='${doc.title()}' afis=${doc.select(".afis").size} kart=${list.size}")
+                if (list.isNotEmpty()) {
+                    if (tmdbOn) {
+                        // Arama TMDB'yi BEKLEMEZ: önbellekteki afişler hemen konur, eksikler arka planda doldurulur
+                        val top = list.take(8)
+                        top.forEach { c ->
+                            posterCache[norm(c.name)]?.takeIf { it.isNotBlank() }?.let { c.posterUrl = it }
+                        }
+                        bg.launch {
+                            top.amap { c ->
+                                val tp = try { tmdbPosterFor(c.name) } catch (e: Exception) { null }
+                                if (!tp.isNullOrBlank()) c.posterUrl = tp
+                            }
+                        }
+                    }
+                    val out = newSearchResponseList(list, page < maxPage(doc))
+                    if (searchCache.size > 30) searchCache.clear()
+                    searchCache[cacheKey] = out
+                    return out
+                }
+            }
+            if (!failed) break
+            try { Thread.sleep(250) } catch (e: Exception) { }
         }
         if (debug) throw ErrorLoadingException("Arama boş: " + dbgText())
         return newSearchResponseList(emptyList(), false)
