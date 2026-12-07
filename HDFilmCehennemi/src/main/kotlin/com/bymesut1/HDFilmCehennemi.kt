@@ -21,7 +21,6 @@ import kotlin.math.abs
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.startCoroutine
-import kotlinx.coroutines.delay
 
 private data class SiteItem(
     val url: String,
@@ -354,7 +353,7 @@ class HDFilmCehennemi : MainAPI() {
         if (!homeFirstDone && path != "/" && page <= 1 && diskGetAged(p) == null) {
             var w = 0
             while (!homeFirstDone && w < 20) {
-                delay(100)
+                Thread.sleep(100)
                 w++
             }
         }
