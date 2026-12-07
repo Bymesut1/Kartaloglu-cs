@@ -259,6 +259,51 @@ class HDFilmCehennemi : MainAPI() {
         return null
     }
 
+    private fun posterKey(title: String, year: Int?, isTv: Boolean): String =
+        "$isTv|${Decoder.norm(title)}|${year ?: 0}"
+
+    // HIZLI: TMDB beklemez. Önceden bulunmuş net afiş varsa onu, yoksa sitenin afişini (büyütülmüş) kullanır.
+    private fun toSearchResponseFast(item: SiteItem): SearchResponse {
+        val isTv = isSeriesItem(item)
+        val t = cleanSiteTitle(item.title).ifBlank { item.title }
+        val yr = if (item.year != 0) item.year else null
+        val hi = posterCache[posterKey(t, yr, isTv)]?.ifEmpty { null } ?: upscale(item.poster)
+        return toSearchResponse(item.copy(poster = hi))
+    }
+
+    // Net afişleri arka planda ısıtır (bir sonraki aramada/gösterimde hazır olur); arama sonucunu geciktirmez
+    private val posterExec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r).apply { isDaemon = true }
+    }
+
+    private fun warmPosters(items: List<SiteItem>) {
+        val todo = items.filter {
+            val t = cleanSiteTitle(it.title).ifBlank { it.title }
+            !posterCache.containsKey(posterKey(t, if (it.year != 0) it.year else null, isSeriesItem(it)))
+        }
+        if (todo.isEmpty()) return
+        try {
+            posterExec.execute {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                try {
+                    val block: suspend () -> Unit = {
+                        for (it in todo) {
+                            val t = cleanSiteTitle(it.title).ifBlank { it.title }
+                            try {
+                                tmdbPoster(t, if (it.year != 0) it.year else null, isSeriesItem(it))
+                            } catch (e: Exception) {
+                            }
+                        }
+                    }
+                    block.startCoroutine(Continuation(EmptyCoroutineContext) { latch.countDown() })
+                    latch.await(60, java.util.concurrent.TimeUnit.SECONDS)
+                } catch (e: Throwable) {
+                }
+            }
+        } catch (e: Throwable) {
+        }
+    }
+
     private suspend fun toSearchResponseHi(item: SiteItem): SearchResponse {
         val isTv = isSeriesItem(item)
         val t = cleanSiteTitle(item.title).ifBlank { item.title }
@@ -307,7 +352,7 @@ class HDFilmCehennemi : MainAPI() {
         val p = if (page <= 1) path else path.trimEnd('/') + "/page/$page/"
         if (!homeFirstDone && path != "/" && page <= 1 && diskGetAged(p) == null) {
             var w = 0
-            while (!homeFirstDone && w < 60) {
+            while (!homeFirstDone && w < 20) {
                 Thread.sleep(100)
                 w++
             }
@@ -320,7 +365,13 @@ class HDFilmCehennemi : MainAPI() {
     }
 
     private suspend fun getMainPageInner(page: Int, request: MainPageRequest, path: String, p: String): HomePageResponse {
-        // Önbellek varsa (eski de olsa) ANINDA göster; 15 dk'dan eskiyse arka planda yenile
+        // 1) Bellek önbelleği: disk okuma + HTML ayrıştırma yok, ANINDA döner
+        val mem = homeMem[p]
+        if (mem != null) {
+            if (System.currentTimeMillis() - mem.first > catTtlMs) refreshCatalogInBackground(p)
+            return newHomePageResponse(request.name, mem.second, hasNext = mem.second.isNotEmpty())
+        }
+        // 2) Disk önbelleği varsa (eski de olsa) ANINDA göster; süresi geçmişse arka planda yenile
         val aged = diskGetAged(p)
         val cachedHtml: String? = aged?.second
         if (aged != null && aged.first > catTtlMs) refreshCatalogInBackground(p)
@@ -348,13 +399,15 @@ class HDFilmCehennemi : MainAPI() {
         }
         val items = parseCatalog(html, false).map { toSearchResponse(it) }
         if (cachedHtml == null && items.isNotEmpty()) diskPut(p, html)
+        if (items.isNotEmpty()) homeMem[p] = Pair(System.currentTimeMillis() - (aged?.first ?: 0L), items)
         return newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
     }
 
     // ---- Katalog sayfaları için kısa süreli disk önbelleği (uygulama yeniden açılınca anında gelsin) ----
     private val catDir by lazy { java.io.File(System.getProperty("java.io.tmpdir") ?: "/data/local/tmp") }
-    private val catTtlMs = 15L * 60 * 1000
-    private val catStaleMs = 3L * 24 * 60 * 60 * 1000   // bu süreye kadar eski önbellek de anında gösterilir
+    private val catTtlMs = 30L * 60 * 1000
+    private val homeMem = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<SearchResponse>>>()
+    private val catStaleMs = 14L * 24 * 60 * 60 * 1000   // bu süreye kadar eski önbellek de anında gösterilir
     private val refreshing = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
     // Önbellek: (yaş ms, html); çok eskiyse silinir
@@ -378,28 +431,53 @@ class HDFilmCehennemi : MainAPI() {
         }
     }
 
-    // Yenilemeyi ayrı bir iş parçacığında yapar (ana sayfa beklemez)
+    // Yenileme: TEK sırada (27 satır aynı anda WebView açıp aramayı/detayı yavaşlatmasın);
+    // kullanıcı arama/detay yaparken bekler.
+    private val refreshExec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r).apply { isDaemon = true }
+    }
+    @Volatile
+    private var userBusyUntil = 0L
+
+    private fun markBusy() {
+        userBusyUntil = System.currentTimeMillis() + 10_000L
+    }
+
     private fun refreshCatalogInBackground(key: String) {
         if (refreshing.putIfAbsent(key, true) != null) return
-        Thread {
-            try {
-                val block: suspend () -> Unit = {
-                    try {
+        try {
+            refreshExec.execute {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                try {
+                    var w = 0
+                    while (System.currentTimeMillis() < userBusyUntil && w < 150) {
+                        Thread.sleep(200)
+                        w++
+                    }
+                    val block: suspend () -> Unit = {
                         val h = try {
                             siteGet(key)?.text.orEmpty()
                         } catch (e: Exception) {
                             ""
                         }
-                        if (h.length > 500 && parseCatalog(h, false).isNotEmpty()) diskPut(key, h)
-                    } finally {
-                        refreshing.remove(key)
+                        if (h.length > 500) {
+                            val items = parseCatalog(h, false)
+                            if (items.isNotEmpty()) {
+                                diskPut(key, h)
+                                homeMem[key] = Pair(System.currentTimeMillis(), items.map { toSearchResponse(it) })
+                            }
+                        }
                     }
+                    block.startCoroutine(Continuation(EmptyCoroutineContext) { latch.countDown() })
+                    latch.await(45, java.util.concurrent.TimeUnit.SECONDS)
+                } catch (e: Throwable) {
+                } finally {
+                    refreshing.remove(key)
                 }
-                block.startCoroutine(Continuation(EmptyCoroutineContext) { })
-            } catch (e: Throwable) {
-                refreshing.remove(key)
             }
-        }.start()
+        } catch (e: Throwable) {
+            refreshing.remove(key)
+        }
     }
 
     private fun catFile(key: String): java.io.File =
@@ -487,11 +565,31 @@ class HDFilmCehennemi : MainAPI() {
     }
 
     // ---------------- Arama (SİTEDEN) ----------------
-    override suspend fun search(query: String): List<SearchResponse> =
-        searchSite(query).filter { isContentItem(it) }.take(30).amap { toSearchResponseHi(it) }
+    private val searchMem = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<SiteItem>>>()
+    private val searchTtlMs = 10L * 60 * 1000
+
+    override suspend fun search(query: String): List<SearchResponse> {
+        markBusy()
+        val q = query.trim()
+        if (q.isEmpty()) return emptyList()
+        val key = q.lowercase()
+        searchMem[key]?.let {
+            if (System.currentTimeMillis() - it.first < searchTtlMs) {
+                return it.second.map { x -> toSearchResponseFast(x) }
+            }
+        }
+        val items = searchSite(q).filter { isContentItem(it) }.take(30)
+        if (items.isNotEmpty()) {
+            if (searchMem.size > 50) searchMem.clear()
+            searchMem[key] = Pair(System.currentTimeMillis(), items)
+            warmPosters(items)
+        }
+        return items.map { toSearchResponseFast(it) }
+    }
 
     // ---------------- Detay (SİTEDEN, dizilerde TMDB bölüm bilgisi) ----------------
     override suspend fun load(url: String): LoadResponse? {
+        markBusy()
         val path = pathOf(url)
         val r = siteGet(path) ?: return null
         val html = r.text
@@ -1418,35 +1516,41 @@ class HDFilmCehennemi : MainAPI() {
         val wwwRoot = "https://www." + siteBase().substringAfter("://").removePrefix("www.").trimEnd('/') + "/"
         var cfTried = false // Cloudflare çözücüyü bu çağrıda en çok bir kez dene (gereksiz bekleme olmasın)
 
-        for (v in variants) {
+        for (v0 in variants) {
             // Cross-site (.mobi) isteklerde tarayıcı yalnızca kök adresi Referer olarak gönderir
             val refs = when {
                 depth > 0 -> listOf(pageUrl)
-                isMobi(v) -> listOf(wwwRoot)
+                isMobi(v0) -> listOf(wwwRoot)
                 else -> listOf(wwwOf(pageUrl), wwwRoot).distinct()
             }
             for (rf in refs) {
                 var r: NiceResponse? = try {
-                    app.get(v, headers = embedHeaders(rf, v), timeout = 10L)
+                    app.get(v0, headers = embedHeaders(rf, v0), timeout = 10L)
                 } catch (e: Exception) {
-                    log("EM hata ${e.javaClass.simpleName} ${v.take(60)}")
+                    log("EM hata ${e.javaClass.simpleName} ${v0.take(60)}")
                     null
                 }
                 if (isCfChallenge(r) && !cfTried) {
                     cfTried = true
                     r = try {
-                        cfGet(v, embedHeaders(rf, v), 20L, false)
+                        cfGet(v0, embedHeaders(rf, v0), 20L, false)
                     } catch (e: Exception) {
                         r
                     }
                 }
-                log("EM kod=${r?.code} ref=${rf.take(40)} ${v.take(70)}")
+                log("EM kod=${r?.code} ref=${rf.take(40)} ${v0.take(70)}")
                 if (r != null && r.code != 200) {
                     log("EM gövde srv=${r.headers["server"]} mit=${r.headers["cf-mitigated"]} ${r.text.take(80).replace("\n", " ")}")
                 }
                 if (r == null || r.code != 200) continue
                 val html = r.text
                 if (html.isEmpty()) continue
+                // Close: iframe artık www.../__hdc/c/<kod>/ adresi ve bu, .mobi/video/embed/<id>/?rapidrame_id=..&sg=.. adresine
+                // yönleniyor. Sonraki her adım (kimlik ipuçları, /kn/ POST'u, Origin/Referer) yönlendirme SONRASI adrese göre kurulmalı.
+                val finalUrl: String = try { r.url } catch (e: Throwable) { "" }
+                val v: String = if (finalUrl.startsWith("http", true) && !finalUrl.equals(v0, true) &&
+                    finalUrl.contains("/video/embed/", true)) finalUrl else v0
+                if (v != v0) log("EM yönlendi ${v0.take(50)} -> ${v.take(90)}")
 
                 val blobs = Decoder.collectBlobs(html)
                 val c = Decoder.candFrom(blobs)
