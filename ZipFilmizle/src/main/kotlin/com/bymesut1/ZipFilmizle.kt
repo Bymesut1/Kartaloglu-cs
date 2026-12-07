@@ -4,7 +4,6 @@ import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
-import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
@@ -104,16 +103,20 @@ private object LocalHls {
                     } else if (item.text != null) {
                         body = item.text.toByteArray()
                     } else {
-                        val res = runBlocking { app.get(item.url, headers = item.headers, timeout = 30L) }
-                        if (res.code !in 200..299) {
-                            status = "502 Bad Gateway"
-                        } else if (id.endsWith(".m3u8")) {
-                            body = rewrite(res.text, item.url, item.headers).toByteArray()
-                        } else {
-                            val data = res.body.bytes()
-                            val off = tsOffset(data)
-                            body = data.copyOfRange(off, data.size)
-                            type = "video/mp2t"
+                        val request = okhttp3.Request.Builder().url(item.url)
+                        item.headers.forEach { (k, v) -> request.header(k, v) }
+                        app.baseClient.newCall(request.build()).execute().use { res ->
+                            val responseBody = res.body
+                            if (!res.isSuccessful || responseBody == null) {
+                                status = "502 Bad Gateway"
+                            } else if (id.endsWith(".m3u8")) {
+                                body = rewrite(responseBody.string(), item.url, item.headers).toByteArray()
+                            } else {
+                                val data = responseBody.bytes()
+                                val off = tsOffset(data)
+                                body = data.copyOfRange(off, data.size)
+                                type = "video/mp2t"
+                            }
                         }
                     }
                 } catch (e: Exception) {
