@@ -481,7 +481,7 @@ class ZipFilmizle : MainAPI() {
                 for (withOrigin in listOf(false, true)) {
                     val h = mk(r, withOrigin)
                     val head = try {
-                        app.get(url, referer = r, headers = h, timeout = 10L).text.take(300)
+                        app.get(url, referer = r, headers = h, timeout = 5L).text.take(300)
                     } catch (e: Exception) {
                         "HATA ${e.message}"
                     }
@@ -528,7 +528,7 @@ class ZipFilmizle : MainAPI() {
         var cookies: Map<String, String> = emptyMap()
         val apis = LinkedHashSet<String>()
         try {
-            val page = app.get(clean, referer = referer, headers = mapOf("Sec-Fetch-Dest" to "iframe", "User-Agent" to UA_FLOW), timeout = 15L)
+            val page = app.get(clean, referer = referer, headers = mapOf("Sec-Fetch-Dest" to "iframe", "User-Agent" to UA_FLOW), timeout = 8L)
             cookies = page.cookies
             // Bazı filmlerde sayfa doğrudan BRONZ/hexload adresine yönleniyor (302)
             if (page.url.contains("hexload")) return page.url
@@ -562,7 +562,7 @@ class ZipFilmizle : MainAPI() {
                         ),
                         referer = clean,
                         cookies = cookies,
-                        timeout = 15L
+                        timeout = 8L
                     )
                     postCk = pr.cookies
                     pr.text
@@ -594,7 +594,7 @@ class ZipFilmizle : MainAPI() {
                     h["User-Agent"] = UA_FLOW
                     if (ckStr.isNotBlank()) h["Cookie"] = ckStr
                     val okc = try {
-                        app.get(c, referer = clean, headers = h, timeout = 10L).text.take(300).contains("#EXTM3U")
+                        app.get(c, referer = clean, headers = h, timeout = 5L).text.take(300).contains("#EXTM3U")
                     } catch (e: Exception) {
                         false
                     }
@@ -628,7 +628,7 @@ class ZipFilmizle : MainAPI() {
 
         var cookies: Map<String, String> = emptyMap()
         try {
-            val page = app.get(hexUrl, referer = referer, timeout = 15L)
+            val page = app.get(hexUrl, referer = referer, timeout = 8L)
             cookies = page.cookies
             log("hexload sayfa kod=${page.code} uzunluk=${page.text.length}")
             dumpBody("hexload", page.text, 8000)
@@ -655,7 +655,7 @@ class ZipFilmizle : MainAPI() {
                 ),
                 referer = hexUrl,
                 cookies = cookies,
-                timeout = 15L
+                timeout = 8L
             ).text
             log("hexload download -> ${body.take(500).replace("\n", " ")}")
             val txt = body.replace("\\/", "/").replace("\\u0026", "&")
@@ -679,7 +679,7 @@ class ZipFilmizle : MainAPI() {
     ): Boolean {
         return try {
             val origin = originOf(url).trimEnd('/')
-            val page = app.get(url, referer = referer, headers = mapOf("User-Agent" to UA_FLOW), timeout = 15L)
+            val page = app.get(url, referer = referer, headers = mapOf("User-Agent" to UA_FLOW), timeout = 8L)
             val html = page.text
             fun config(key: String) = Regex("""\b$key\s*:\s*['"]([^'"]*)['"]""").find(html)
                 ?.groupValues?.get(1)?.replace("\\/", "/")?.takeIf { it.isNotBlank() }
@@ -709,7 +709,7 @@ class ZipFilmizle : MainAPI() {
                 referer = url,
                 cookies = page.cookies,
                 requestBody = json.toRequestBody("application/json".toMediaTypeOrNull()),
-                timeout = 15L
+                timeout = 8L
             )
             val m3u8 = res.text
             if (!m3u8.contains("#EXTM3U")) {
@@ -719,7 +719,7 @@ class ZipFilmizle : MainAPI() {
 
             // Altyazı varsa ekle (yoksa / okunamazsa sorun değil)
             runCatching {
-                val txt = app.get("$origin/videos/subtitles/$hash", referer = url, timeout = 10L).text
+                val txt = app.get("$origin/videos/subtitles/$hash", referer = url, timeout = 5L).text
                 val list = JSONObject(txt).optJSONArray("subtitles")
                 for (i in 0 until (list?.length() ?: 0)) {
                     val o = list?.optJSONObject(i) ?: continue
@@ -759,7 +759,7 @@ class ZipFilmizle : MainAPI() {
             log("Vidmoly: WebView isteği yakalanıyor: $playerUrl")
             val resolver = WebViewResolver(
                 Regex("""(?i)/(?:master|playlist|index)\.txt|\.m3u8"""),
-                timeout = 20_000L
+                timeout = 12_000L
             )
             val (req, _) = resolver.resolveUsingWebView(url = playerUrl, referer = referer) { true }
             if (req == null) {
@@ -793,7 +793,7 @@ class ZipFilmizle : MainAPI() {
 
             // Yakalanan başlıklarla uygulama tarafında doğrulama
             val head = try {
-                app.get(media, referer = ref, headers = hdr, timeout = 10L).text.take(300)
+                app.get(media, referer = ref, headers = hdr, timeout = 5L).text.take(300)
             } catch (e: Exception) {
                 "HATA ${e.message}"
             }
@@ -824,7 +824,7 @@ class ZipFilmizle : MainAPI() {
             log("WebView deneniyor: $url")
             val resolver = WebViewResolver(
                 Regex("""(?i)\.(?:m3u8|mp4|mpd)(?:[?#].*)?$|/(?:master|playlist|index)\.txt"""),
-                timeout = 15_000L
+                timeout = 8_000L
             )
             val captured = app.get(url, referer = referer, interceptor = resolver).url
             log("WebView yakaladı: $captured")
@@ -917,7 +917,7 @@ class ZipFilmizle : MainAPI() {
                     "Accept" to "text/html,application/xhtml+xml,*/*",
                     "Sec-Fetch-Dest" to "iframe"
                 ),
-                timeout = 15L
+                timeout = 8L
             )
         } catch (e: Exception) {
             dbg("istek hatası ($name): ${e.message}")
@@ -1056,11 +1056,18 @@ class ZipFilmizle : MainAPI() {
         val seen: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
         // Üç kaynak AYNI ANDA denenir; linkler kovalarda toplanır, sonra sırayla verilir
+        val emitted = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val bronzDone = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun emitNow(link: ExtractorLink) {
+            if (link.name.contains("bronz", true) && !bronzDone.compareAndSet(false, true)) return
+            if (emitted.add(link.name + "|" + link.url)) callback(link)
+        }
+
         val entries = pages.entries.toList()
         val buckets = entries.map { java.util.Collections.synchronizedList(mutableListOf<ExtractorLink>()) }
         val results = entries.indices.toList().amap { i ->
             try {
-                processPage(entries[i].key, entries[i].value, firstDoc, base, seen, subtitleCallback) { buckets[i].add(it) }
+                processPage(entries[i].key, entries[i].value, firstDoc, base, seen, subtitleCallback) { link -> buckets[i].add(link); emitNow(link) }
             } catch (e: Exception) {
                 dbg("kaynak hatası (${entries[i].value}): ${e.message}")
                 false
@@ -1069,19 +1076,6 @@ class ZipFilmizle : MainAPI() {
         // Gerçekten link üretip üretmediğine bakılır (bazı çıkarıcılar link vermeden "true" döner)
         val hasLinks = buckets.map { it.isNotEmpty() }
         val found = hasLinks.any { it }
-
-        // Sıra: Vidmoly, FASTM, BRONZ. Aynı link iki kez, BRONZ birden fazla gösterilmez.
-        val emitted = HashSet<String>()
-        var bronzDone = false
-        buckets.forEach { b ->
-            b.toList().forEach { link ->
-                if (link.name.contains("bronz", true)) {
-                    if (bronzDone) return@forEach
-                    bronzDone = true
-                }
-                if (emitted.add(link.name + "|" + link.url)) callback(link)
-            }
-        }
 
         if ((!found || (vidmolyTried && !vidmolyOk)) && DEBUG && SHOW_DEBUG_LINKS) {
             dbgBuf.toList().takeLast(6).forEach { msg ->
