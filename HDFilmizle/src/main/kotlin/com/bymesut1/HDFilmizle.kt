@@ -90,26 +90,31 @@ class HDFilmizle : MainAPI() {
     }
 
     private fun imgUrl(img: Element): String? {
-        val raw = listOf("data-src", "data-lazy-src", "src")
-            .map { img.attr(it) }
-            .firstOrNull { it.isNotBlank() && !it.startsWith("data:") }
-            ?: return null
-        return fixUrlNull(raw)
+        for (attr in listOf("data-src", "data-lazy-src", "src")) {
+            val raw: String = img.attr(attr)
+            if (raw.isNotBlank() && !raw.startsWith("data:")) {
+                return fixUrlNull(raw)
+            }
+        }
+        return null
     }
 
     private fun Element.toSearchResult(): SearchResponse? {
-        val a = selectFirst(".poster a[href]") ?: selectFirst("a[href]") ?: return null
+        val a: Element = this.selectFirst(".poster a[href]")
+            ?: this.selectFirst("a[href]")
+            ?: return null
         val href = fixUrl(a.attr("href"))
         val isSeries = href.contains("/dizi/")
         val isMovie = href.contains("/film/")
         if (!isSeries && !isMovie) return null
 
-        val title = selectFirst(".poster h2")?.text()?.trim()
-            ?: selectFirst("h2")?.text()?.trim()
-            ?: a.attr("aria-label").substringBefore(" - ").trim()
+        val h2Text: String? = this.selectFirst(".poster h2")?.text()
+            ?: this.selectFirst("h2")?.text()
+        val title: String = (h2Text ?: a.attr("aria-label").substringBefore(" - ")).trim()
         if (title.isBlank()) return null
 
-        val poster = (selectFirst(".poster img") ?: selectFirst("img"))?.let { imgUrl(it) }
+        val imgEl: Element? = this.selectFirst(".poster img") ?: this.selectFirst("img")
+        val poster: String? = if (imgEl != null) imgUrl(imgEl) else null
 
         return if (isSeries) {
             newTvSeriesSearchResponse(title, href, TvType.TvSeries) { this.posterUrl = poster }
@@ -248,32 +253,42 @@ class HDFilmizle : MainAPI() {
     // ───────────────────────── Site yardımcıları ─────────────────────────
 
     private fun fieldValue(doc: Document, label: String): String? {
-        return doc.select(".custom_fields")
-            .firstOrNull { it.selectFirst(".variante")?.text()?.trim() == label }
-            ?.selectFirst(".valor")?.text()?.trim()
-            ?.takeIf { it.isNotBlank() }
+        for (row in doc.select(".custom_fields")) {
+            val v: String? = row.selectFirst(".variante")?.text()
+            if (v != null && v.trim() == label) {
+                val t: String? = row.selectFirst(".valor")?.text()
+                if (t != null && t.isNotBlank()) return t.trim()
+            }
+        }
+        return null
     }
 
     private fun fieldLinks(doc: Document, label: String): List<String> {
-        return doc.select(".custom_fields")
-            .firstOrNull { it.selectFirst(".variante")?.text()?.trim() == label }
-            ?.select(".valor a")?.map { it.text().trim() }?.filter { it.isNotBlank() }
-            ?: emptyList()
+        for (row in doc.select(".custom_fields")) {
+            val v: String? = row.selectFirst(".variante")?.text()
+            if (v != null && v.trim() == label) {
+                return row.select(".valor a").map { it.text().trim() }.filter { it.isNotBlank() }
+            }
+        }
+        return emptyList()
     }
 
     private data class SiteEp(val season: Int, val episode: Int, val url: String)
 
     private fun parseSiteEpisodes(doc: Document): List<SiteEp> {
         val list = mutableListOf<SiteEp>()
-        doc.select("#seasons .se-c").forEachIndexed { idx, se ->
-            val seasonNo = se.selectFirst(".se-t")?.text()?.trim()?.toIntOrNull()
-                ?: Regex("(\\d+)").find(se.selectFirst(".se-q .title")?.text().orEmpty())
-                    ?.value?.toIntOrNull()
-                ?: (idx + 1)
+        var idx = 0
+        for (se in doc.select("#seasons .se-c")) {
+            idx++
+            val seTitle: String = se.selectFirst(".se-q .title")?.text().orEmpty()
+            val seasonNo: Int = se.selectFirst(".se-t")?.text()?.trim()?.toIntOrNull()
+                ?: Regex("(\\d+)").find(seTitle)?.value?.toIntOrNull()
+                ?: idx
             var counter = 0
-            se.select("ul.episodios li").forEach { li ->
-                val a = li.selectFirst(".episodiotitle a[href]") ?: li.selectFirst("a[href]")
-                    ?: return@forEach
+            for (li in se.select("ul.episodios li")) {
+                val a: Element = li.selectFirst(".episodiotitle a[href]")
+                    ?: li.selectFirst("a[href]")
+                    ?: continue
                 counter++
                 val epUrl = fixUrl(a.attr("href"))
                 val byHref = Regex("(\\d+)-sezon-(\\d+)-bolum").find(epUrl)
@@ -297,34 +312,37 @@ class HDFilmizle : MainAPI() {
         val doc = app.get(url, headers = siteHeaders).document
         val isSeries = url.contains("/dizi/")
 
-        val rawTitle = doc.selectFirst("h1")?.text().orEmpty()
+        val rawTitle: String = doc.selectFirst("h1")?.text().orEmpty()
         val title = rawTitle.replace(Regex("(?i)\\s+(filmi\\s+|dizisi\\s+)?izle.*$"), "").trim()
         if (title.isBlank()) return null
 
-        val siteYear = Regex("\\((\\d{4})\\)").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
+        val siteYear: Int? = Regex("\\((\\d{4})\\)").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
             ?: doc.selectFirst("h1 a[href*=/yil/]")?.text()?.trim()?.toIntOrNull()
-        val sitePoster = doc.selectFirst("meta[property=og:image]")?.attr("content")
-        val sitePlot = doc.selectFirst(".wp-content p")?.text()?.trim()
+        val sitePoster: String? = doc.selectFirst("meta[property=og:image]")?.attr("content")
+        val sitePlot: String? = doc.selectFirst(".wp-content p")?.text()?.trim()
             ?: doc.selectFirst("meta[property=og:description]")?.attr("content")
-        val imdbId = doc.selectFirst("a[data-id^=tt]")?.attr("data-id")
+        val imdbId: String? = doc.selectFirst("a[data-id^=tt]")?.attr("data-id")
         val original = fieldValue(doc, "Orjinal Adı")
         val siteActors = fieldLinks(doc, "Oyuncular").map { ActorData(Actor(it)) }
 
         if (!isSeries) {
             val tmdbId = findTmdbId(false, imdbId, title, original, siteYear)
-            val d = tmdbId?.let { tmdbGet("/movie/$it", tmdbDetailExtra) }
+            val d: JSONObject? = if (tmdbId != null) tmdbGet("/movie/$tmdbId", tmdbDetailExtra) else null
             val tmdbActors = parseActors(d)
             val runtime = d?.optInt("runtime", 0)?.takeIf { it > 0 }
             val tmdbYear = d?.optString("release_date")?.take(4)?.toIntOrNull()
             val tmdbPlot = d?.optString("overview")?.takeIf { it.isNotBlank() && it != "null" }
             val trailer = trailerOf(d)
+            val tmdbPoster = tmdbImg(d?.optString("poster_path"), "w500")
+            val tmdbBack = tmdbImg(d?.optString("backdrop_path"), "w1280")
+            val genres = parseGenres(d)
 
             return newMovieLoadResponse(title, url, TvType.Movie, url) {
-                this.posterUrl = tmdbImg(d?.optString("poster_path"), "w500") ?: sitePoster
-                this.backgroundPosterUrl = tmdbImg(d?.optString("backdrop_path"), "w1280")
+                this.posterUrl = tmdbPoster ?: sitePoster
+                this.backgroundPosterUrl = tmdbBack
                 this.year = tmdbYear ?: siteYear
                 this.plot = tmdbPlot ?: sitePlot
-                this.tags = parseGenres(d)
+                this.tags = genres
                 this.duration = runtime
                 this.actors = if (tmdbActors.isNotEmpty()) tmdbActors else siteActors
                 if (trailer != null) addTrailer(trailer)
@@ -334,7 +352,7 @@ class HDFilmizle : MainAPI() {
         // ── Dizi: bölümler sitede olanlar, bilgiler TMDB'den ──
         val siteEpisodes = parseSiteEpisodes(doc)
         val tmdbId = findTmdbId(true, imdbId, title, original, siteYear)
-        val d = tmdbId?.let { tmdbGet("/tv/$it", tmdbDetailExtra) }
+        val d: JSONObject? = if (tmdbId != null) tmdbGet("/tv/$tmdbId", tmdbDetailExtra) else null
 
         val seasonInfo = mutableMapOf<Int, Map<Int, EpInfo>>()
         if (tmdbId != null) {
@@ -359,13 +377,16 @@ class HDFilmizle : MainAPI() {
         val tmdbYear = d?.optString("first_air_date")?.take(4)?.toIntOrNull()
         val tmdbPlot = d?.optString("overview")?.takeIf { it.isNotBlank() && it != "null" }
         val trailer = trailerOf(d)
+        val tmdbPoster = tmdbImg(d?.optString("poster_path"), "w500")
+        val tmdbBack = tmdbImg(d?.optString("backdrop_path"), "w1280")
+        val genres = parseGenres(d)
 
         return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
-            this.posterUrl = tmdbImg(d?.optString("poster_path"), "w500") ?: sitePoster
-            this.backgroundPosterUrl = tmdbImg(d?.optString("backdrop_path"), "w1280")
+            this.posterUrl = tmdbPoster ?: sitePoster
+            this.backgroundPosterUrl = tmdbBack
             this.year = tmdbYear ?: siteYear
             this.plot = tmdbPlot ?: sitePlot
-            this.tags = parseGenres(d)
+            this.tags = genres
             this.actors = if (tmdbActors.isNotEmpty()) tmdbActors else siteActors
             if (trailer != null) addTrailer(trailer)
         }
@@ -395,19 +416,19 @@ class HDFilmizle : MainAPI() {
         val doc = page.document
         val html = page.text
 
-        var nonce = doc.selectFirst("#playex")?.attr("data-nonce").orEmpty()
+        var nonce: String = doc.selectFirst("#playex")?.attr("data-nonce").orEmpty()
         if (nonce.isBlank()) {
             nonce = Regex("\"nonce\":\"([a-f0-9]+)\"").find(html)?.groupValues?.get(1).orEmpty()
         }
         if (nonce.isBlank()) nonce = fetchNonce()
 
-        val partKey = doc.selectFirst("#fimcnt")?.attr("data-part-key").orEmpty()
+        val partKey: String = doc.selectFirst("#fimcnt")?.attr("data-part-key").orEmpty()
         val sources = doc.select("a.options[data-post-id][data-player-name]")
             .map { it.attr("data-post-id") to it.attr("data-player-name") }
             .distinct()
             .toMutableList()
         if (sources.isEmpty()) {
-            val pid = doc.selectFirst("#fimcnt")?.attr("data-post-id").orEmpty()
+            val pid: String = doc.selectFirst("#fimcnt")?.attr("data-post-id").orEmpty()
             if (pid.isNotBlank()) sources.add(pid to "SetPlay")
         }
 
@@ -429,7 +450,7 @@ class HDFilmizle : MainAPI() {
                         "X-Requested-With" to "XMLHttpRequest"
                     )
                 ).text
-                val embed = JSONObject(resp).optJSONObject("data")?.optString("url").orEmpty()
+                val embed: String = JSONObject(resp).optJSONObject("data")?.optString("url").orEmpty()
                 if (embed.isBlank()) continue
                 if (resolveEmbed(embed, subtitleCallback, callback)) found = true
             } catch (e: Exception) {
@@ -460,9 +481,10 @@ class HDFilmizle : MainAPI() {
                 ?: return false
             fastUrl = decoded
             val setOrigin = Regex("^(https?://[^/]+)").find(embedUrl)?.groupValues?.get(1)
+                ?: "https://setplay.sbs"
             fastHtml = app.get(
                 fastUrl,
-                headers = mapOf("User-Agent" to ua, "Referer" to "${setOrigin ?: "https://setplay.sbs"}/")
+                headers = mapOf("User-Agent" to ua, "Referer" to "$setOrigin/")
             ).text
         }
 
