@@ -849,7 +849,7 @@ class ZipFilmizle : MainAPI() {
         referer: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val refs = listOf(referer, originOf(url), "$mainUrl/").distinct()
+        val refs = listOf("https://myplayersvideo.xyz/", referer, "$mainUrl/").distinct()
         val hdr = mapOf("User-Agent" to UA_FLOW)
         var goodRef = refs.first()
         var isHls = false
@@ -982,6 +982,28 @@ class ZipFilmizle : MainAPI() {
 
         val text = expand(res.text)
         val embedReferer = originOf(url)
+
+        // JW Player: var setup = {"sources":[{"file":"https://...workers.dev/<id>/hd","type":"mp4","label":"720p"}, ...]}
+        // Adreslerde uzantı olmadığı için mediaRegex bunları yakalayamıyordu.
+        val jwSources = Regex("""\{\s*"file"\s*:\s*"(https?:[^"]+)"\s*,\s*"type"\s*:\s*"[^"]*"\s*,\s*"label"\s*:\s*"([^"]*)"""")
+            .findAll(res.text.replace("\\/", "/")).toList()
+        if (jwSources.isNotEmpty()) {
+            val jwRef = originOf(url) // https://myplayersvideo.xyz/ (workers.dev bunu referer olarak bekliyor)
+            log("jw sources=${jwSources.size} referer=$jwRef")
+            jwSources.forEach { m ->
+                val file = m.groupValues[1]
+                val lbl = m.groupValues[2]
+                val q = Regex("""\d+""").find(lbl)?.value?.toIntOrNull() ?: Qualities.Unknown.value
+                callback(
+                    newExtractorLink("FASTM", "FASTM $lbl", file, ExtractorLinkType.VIDEO) {
+                        this.referer = jwRef
+                        this.headers = mapOf("User-Agent" to UA_FLOW)
+                        this.quality = q
+                    }
+                )
+            }
+            return true
+        }
 
         val medias = mediaRegex.findAll(text).map { it.value }.distinct()
             .sortedByDescending { if (it.contains("master", true)) 1 else 0 }
