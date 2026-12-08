@@ -247,7 +247,7 @@ class ZipFilmizle : MainAPI() {
             "matrudas" in u || "vidmoly" in u -> "Vidmoly"
             "drewimplemnt" in u || "hexload" in u || "/bronze/" in u -> "Bronz"
             "loadvid" in u -> "LoadVid"
-            "97bf1" in u -> "FASTM"
+            "97bf1" in u || "isthefull" in u -> "FASTM"
             else -> runCatching { URI(url).host.removePrefix("www.") }.getOrDefault("ZipFilmizle")
         }
     }
@@ -578,6 +578,7 @@ class ZipFilmizle : MainAPI() {
                         ?.takeIf { it.isNotBlank() }?.let { cands.add(it) }
                 }
                 mediaRegex.findAll(txt).forEach { cands.add(it.value) }
+                Regex("""https?://[^\s"'<>\\]*isthefull\.workers\.dev/[^\s"'<>\\]+""").findAll(txt).forEach { cands.add(it.value) }
                 // Öncelik: imzalı (md5/expires) -> /hls/ -> imzasız (master.txt)
                 val ordered = cands.sortedBy { u ->
                     when {
@@ -840,6 +841,53 @@ class ZipFilmizle : MainAPI() {
         }
     }
 
+    // FASTM: https://name.isthefull.workers.dev/<id>/hd  (uzantısız; m3u8 de olabilir, doğrudan mp4 de)
+    // Küçük bir Range isteğiyle türü anlaşılır: "#EXTM3U" varsa HLS, yoksa doğrudan video verilir.
+    private suspend fun fastm(
+        name: String,
+        url: String,
+        referer: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val refs = listOf(referer, originOf(url), "$mainUrl/").distinct()
+        val hdr = mapOf("User-Agent" to UA_FLOW)
+        var goodRef = refs.first()
+        var isHls = false
+        var reachable = false
+        probe@ for (r in refs) {
+            val res = try {
+                app.get(url, referer = r, headers = hdr + mapOf("Range" to "bytes=0-1023"), timeout = 10L)
+            } catch (e: Exception) {
+                dbg("fastm probe hata ref=$r: ${e.message}")
+                continue
+            }
+            val head = res.text.take(300)
+            dbg("fastm probe ref=$r kod=${res.code} hls=${head.contains("#EXTM3U")}")
+            if (head.contains("#EXTM3U")) {
+                goodRef = r; isHls = true; reachable = true
+                break@probe
+            }
+            if (res.code in 200..206 && !head.trimStart().startsWith("<")) {
+                goodRef = r; reachable = true
+                break@probe
+            }
+        }
+        log("fastm $url hls=$isHls reachable=$reachable")
+        return if (isHls) {
+            emitM3u8(name, url, goodRef, callback, hdr)
+        } else {
+            // Doğrulanamasa bile link verilir; oynatıcı referer/UA ile kendisi dener
+            callback(
+                newExtractorLink(name, name, url, ExtractorLinkType.VIDEO) {
+                    this.referer = goodRef
+                    this.headers = hdr
+                    this.quality = Qualities.P1080.value
+                }
+            )
+            true
+        }
+    }
+
     private suspend fun handleEmbed(
         url: String,
         label: String,
@@ -854,6 +902,10 @@ class ZipFilmizle : MainAPI() {
 
         if (lower.contains("loadvid") && lower.contains("/videos/play/")) {
             return loadvid(url, referer, subtitleCallback, callback)
+        }
+
+        if (lower.contains("isthefull.workers.dev")) {
+            return fastm("FASTM", url, referer, callback)
         }
 
         if (mediaRegex.containsMatchIn(lower) && !lower.contains("/bronze/")) {
