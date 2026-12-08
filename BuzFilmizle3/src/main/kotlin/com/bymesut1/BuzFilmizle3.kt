@@ -15,6 +15,8 @@ private const val DEBUG = true
 // true yaparsan hiç kaynak bulunamayınca listede "🐞" hata satırları görünür.
 private const val SHOW_DEBUG_LINKS = true
 private const val TAG = "BuzFilmizle3"
+// FASTM (name.isdomus.workers.dev/<id>/hd) bu referer'ı bekliyor
+private const val FASTM_REFERER = "https://myplayersvideo.xyz/"
 
 class BuzFilmizle3 : MainAPI() {
     override var mainUrl = "https://www.buzfilmizle3.com"
@@ -595,6 +597,84 @@ class BuzFilmizle3 : MainAPI() {
         return null
     }
 
+    // ---------------------------------------------------------------- FASTM (myplayersvideo / isdomus.workers.dev)
+    // Sayfadaki "file" / "type" / "label" listesi doğrudan okunur; her kalite ayrı "FASTM 720p" linki olur.
+    // Referer HER ZAMAN https://myplayersvideo.xyz/ (hd linki bunu bekliyor).
+    private val fastmFileRx = Regex("""["']?file["']?\s*:\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val fastmLabelRx = Regex("""["']?label["']?\s*:\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)
+    private val fastmTypeRx = Regex("""["']?type["']?\s*:\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)
+    private val fastmBlockRx = Regex("""\{[^{}]*\}""")
+
+    private suspend fun fastm(
+        url: String,
+        label: String,
+        type: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val l = label.trim()
+        val q = Regex("""(\d{3,4})""").find(l)?.groupValues?.get(1)?.toIntOrNull()
+        val shown = when {
+            l.isBlank() -> "FASTM"
+            q != null && !l.contains("p", true) -> "FASTM ${q}p"
+            else -> "FASTM $l"
+        }
+        val isHls = url.contains(".m3u8", true) || type.contains("mpegurl", true) || type.equals("hls", true)
+        val headers = mapOf("User-Agent" to UA_FLOW)
+        log("fastm: $shown -> $url (referer=$FASTM_REFERER hls=$isHls)")
+        callback(
+            newExtractorLink(
+                "FASTM", shown, url,
+                if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+            ) {
+                this.referer = FASTM_REFERER
+                this.headers = headers
+                this.quality = q ?: Qualities.Unknown.value
+            }
+        )
+        return true
+    }
+
+    // Sayfa metnindeki {file:"...", type:"...", label:"720p"} listesini okur
+    private suspend fun fastmFromText(
+        text: String,
+        pageUrl: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        data class Src(val url: String, val label: String, val type: String)
+        val found = LinkedHashMap<String, Src>()
+
+        fastmBlockRx.findAll(text).forEach { m ->
+            val b = m.value
+            if (!b.contains("file", true)) return@forEach
+            if (b.contains("kind", true) || b.contains("srclang", true)) return@forEach
+            val raw = fastmFileRx.find(b)?.groupValues?.get(1)?.trim() ?: return@forEach
+            if (raw.contains(".vtt", true) || raw.contains(".srt", true)) return@forEach
+            val full = runCatching { URI(pageUrl).resolve(raw).toString() }.getOrDefault(raw)
+            if (!full.startsWith("http")) return@forEach
+            val label = fastmLabelRx.find(b)?.groupValues?.get(1).orEmpty()
+            val type = fastmTypeRx.find(b)?.groupValues?.get(1).orEmpty()
+            found.putIfAbsent(full, Src(full, label, type))
+        }
+
+        // Liste yoksa, sayfada çıplak isdomus linki var mı bak
+        if (found.isEmpty()) {
+            Regex("""https?://[A-Za-z0-9.-]*isdomus\.workers\.dev/[^\s"'<>\\]+""").findAll(text).forEach {
+                found.putIfAbsent(it.value, Src(it.value, "", ""))
+            }
+        }
+        if (found.isEmpty()) return false
+
+        log("fastm liste: ${found.values.joinToString(" | ") { "${it.label}=${it.url}" }}")
+        val sorted = found.values.sortedByDescending {
+            Regex("""(\d{3,4})""").find(it.label)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        }
+        var ok = false
+        for (s in sorted) {
+            if (fastm(s.url, s.label, s.type, callback)) ok = true
+        }
+        return ok
+    }
+
     // BRONZ kaynağı: myplayersvideo.xyz/bronze/index.php?id=https://hexload.com/<id>
     // Hexload sayfasından / indirme isteğinden gerçek video adresi alınmaya çalışılır.
     private suspend fun hexload(
@@ -756,6 +836,12 @@ class BuzFilmizle3 : MainAPI() {
         val lower = url.lowercase()
         log("handleEmbed[$depth] $name -> $url (referer=$referer)")
 
+        // FASTM doğrudan link: name.isdomus.workers.dev/<id>/hd  (referer: myplayersvideo.xyz)
+        if (lower.contains("isdomus.workers.dev")) {
+            val q = if (lower.trimEnd('/').endsWith("/hd")) "HD" else ""
+            return fastm(url, q, "", callback)
+        }
+
         if (mediaRegex.containsMatchIn(lower)) {
             return emitMedia(name, url, referer, callback)
         }
@@ -837,6 +923,11 @@ class BuzFilmizle3 : MainAPI() {
 
         val text = expand(res.text)
         val embedReferer = originOf(url)
+
+        // FASTM sayfası: "file"/"type"/"label" listesini doğrudan oku (720p, 480p, 360p ...)
+        if (name.equals("FASTM", true) || text.contains("isdomus.workers.dev", true)) {
+            if (fastmFromText(text, url, callback)) return true
+        }
 
         val medias = mediaRegex.findAll(text).map { it.value }.distinct()
             .sortedByDescending { if (it.contains("master", true)) 1 else 0 }
