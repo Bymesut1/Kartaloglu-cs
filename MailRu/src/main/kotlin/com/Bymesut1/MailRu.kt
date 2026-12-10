@@ -337,6 +337,34 @@ class MailRu : MainAPI() {
     private fun heightOf(key: String?): Int =
         Regex("(\\d{3,4})").find(key ?: "")?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
+    // ---------------- Sunucu sağlık kontrolü / yedek CDN ----------------
+
+    private val reCdnHost = Regex("cdn\\d+\\.my\\.mail\\.ru")
+    private val cdnPool   = (1..60).map { "cdn$it.my.mail.ru" }
+
+    // Bağlantı gerçekten yanıt veriyor mu? Sadece 2 bayt ister, kısa zaman aşımı.
+    private suspend fun isAlive(url: String, headers: Map<String, String>): Boolean = try {
+        val r  = app.get(url, headers = headers + mapOf("Range" to "bytes=0-1"), timeout = 7L)
+        val ok = r.code == 200 || r.code == 206
+        try { r.okhttpResponse.close() } catch (_: Exception) {}
+        ok
+    } catch (e: Exception) {
+        false
+    }
+
+    // Asıl cdn sunucusu ölü ise (ör. cdn31 -> ERR_TIMED_OUT) aynı imzalı adresi başka cdn'de dene.
+    // Dönen değer: (eski host, çalışan host)
+    private suspend fun findAltHost(url: String, headers: Map<String, String>): Pair<String, String>? {
+        val cur = reCdnHost.find(url)?.value ?: return null
+        val alts = cdnPool.filter { it != cur }
+        for (group in alts.chunked(15)) {
+            val hit = group.amap { h -> if (isAlive(url.replace(cur, h), headers)) h else null }
+                .firstOrNull { it != null }
+            if (hit != null) return cur to hit
+        }
+        return null
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -356,9 +384,14 @@ class MailRu : MainAPI() {
 
         // 1) listeden gelen kimlikle meta (önce masaüstü, sonra mobil alan adı)
         var mr: MetaResult? = null
+        var metaUsed: String? = null
         if (id.isNotBlank()) {
-            mr = fromMeta("$mainUrl/+/video/meta/$id", pageUrl)
-                ?: fromMeta("$mobileUrl/+/video/meta/$id", pageUrl)
+            metaUsed = "$mainUrl/+/video/meta/$id"
+            mr = fromMeta(metaUsed, pageUrl)
+            if (mr == null) {
+                metaUsed = "$mobileUrl/+/video/meta/$id"
+                mr = fromMeta(metaUsed, pageUrl)
+            }
         }
 
         // 2) yedek: video sayfasından meta adresi / doğrudan <video src>
@@ -376,7 +409,10 @@ class MailRu : MainAPI() {
                 }
             }
             val metaUrl = findMetaUrl(html)
-            if (metaUrl != null) mr = fromMeta(metaUrl, pageUrl)
+            if (metaUrl != null) {
+                metaUsed = metaUrl
+                mr = fromMeta(metaUrl, pageUrl)
+            }
 
             if (mr == null) {
                 val v = Regex("<video[^>]+\\ssrc=\"((?:https?:)?//[^\"]+)\"", RegexOption.IGNORE_CASE)
@@ -393,34 +429,68 @@ class MailRu : MainAPI() {
             }
         }
 
-        val meta   = mr.meta
-        val cookie = mr.cookie
+        var cookie = mr.cookie
 
-        var any = false
-        (meta.videos ?: emptyList())
+        fun linksOf(m: MailMeta) = (m.videos ?: emptyList())
             .mapNotNull { v ->
                 val raw = v.url?.replace("\\/", "/") ?: return@mapNotNull null
                 val u   = if (raw.startsWith("//")) "https:$raw" else raw
                 if (!u.startsWith("http")) null else Triple(u, v.key.orEmpty(), heightOf(v.key))
             }
             .sortedByDescending { it.third }
-            .forEach { (u, _, h) ->
-                val hdrs = videoHeaders.toMutableMap()
-                if (!cookie.isNullOrBlank() && !u.contains("video_key=")) hdrs["Cookie"] = "video_key=$cookie"
-                callback.invoke(
-                    newExtractorLink(
-                        source = name,
-                        name   = if (cookie.isNullOrBlank()) "$name (çerez yok)" else name,
-                        url    = u,
-                        type   = ExtractorLinkType.VIDEO
-                    ) {
-                        this.referer = "$mainUrl/"
-                        this.quality = if (h > 0) h else Qualities.Unknown.value
-                        this.headers = hdrs
-                    }
-                )
-                any = true
+
+        fun hdrsFor(u: String, c: String?): Map<String, String> {
+            val h = videoHeaders.toMutableMap()
+            if (!c.isNullOrBlank() && !u.contains("video_key=")) h["Cookie"] = "video_key=$c"
+            return h
+        }
+
+        var links = linksOf(mr.meta)
+        if (links.isEmpty()) return false
+
+        // 3) Sunucu kontrolü: bazı filmler yanıt vermeyen bir cdn'e düşüyor (log: cdn31 -> net::ERR_TIMED_OUT).
+        val top = links.first().first
+        if (!isAlive(top, hdrsFor(top, cookie))) {
+            var fixed = false
+
+            // a) meta'yı tazele: farklı cdn verebilir
+            val again = metaUsed?.let { fromMeta(it, pageUrl) }
+            if (again != null) {
+                val l2 = linksOf(again.meta)
+                val t2 = l2.firstOrNull()?.first
+                if (t2 != null && reCdnHost.find(t2)?.value != reCdnHost.find(top)?.value &&
+                    isAlive(t2, hdrsFor(t2, again.cookie))
+                ) {
+                    links  = l2
+                    cookie = again.cookie
+                    fixed  = true
+                }
             }
+
+            // b) aynı adresi diğer cdn sunucularında dene
+            if (!fixed) {
+                findAltHost(top, hdrsFor(top, cookie))?.let { (old, new) ->
+                    links = links.map { it.copy(first = it.first.replace(old, new)) }
+                }
+            }
+        }
+
+        var any = false
+        links.forEach { (u, _, h) ->
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name   = if (cookie.isNullOrBlank()) "$name (çerez yok)" else name,
+                    url    = u,
+                    type   = ExtractorLinkType.VIDEO
+                ) {
+                    this.referer = "$mainUrl/"
+                    this.quality = if (h > 0) h else Qualities.Unknown.value
+                    this.headers = hdrsFor(u, cookie)
+                }
+            )
+            any = true
+        }
         return any
     }
 }
