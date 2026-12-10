@@ -438,7 +438,7 @@ class MailRu : MainAPI() {
         }
 
     // Yanıt vermeyen CDN yerine denenecek sunucular
-    private val spareCdns = listOf("cdn41")
+    private val spareCdns = listOf("cdn61", "cdn41")
     private val reCdn = Regex("://cdn\\d+\\.my\\.mail\\.ru")
 
     private suspend fun reachable(link: PlayLink): PlayLink? {
