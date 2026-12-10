@@ -287,7 +287,7 @@ class MailRu : MainAPI() {
     data class MailVideo(val url: String? = null, val key: String? = null)
     data class MailMeta(val videos: List<MailVideo>? = null)
 
-    private data class MetaResult(val meta: MailMeta, val cookie: String?, val url: String)
+    private data class MetaResult(val meta: MailMeta, val cookie: String?)
 
     private suspend fun fromMeta(url: String, pageUrl: String): MetaResult? {
         val res = try {
@@ -310,7 +310,7 @@ class MailRu : MainAPI() {
         val cookie = res.cookies["video_key"]
             ?: res.headers.values("set-cookie")
                 .firstNotNullOfOrNull { Regex("video_key=([^;,\\s]+)").find(it)?.groupValues?.get(1) }
-        return MetaResult(meta, cookie, url)
+        return MetaResult(meta, cookie)
     }
 
     private fun findMetaUrl(html: String): String? {
@@ -393,66 +393,34 @@ class MailRu : MainAPI() {
             }
         }
 
-        // 3) yalnızca yanıt veren sunucuyu ver; hiçbiri yanıt vermezse meta'yı yeniden iste
-        var current: MetaResult = mr
-        var links = videosOf(current, videoHeaders)
-        var working = links.amap { reachable(it) }.filterNotNull()
-        var tries = 0
-        while (working.isEmpty() && tries < 2) {
-            tries++
-            current = fromMeta(current.url, pageUrl) ?: break
-            links = videosOf(current, videoHeaders)
-            working = links.amap { reachable(it) }.filterNotNull()
-        }
+        val meta   = mr.meta
+        val cookie = mr.cookie
 
-        val result = working.ifEmpty { links }.sortedByDescending { it.height }
-        val label = if (current.cookie.isNullOrBlank()) "$name (çerez yok)" else name
-        for (v in result) {
-            callback.invoke(
-                newExtractorLink(
-                    source = name,
-                    name   = label,
-                    url    = v.url,
-                    type   = ExtractorLinkType.VIDEO
-                ) {
-                    this.referer = "$mainUrl/"
-                    this.quality = if (v.height > 0) v.height else Qualities.Unknown.value
-                    this.headers = v.headers
-                }
-            )
-        }
-        return result.isNotEmpty()
-    }
-
-    private data class PlayLink(val url: String, val height: Int, val headers: Map<String, String>)
-
-    private fun videosOf(mr: MetaResult, base: Map<String, String>): List<PlayLink> =
-        (mr.meta.videos ?: emptyList()).mapNotNull { v ->
-            val raw = v.url?.replace("\\/", "/") ?: return@mapNotNull null
-            val u   = if (raw.startsWith("//")) "https:$raw" else raw
-            if (!u.startsWith("http")) return@mapNotNull null
-            val hdrs = base.toMutableMap()
-            val cookie = mr.cookie
-            if (!cookie.isNullOrBlank() && !u.contains("video_key=")) hdrs["Cookie"] = "video_key=$cookie"
-            PlayLink(u, heightOf(v.key), hdrs)
-        }
-
-    // Yanıt vermeyen CDN yerine denenecek sunucular
-    private val spareCdns = listOf("cdn61", "cdn41")
-    private val reCdn = Regex("://cdn\\d+\\.my\\.mail\\.ru")
-
-    private suspend fun reachable(link: PlayLink): PlayLink? {
-        val candidates = (listOf(link.url) +
-                spareCdns.map { reCdn.replace(link.url, "://$it.my.mail.ru") }).distinct()
-        for (u in candidates) {
-            val ok = try {
-                val code = app.get(u, headers = link.headers + ("Range" to "bytes=0-1"), timeout = 8L).code
-                code == 200 || code == 206
-            } catch (e: Exception) {
-                false
+        var any = false
+        (meta.videos ?: emptyList())
+            .mapNotNull { v ->
+                val raw = v.url?.replace("\\/", "/") ?: return@mapNotNull null
+                val u   = if (raw.startsWith("//")) "https:$raw" else raw
+                if (!u.startsWith("http")) null else Triple(u, v.key.orEmpty(), heightOf(v.key))
             }
-            if (ok) return link.copy(url = u)
-        }
-        return null
+            .sortedByDescending { it.third }
+            .forEach { (u, _, h) ->
+                val hdrs = videoHeaders.toMutableMap()
+                if (!cookie.isNullOrBlank() && !u.contains("video_key=")) hdrs["Cookie"] = "video_key=$cookie"
+                callback.invoke(
+                    newExtractorLink(
+                        source = name,
+                        name   = if (cookie.isNullOrBlank()) "$name (çerez yok)" else name,
+                        url    = u,
+                        type   = ExtractorLinkType.VIDEO
+                    ) {
+                        this.referer = "$mainUrl/"
+                        this.quality = if (h > 0) h else Qualities.Unknown.value
+                        this.headers = hdrs
+                    }
+                )
+                any = true
+            }
+        return any
     }
 }
