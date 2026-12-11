@@ -257,7 +257,7 @@ class SezonlukDizi : MainAPI() {
         try {
             val r = app.post(url, data = form, headers = ajaxHdr(referer), cookies = sessionCookies, timeout = t)
             if (isChallenge(r.code, r.text)) throw Exception("cf")
-            if (r.cookies.isNotEmpty()) sessionCookies = sessionCookies + r.cookies
+            if (r.cookies.isNotEmpty()) sessionCookies = r.cookies + sessionCookies
             r
         } catch (e: Exception) {
             app.post(url, data = form, headers = ajaxHdr(referer), interceptor = cf, timeout = t)
@@ -1668,7 +1668,7 @@ class SezonlukDizi : MainAPI() {
                     pageLog.add("kod=${res.code}")
                     continue
                 }
-                if (res.cookies.isNotEmpty()) sessionCookies = sessionCookies + res.cookies
+                if (res.cookies.isNotEmpty()) sessionCookies = res.cookies + sessionCookies
                 val doc = res.document
                 val bid = doc.selectFirst("#dilsec")?.attr("data-id").orEmpty()
                 val activeDil = doc.selectFirst("#dilsec .item.active")?.attr("data-dil")
