@@ -2066,12 +2066,97 @@ class SezonlukDizi : MainAPI() {
 
         }
 
-        // Üç ek kaynak (Dzen, Filemoon, Vidmoly) AYNI ANDA çalışır: biri yavaşsa ötekileri geciktirmez
-        listOf(0, 1, 2).amap { k ->
+        suspend fun extraOkru() {
+        // 5) Okru (ok.ru): Dzen / Filemoon / Vidmoly ile AYNI ANDA çalışır. Ağır yedek yollar (WebView, kapı çözme) kullanılmaz;
+        //    sadece CloudStream'in hazır çözücüsü + hafif kendi çözücümüz denenir, böylece diğer kaynakları geciktirmez.
+        //    Her hata burada yakalanır: Okru çökse bile diğer kaynaklar etkilenmez.
+        listOf("0", "1").amap { dil ->
+            try {
+                val cand = queues[dil]?.firstOrNull {
+                    it.second.contains("okru", true) || it.second.contains("ok.ru", true)
+                }
+                if (cand != null) {
+                    val f = fetchEmbed(cand.first, refs[dil] ?: data).first
+                    if (!f.isNullOrBlank() && !f.contains("reCAPTCHA", true) && seen.add(f)) {
+                        val u = abs(f)
+                        val tmp = ArrayList<ExtractorLink>()
+                        // (a) hazır çözücü
+                        try {
+                            loadExtractor(u, "$mainUrl/", subtitleCallback) { l -> synchronized(tmp) { tmp.add(l) } }
+                        } catch (e: Exception) {
+                        }
+                        // (b) hazır çözücü bir şey vermezse: gömülü sayfadan HLS / MP4 adreslerini kendimiz bul
+                        if (tmp.isEmpty()) {
+                            try {
+                                val html = app.get(u, headers = mapOf("User-Agent" to ua), referer = "$mainUrl/", timeout = 8L).text
+                                    .replace("&quot;", "\"").replace("&amp;", "&")
+                                    .replace(Regex("""\\+u0026"""), "&").replace(Regex("""\\+/"""), "/")
+                                val okHdr = mapOf("User-Agent" to ua, "Referer" to "https://ok.ru/")
+                                val hls = Regex("""hlsManifestUrl\\*":\\*"([^"\\]+)""").find(html)?.groupValues?.get(1)
+                                if (!hls.isNullOrBlank()) {
+                                    tmp.add(
+                                        newExtractorLink("Okru", "Okru HLS", hls, ExtractorLinkType.M3U8) {
+                                            this.referer = "https://ok.ru/"
+                                            this.quality = Qualities.P720.value
+                                            this.headers = okHdr
+                                        }
+                                    )
+                                } else {
+                                    Regex("""name\\*":\\*"(\w+)\\*",\\*"url\\*":\\*"([^"\\]+)""").findAll(html).forEach { mm ->
+                                        val q = when (mm.groupValues[1].lowercase()) {
+                                            "full" -> 1080
+                                            "hd" -> 720
+                                            "sd" -> 480
+                                            "low" -> 360
+                                            "lowest" -> 240
+                                            else -> 144
+                                        }
+                                        tmp.add(
+                                            newExtractorLink("Okru", "Okru ${q}p", mm.groupValues[2], ExtractorLinkType.VIDEO) {
+                                                this.referer = "https://ok.ru/"
+                                                this.quality = q
+                                                this.headers = okHdr
+                                            }
+                                        )
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                d("okru sayfa hata ${e.javaClass.simpleName}: ${e.message}")
+                            }
+                        }
+                        d("okru ekstra dil=$dil ${short(f, 40)} -> ${tmp.size} bağlantı")
+                        if (tmp.isNotEmpty()) {
+                            val pick = tmp.firstOrNull { it.type == ExtractorLinkType.M3U8 }
+                                ?: tmp.maxByOrNull { it.quality }
+                                ?: tmp.first()
+                            val res = tmp.mapNotNull { Regex("""(\d{3,4})p""").find(it.name)?.groupValues?.get(1)?.toIntOrNull() }
+                                .maxOrNull()
+                            callback(
+                                newExtractorLink(pick.source, "Türkçe ${dilName(dil)} - Okru" + (res?.let { " (${it}p)" } ?: ""), pick.url, pick.type) {
+                                    this.referer = pick.referer
+                                    this.quality = Qualities.P720.value
+                                    this.headers = pick.headers
+                                }
+                            )
+                            any = true
+                            got.add(dil)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                d("okru istisna ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
+
+        }
+
+        // Dört ek kaynak (Dzen, Filemoon, Vidmoly, Okru) AYNI ANDA çalışır: biri yavaşsa ötekileri geciktirmez
+        listOf(0, 1, 2, 3).amap { k ->
             when (k) {
                 0 -> extraDzen()
                 1 -> extraFilemoon()
-                else -> extraVidmoly()
+                2 -> extraVidmoly()
+                else -> extraOkru()
             }
         }
 
@@ -2086,7 +2171,7 @@ class SezonlukDizi : MainAPI() {
                 "dublaj: " + srcLog.filter { it.contains("0:") && !it.contains("1:") }.joinToString(" ; "),
                 "altyazı: " + srcLog.filter { it.contains("1:") }.joinToString(" ; "),
                 "byse: " + dbg.filter { it.startsWith("byse") }.takeLast(4).joinToString(" / "),
-                "kapı: " + dbg.filter { it.startsWith("captcha") || it.startsWith("vidmoly") }.takeLast(10).joinToString(" / ")
+                "kapı: " + dbg.filter { it.startsWith("captcha") || it.startsWith("vidmoly") || it.startsWith("okru") }.takeLast(10).joinToString(" / ")
             )
             for ((i, line) in lines.withIndex()) {
                 callback(
@@ -2124,7 +2209,7 @@ class SezonlukDizi : MainAPI() {
             if (debug) throw ErrorLoadingException("Kaynak yok: " + dbgText())
             throw ErrorLoadingException(
                 "Kaynak yok: " + pageLog.joinToString(" | ").take(120) + " || " + srcLog.joinToString(" ; ").take(300) +
-                    " || " + dbg.filter { it.startsWith("dzen") || it.startsWith("pixel") || it.startsWith("byse") || it.startsWith("bağlantı") }.joinToString(" / ").take(900)
+                    " || " + dbg.filter { it.startsWith("dzen") || it.startsWith("pixel") || it.startsWith("byse") || it.startsWith("bağlantı") || it.startsWith("okru") }.joinToString(" / ").take(900)
             )
         }
         return any
