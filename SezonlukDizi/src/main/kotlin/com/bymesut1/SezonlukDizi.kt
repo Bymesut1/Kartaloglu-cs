@@ -1041,24 +1041,34 @@ class SezonlukDizi : MainAPI() {
         // Alan adı sık değişir: önce gelen adres, olmazsa aynı kimlikle diğer alan adları denenir
         val hosts = (listOf(host0) + listOf("vidmoly.biz", "vidmoly.to", "vidmoly.me", "vidmoly.net")).distinct()
 
-        for (host in hosts) {
-            val url = when {
-                host == host0 -> embed
-                id != null -> "https://$host/embed-$id.html"
-                else -> continue
+        // Alan adlarının hepsi AYNI ANDA yoklanır (eskiden sırayla, her biri 8 sn zaman aşımı: en kötü ~32 sn)
+        val targets = hosts.mapNotNull { h ->
+            when {
+                h == host0 -> Pair(h, embed)
+                id != null -> Pair(h, "https://$h/embed-$id.html")
+                else -> null
             }
-            val origin = "https://$host"
-            val html = try {
+        }
+        val fetchedHtml = targets.amap { t ->
+            val txt: String? = try {
                 app.get(
-                    url,
+                    t.second,
                     referer = "$mainUrl/",
                     headers = mapOf("User-Agent" to ua, "Sec-Fetch-Dest" to "iframe"),
                     timeout = 8L
                 ).text
             } catch (e: Exception) {
-                d("vidmoly $host hata: ${e.javaClass.simpleName}")
-                continue
+                d("vidmoly ${t.first} hata: ${e.javaClass.simpleName}")
+                null
             }
+            Pair(t.first, txt)
+        }.toMap()
+
+        for (host in hosts) {
+            val origin = "https://$host"
+            val html0 = fetchedHtml[host]
+            if (html0 == null) continue
+            val html: String = html0
             val clean = html.replace("\\/", "/")
             val m3u8 = Regex("""file\s*:\s*["']([^"']+\.m3u8[^"']*)["']""").find(clean)?.groupValues?.get(1)
                 ?: Regex("""["'](https?://[^"'\s<>]+\.m3u8[^"'\s<>]*)["']""").find(clean)?.groupValues?.get(1)
@@ -1476,9 +1486,9 @@ class SezonlukDizi : MainAPI() {
 
         fun dilName(x: String) = if (x == "0") "Dublaj" else "Altyazı"
         var any = false
-        val seen = HashSet<String>()
+        val seen: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet<String>())
         val captchaSeen = HashSet<String>()
-        val got = HashSet<String>()            // kaynağı bulunan diller: "0" = dublaj, "1" = altyazı
+        val got: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet<String>())            // kaynağı bulunan diller: "0" = dublaj, "1" = altyazı
         val retryQ = ArrayList<Triple<String, String, String>>()   // captcha / boş dönenler: (dil, id, referer)
         val emitted = HashSet<String>()        // bağlantısı listeye verilen diller (dil başına tek bağlantı)
         val okCnt = HashMap<String, Int>()     // dil başına çalışan kaynak sayısı
@@ -1595,7 +1605,7 @@ class SezonlukDizi : MainAPI() {
         var gateSolvedOk = false
         var gateSolvedRun = false              // bu bölümde kapı çözme denendi mi
         var gateDead = false                   // kapı çözme denendi ama kaynak hâlâ kapıda kalıyor
-        val dzenOkDil = HashSet<String>()      // Dzen'in zaten açıldığı diller
+        val dzenOkDil: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet<String>())      // Dzen'in zaten açıldığı diller
         suspend fun tryId(dil: String, id: String, ref: String, tagPrefix: String, nm: String = "", idx: Int = -1) {
             if (nm.contains("dzen", true)) dzenIds.add(id)
             var fe = fetchEmbed(id, ref)
@@ -1886,6 +1896,28 @@ class SezonlukDizi : MainAPI() {
             gateFailUntil = 0L
         }
 
+        // Kapıyı bir kez, tek şeritte çözer; diğer şerit bitmesini bekler
+        val gateBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+        suspend fun ensureGate(ref: String, url: String?) {
+            if (gateBusy.compareAndSet(false, true)) {
+                try {
+                    if (!gateSolvedRun) {
+                        solveGate(ref, url)
+                        gateSolvedRun = true
+                    }
+                } finally {
+                    gateBusy.set(false)
+                }
+            } else {
+                var w = 0
+                while (gateBusy.get() && w < 15_000) {
+                    try { Thread.sleep(200) } catch (e: Exception) { }
+                    w += 200
+                }
+            }
+        }
+
+        suspend fun extraDzen() {
         // 3c) Dzen HER ZAMAN eklenir: başka kaynak (Filemoon / Vidmoly ...) açılmış olsa bile Dzen kaynağı varsa
         //     ek bağlantı olarak verilir. Dzen kapıya (Turnstile) takılıyorsa kapı bu bölümde bir kez çözülür (~12 sn).
         for (dil in listOf("0", "1")) {
@@ -1895,10 +1927,7 @@ class SezonlukDizi : MainAPI() {
             var f = fetchEmbed(cand.first, ref).first
             if (f != null && f.contains("reCAPTCHA", true)) {
                 val gateUrl: String = f
-                if (!gateSolvedRun) {
-                    solveGate(ref, dzenGateUrl ?: gateUrl)
-                    gateSolvedRun = true
-                }
+                ensureGate(ref, dzenGateUrl ?: gateUrl)
                 f = fetchEmbed(cand.first, ref).first
                 if (f != null && !f.contains("reCAPTCHA", true)) {
                     gateCookies = sessionCookies
@@ -1931,6 +1960,9 @@ class SezonlukDizi : MainAPI() {
             }
         }
 
+        }
+
+        suspend fun extraFilemoon() {
         // 3b) Filemoon (Byse): başka kaynak (Dzen vb.) önce açıldığı için hiç denenmediyse ek bağlantı olarak eklenir.
         //     Zaten denenmiş kaynaklar (seen) atlanır, yani boşa istek / bekleme olmaz.
         for (dil in listOf("0", "1")) {
@@ -1965,6 +1997,9 @@ class SezonlukDizi : MainAPI() {
             }
         }
 
+        }
+
+        suspend fun extraVidmoly() {
         // 4) Vidmoly: Byse'ye ek bağlantı. Site kaynağı Turnstile kapısının arkasında tutuyorsa:
         //    (a) kapı adresinin içinde / kapı sayfasında gerçek adres aranır,
         //    (b) olmazsa kapının tam adresi WebView'de açılıp çözülür (useOkhttp = false), adres yeniden istenir.
@@ -1985,10 +2020,7 @@ class SezonlukDizi : MainAPI() {
                             continue
                         }
                         // (b) kapıyı WebView'de çöz, adresi yeniden iste
-                        if (!gateSolvedRun) {
-                            solveGate(ref, gateUrl)
-                            gateSolvedRun = true
-                        }
+                        ensureGate(ref, gateUrl)
                         val f2 = fetchEmbed(cand.first, ref).first
                         d("vidmoly kapı sonrası url=${short(f2, 170)}")
                         inner = if (f2 != null && !f2.contains("reCAPTCHA", true)) f2
@@ -2029,6 +2061,17 @@ class SezonlukDizi : MainAPI() {
                     )
                     any = true
                 }
+            }
+        }
+
+        }
+
+        // Üç ek kaynak (Dzen, Filemoon, Vidmoly) AYNI ANDA çalışır: biri yavaşsa ötekileri geciktirmez
+        listOf(0, 1, 2).amap { k ->
+            when (k) {
+                0 -> extraDzen()
+                1 -> extraFilemoon()
+                else -> extraVidmoly()
             }
         }
 
