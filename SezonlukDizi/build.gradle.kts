@@ -1,5 +1,5 @@
 // Sürüm numarası: her güncellemede 1 artır
-version = 52
+version = 53
 
 android {
     namespace = "com.bymesut1.sezonlukdizi"
