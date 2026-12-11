@@ -1239,8 +1239,32 @@ class SezonlukDizi : MainAPI() {
             if (okByse) return true
         }
 
-        // Pixel (sitenin kendi oynatıcısı) istenmiyor: boşa süre harcamadan atlanır
-        if (u.contains("pixel.asp", ignoreCase = true)) return false
+        // Pixel / Pixeldrain: site oynatıcısı (/player/pixel.asp?v=ID) ya da pixeldrain.com/u/ID adresi.
+        // Gerçek dosya https://pixeldrain.com/api/file/ID: kapı (Turnstile), WebView ya da şifre çözme gerekmez, anında gelir.
+        if (u.contains("pixel.asp", ignoreCase = true) || u.contains("pixeldrain.com", ignoreCase = true)) {
+            val pid = Regex("""[?&]v=([A-Za-z0-9_-]+)""").find(u)?.groupValues?.get(1)
+                ?: Regex("""pixeldrain\.com/(?:u|api/file)/([A-Za-z0-9_-]+)""").find(u)?.groupValues?.get(1)
+            if (pid.isNullOrBlank()) return false
+            // Dosya silinmiş mi diye hızlı bir bilgi isteği (ağ hatasında yine de kabul edilir)
+            try {
+                val info = app.get("https://pixeldrain.com/api/file/$pid/info", headers = mapOf("User-Agent" to ua), timeout = 6L)
+                if (info.code == 404 || info.text.contains("\"success\":false", true)) {
+                    d("pixeldrain $pid dosya yok")
+                    return false
+                }
+            } catch (e: Exception) {
+            }
+            val link = "https://pixeldrain.com/api/file/$pid"
+            callback(
+                newExtractorLink(name, "$label - Pixeldrain", link, ExtractorLinkType.VIDEO) {
+                    this.referer = "https://pixeldrain.com/"
+                    this.quality = Qualities.Unknown.value
+                    this.headers = mapOf("User-Agent" to ua, "Referer" to "https://pixeldrain.com/")
+                }
+            )
+            d("pixeldrain $pid tamam")
+            return true
+        }
 
         // 0b) Vidmoly: kendi çözücümüz; olmazsa aşağıdaki hazır çözücüye düşer
         if (u.contains("vidmoly", ignoreCase = true)) {
@@ -1769,6 +1793,7 @@ class SezonlukDizi : MainAPI() {
         fun prio(dil: String, idx: Int, nm: String): Int {
             val n = nm.trim().lowercase()
             return when {
+                n.contains("pixel") -> -1   // doğrudan dosya: en hızlı, her zaman ilk denenir
                 n.contains("byse") || n.contains("filemoon") || n.contains("dzen") -> 0   // eski dosyadaki sıra: Dzen, Filemoon ile aynı öncelik
                 n.contains("okru") || n.contains("ok.ru") -> 4
                 "i:$dil:$idx" in goodKeys -> 1
