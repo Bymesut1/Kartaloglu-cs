@@ -210,6 +210,43 @@ class SezonlukDizi : MainAPI() {
             app.get(url, headers = hdr(), referer = referer, interceptor = cf, timeout = 20L)
         }
 
+    // ---- HIZLI İSTEKLER (sadece loadLinks için) ----
+    // Eski get()/post(): zaman aşımı / bağlantı kopması olunca bile CloudflareKiller'a (20 sn daha) düşüyordu;
+    // yavaş bir isteğin bedeli 35 sn'yi buluyordu. Burada CloudflareKiller SADECE gerçek Cloudflare kontrol
+    // sayfasında kullanılır; zaman aşımında aynı istek kısa bir süreyle bir kez daha denenir.
+    private class CfChallenge : Exception("cf")
+
+    private suspend fun getFast(url: String, referer: String = "$mainUrl/", t: Long = 8L) =
+        try {
+            if (needCf) throw CfChallenge()
+            val r = app.get(url, headers = hdr(), referer = referer, timeout = t)
+            if (isChallenge(r.code, r.text)) {
+                needCf = true
+                throw CfChallenge()
+            }
+            r
+        } catch (e: Exception) {
+            if (e is CfChallenge) {
+                app.get(url, headers = hdr(), referer = referer, interceptor = cf, timeout = 20L)
+            } else {
+                app.get(url, headers = hdr(), referer = referer, timeout = t + 2L)
+            }
+        }
+
+    private suspend fun postFast(url: String, form: Map<String, String>, referer: String, t: Long = 8L) =
+        try {
+            val r = app.post(url, data = form, headers = ajaxHdr(referer), cookies = sessionCookies, timeout = t)
+            if (isChallenge(r.code, r.text)) throw CfChallenge()
+            if (r.cookies.isNotEmpty()) sessionCookies = sessionCookies + r.cookies
+            r
+        } catch (e: Exception) {
+            if (e is CfChallenge) {
+                app.post(url, data = form, headers = ajaxHdr(referer), interceptor = cf, timeout = 15L)
+            } else {
+                app.post(url, data = form, headers = ajaxHdr(referer), cookies = sessionCookies, timeout = t + 2L)
+            }
+        }
+
     // Daha önce çalışan kaynakların adı / sırası: sonraki bölümlerde önce onlar denenir (hız için)
     private val goodKeys: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet<String>())
 
@@ -888,7 +925,7 @@ class SezonlukDizi : MainAPI() {
         // Çalışan eklentideki gibi: sadece UA + Referer
         val h = mapOf("User-Agent" to ua, "Referer" to embed)
         val txt = try {
-            app.get("$origin/api/videos/$id", headers = h, timeout = 15L).text
+            app.get("$origin/api/videos/$id", headers = h, timeout = 10L).text
         } catch (e: Exception) {
             d("byse api hata: ${e.message}")
             return false
@@ -1015,7 +1052,7 @@ class SezonlukDizi : MainAPI() {
                     url,
                     referer = "$mainUrl/",
                     headers = mapOf("User-Agent" to ua, "Sec-Fetch-Dest" to "iframe"),
-                    timeout = 12L
+                    timeout = 8L
                 ).text
             } catch (e: Exception) {
                 d("vidmoly $host hata: ${e.javaClass.simpleName}")
@@ -1134,7 +1171,7 @@ class SezonlukDizi : MainAPI() {
                     "Sec-Fetch-Mode" to "navigate",
                     "Sec-Fetch-Site" to "cross-site"
                 ),
-                timeout = 15L
+                timeout = 10L
             ).text
         } catch (e: Exception) {
             d("dzen sayfa hata ${e.javaClass.simpleName}: ${e.message}")
@@ -1160,7 +1197,7 @@ class SezonlukDizi : MainAPI() {
                     referer = "$mainUrl/",
                     interceptor = WebViewResolver(
                         Regex("""okcdn\.ru/\?|\.m3u8|\.mpd"""),
-                        timeout = 20_000L
+                        timeout = 12_000L
                     )
                 )
                 val hit = media(r.url).firstOrNull()
@@ -1257,7 +1294,7 @@ class SezonlukDizi : MainAPI() {
                 val r = app.get(
                     u,
                     referer = "$mainUrl/",
-                    interceptor = WebViewResolver(Regex("""\.m3u8"""), timeout = 15_000L)
+                    interceptor = WebViewResolver(Regex("""\.m3u8"""), timeout = 10_000L)
                 )
                 if (r.url.contains(".m3u8")) {
                     emitM3u8(r.url, label, u, callback)
@@ -1379,7 +1416,7 @@ class SezonlukDizi : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val runStart = System.currentTimeMillis()
-        webviewLeft.set(2)
+        webviewLeft.set(1)
         gateProbed.set(false)
         dbg.clear()
         sessionCookies = if (System.currentTimeMillis() < gateOkUntil) gateCookies else emptyMap()
@@ -1479,7 +1516,7 @@ class SezonlukDizi : MainAPI() {
             for (attempt in 0..2) {
                 for (ep in embedEndpoints.orEmpty()) {
                     val r = try {
-                        post(mainUrl + ep, mapOf("id" to id), ref).text
+                        postFast(mainUrl + ep, mapOf("id" to id), ref).text
                     } catch (e: Exception) {
                         "HATA ${e.javaClass.simpleName}"
                     }
@@ -1504,10 +1541,36 @@ class SezonlukDizi : MainAPI() {
         var dzenGateUrl: String? = null
         var gateSolvedOk = false
         var gateSolvedRun = false              // bu bölümde kapı çözme denendi mi
+        var gateDead = false                   // kapı çözme denendi ama kaynak hâlâ kapıda kalıyor
         val dzenOkDil = HashSet<String>()      // Dzen'in zaten açıldığı diller
         suspend fun tryId(dil: String, id: String, ref: String, tagPrefix: String, nm: String = "", idx: Int = -1) {
             if (nm.contains("dzen", true)) dzenIds.add(id)
-            val (f, raw) = fetchEmbed(id, ref)
+            var fe = fetchEmbed(id, ref)
+            // Turnstile kapısı İLK görüldüğü anda çözülür (eskiden önce tüm kaynaklar kapıya çarpıp ~80 sn boşa gidiyordu).
+            // Çözülünce aynı kaynak hemen yeniden istenir; sonraki kaynaklar doğrudan açılır.
+            val f0 = fe.first
+            if (f0 != null && f0.contains("reCAPTCHA", true)) {
+                gatedSeen = true
+                lastGateUrl = f0
+                if (id in dzenIds) dzenGateUrl = f0
+                if (!gateSolvedRun) {
+                    gateSolvedRun = true
+                    d("kapı ilk görüldü, hemen çözülüyor")
+                    solveGate(ref, f0)
+                    fe = fetchEmbed(id, ref)
+                    val f1 = fe.first
+                    if (f1 != null && !f1.contains("reCAPTCHA", true)) {
+                        gateSolvedOk = true
+                        gateCookies = sessionCookies
+                        gateOkUntil = System.currentTimeMillis() + 15 * 60_000L
+                        gateFailUntil = 0L
+                    } else {
+                        gateDead = true
+                    }
+                }
+            }
+            val f = fe.first
+            val raw = fe.second
             val tag = "$tagPrefix$dil:$id"
             if (f.isNullOrBlank()) {
                 srcLog.add("$tag BOŞ[${short(raw)}]")
@@ -1521,6 +1584,12 @@ class SezonlukDizi : MainAPI() {
                 gatedSeen = true
                 lastGateUrl = f
                 if (id in dzenIds) dzenGateUrl = f
+            }
+            if (cap && gateDead) {
+                // Kapı çözülemedi: boşuna kapı sayfası yoklanmaz, kaynak yeniden deneme listesine alınır
+                retryQ.add(Triple(dil, id, ref))
+                srcLog.add("$tag CAPTCHA kapı çözülemedi")
+                return
             }
             val ok = emit(dil, f)
             if (ok && cap && tagPrefix.isNotEmpty()) gateSolvedOk = true
@@ -1552,7 +1621,7 @@ class SezonlukDizi : MainAPI() {
             // İki sayfa aynı anda istenir (hız için)
             val fetched = urls.amap { pu ->
                 try {
-                    Pair(pu, get(pu))
+                    Pair(pu, getFast(pu))
                 } catch (e: Exception) {
                     d("sayfa hata ${pu.takeLast(40)} ${e.javaClass.simpleName}: ${e.message}")
                     null
@@ -1582,7 +1651,6 @@ class SezonlukDizi : MainAPI() {
                 pageLog.add("dil=$activeDil bid=$bid açık=${embeds.size} çerez=${sessionCookies.size}")
                 pages.add(Triple(pu, bid, activeDil))
                 for (f in embeds) emit(activeDil, f)
-                try { Thread.sleep(250) } catch (e: Exception) { }
             }
         }
 
@@ -1597,7 +1665,7 @@ class SezonlukDizi : MainAPI() {
             serieCands.add("$mainUrl/diziler/$slug0-izle.html")
             serieCands.add("$mainUrl/diziler/$slug0.html")
             try {
-                val txt = post("$mainUrl/ajax/arama.asp", mapOf("q" to slug0.replace('-', ' ')), "$mainUrl/").text
+                val txt = postFast("$mainUrl/ajax/arama.asp", mapOf("q" to slug0.replace('-', ' ')), "$mainUrl/").text
                 Regex("""["'](/diziler/[^"'\\\s]+\.html)["']""").findAll(txt.replace("\\/", "/"))
                     .map { mainUrl + it.groupValues[1] }.take(3).forEach { serieCands.add(it) }
             } catch (e: Exception) {
@@ -1607,12 +1675,12 @@ class SezonlukDizi : MainAPI() {
             for (su in serieCands) {
                 val docs = ArrayList<Document>()
                 try {
-                    val r1 = get(su)
+                    val r1 = getFast(su)
                     if (r1.code in 200..299) docs.add(r1.document)
                 } catch (e: Exception) {
                 }
                 try {
-                    val r2 = get("$mainUrl/bolumler/" + su.substringAfterLast("/"), su)
+                    val r2 = getFast("$mainUrl/bolumler/" + su.substringAfterLast("/"), su)
                     if (r2.code in 200..299) docs.add(r2.document)
                 } catch (e: Exception) {
                 }
@@ -1694,7 +1762,7 @@ class SezonlukDizi : MainAPI() {
                 var txt = ""
                 for (att in 0..2) {
                     txt = try {
-                        post(mainUrl + ep, mapOf("bid" to bid, "dil" to dil), refUrl).text
+                        postFast(mainUrl + ep, mapOf("bid" to bid, "dil" to dil), refUrl).text
                     } catch (e: Exception) {
                         ""
                     }
@@ -1726,7 +1794,7 @@ class SezonlukDizi : MainAPI() {
                 more = true
                 val cand = q[i]
                 tryId(dil, cand.first, refs[dil] ?: data, "", cand.second, cand.third)
-                try { Thread.sleep(400) } catch (e: Exception) { }
+                try { Thread.sleep(150) } catch (e: Exception) { }
             }
         }
 
@@ -1734,10 +1802,12 @@ class SezonlukDizi : MainAPI() {
         //    Dzen kaynağı kapıya takıldıysa, önceki bölümden kalan "çözülemedi" kilidi (gateFailUntil) yok sayılır
         //    ve kapı Dzen'in kendi adresiyle çözülür (Dark Angel'daki yöntemin aynısı).
         if (gatedSeen && listOf("0", "1").any { it !in got } &&
+            (gateDead || !gateSolvedRun) &&
             (dzenGateUrl != null || System.currentTimeMillis() >= gateFailUntil)
         ) {
             solveGate(refs.values.firstOrNull() ?: data, dzenGateUrl ?: lastGateUrl)
             gateSolvedRun = true
+            gateDead = false
         }
         for (dil in listOf("0", "1")) {
             if (dil in got) continue
@@ -1749,7 +1819,7 @@ class SezonlukDizi : MainAPI() {
                 if (dil in got) break
                 for ((_, id, ref) in todo) {
                     if (dil in got) break
-                    try { Thread.sleep(1500L * attempt) } catch (e: Exception) { }
+                    try { Thread.sleep(700L * attempt) } catch (e: Exception) { }
                     tryId(dil, id, ref, "R$attempt ")
                 }
             }
@@ -1861,7 +1931,10 @@ class SezonlukDizi : MainAPI() {
                             continue
                         }
                         // (b) kapıyı WebView'de çöz, adresi yeniden iste
-                        solveGate(ref, gateUrl)
+                        if (!gateSolvedRun) {
+                            solveGate(ref, gateUrl)
+                            gateSolvedRun = true
+                        }
                         val f2 = fetchEmbed(cand.first, ref).first
                         d("vidmoly kapı sonrası url=${short(f2, 170)}")
                         inner = if (f2 != null && !f2.contains("reCAPTCHA", true)) f2
