@@ -573,6 +573,7 @@ class SezonlukDizi : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse? {
+        warmGate()
         val seriesUrl = resolveSeriesUrl(url)
         val res = get(seriesUrl)
         val html = res.text
@@ -1379,6 +1380,28 @@ class SezonlukDizi : MainAPI() {
         }
     }
 
+    // Kapıyı (Turnstile) dizi sayfası açılırken ARKA PLANDA önceden çözer: kullanıcı bölüme tıklayana kadar
+    // doğrulama çerezleri hazır olur ve kaynaklar (Dzen vb.) bekletmeden gelir. Çerez geçerli değilse
+    // loadLinks içindeki "kapı ilk görüldüğünde çöz" yolu zaten devreye girer (eskisinden kötü olmaz).
+    @Volatile private var gateWarming = false
+
+    private fun warmGate() {
+        if (gateWarming || System.currentTimeMillis() < gateOkUntil) return
+        gateWarming = true
+        bg {
+            try {
+                solveGate("$mainUrl/", null)
+                if (sessionCookies.isNotEmpty()) {
+                    gateCookies = sessionCookies
+                    gateOkUntil = System.currentTimeMillis() + 10 * 60_000L
+                }
+            } catch (e: Throwable) {
+            } finally {
+                gateWarming = false
+            }
+        }
+    }
+
     // reCAPTCHA kapısı dönen adresin içinde ya da (oturum çerezleriyle açılan) sayfasında gerçek oynatıcı adresi var mı bakar
     private suspend fun captchaInner(u: String, ref: String, force: Boolean = false): String? {
         val full = when {
@@ -1419,6 +1442,12 @@ class SezonlukDizi : MainAPI() {
         webviewLeft.set(1)
         gateProbed.set(false)
         dbg.clear()
+        // Arka plandaki kapı çözümü sürüyorsa bitmesi (en fazla 15 sn) beklenir
+        var warmWaited = 0
+        while (gateWarming && warmWaited < 15_000) {
+            try { Thread.sleep(200) } catch (e: Exception) { }
+            warmWaited += 200
+        }
         sessionCookies = if (System.currentTimeMillis() < gateOkUntil) gateCookies else emptyMap()
 
         fun dilName(x: String) = if (x == "0") "Dublaj" else "Altyazı"
