@@ -5,10 +5,64 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
+import org.json.JSONArray
+import org.json.JSONObject
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import com.lagradost.nicehttp.NiceResponse
 import java.net.URLEncoder
 
 private const val WDT_TAG = "WebDramaTurkey2"
+
+/**
+ * Jsoup'un attr() fonksiyonu yeni sürümlerde jspecify @Nullable ile işaretli.
+ * Kotlin bu işareti çıkarım yapılan tipe taşıyınca derleme hatası veriyor
+ * ("Type annotation class 'org.jspecify.annotations.Nullable' ... inaccessible").
+ * Tipleri açıkça String olarak belirterek bunu önlüyoruz.
+ */
+private fun Element.firstAttr(vararg names: String): String {
+    for (n in names) {
+        val v: String = this.attr(n)
+        if (v.isNotBlank()) return v
+    }
+    return ""
+}
+
+// ---- Site istek sınırlayıcı: site arka arkaya gelen isteklere Turnstile/embed-lock ile cevap veriyor ----
+private val siteLock = java.util.concurrent.Semaphore(1)
+private var lastSiteCall = 0L
+
+private suspend fun <T> throttled(minGapMs: Long, block: suspend () -> T): T {
+    siteLock.acquire()
+    try {
+        val wait = minGapMs - (System.currentTimeMillis() - lastSiteCall)
+        if (wait > 0) Thread.sleep(wait)
+        return block()
+    } finally {
+        lastSiteCall = System.currentTimeMillis()
+        siteLock.release()
+    }
+}
+
+private class EmbedChallengeException(val turnstile: Boolean) : Exception("embed challenge")
+
+private fun looksChallengedPage(text: String): Boolean =
+    text.length < 20000 &&
+        (text.contains("challenges.cloudflare.com", true) || text.contains("Just a moment", true))
+
+private fun sourcePriority(label: String): Int = when {
+    label.contains("WDT", true) -> 0
+    label.contains("Odnoklassniki", true) -> 1
+    label.contains("VK", true) -> 2
+    label.contains("Moly", true) -> 3
+    label.contains("Moon", true) -> 4
+    label.contains("Abstream", true) -> 5
+    label.contains("Abyss", true) -> 6
+    label.contains("Turbovio", true) -> 7
+    label.contains("Mate", true) -> 8
+    label.contains("P2P", true) -> 9
+    else -> 10
+}
 
 class WebDramaTurkey2 : MainAPI() {
 
@@ -51,6 +105,25 @@ class WebDramaTurkey2 : MainAPI() {
         "Referer" to "$mainUrl/",
     )
 
+    private suspend fun fetchPage(url: String, referer: String = "$mainUrl/"): NiceResponse? {
+        for (attempt in 0 until 3) {
+            val r = runCatching {
+                throttled(450) {
+                    app.get(
+                        url,
+                        headers = pageHeaders,
+                        referer = referer,
+                        allowRedirects = true,
+                    )
+                }
+            }.getOrNull()
+            if (r != null && r.isSuccessful && !looksChallengedPage(r.text)) return r
+            Log.d(WDT_TAG, "fetchPage tekrar ($attempt): $url")
+            Thread.sleep(1500L * (attempt + 1))
+        }
+        return null
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val data = request.data
         val url = if (data == "$mainUrl/") {
@@ -61,14 +134,7 @@ class WebDramaTurkey2 : MainAPI() {
 
         Log.d(WDT_TAG, "getMainPage: $url")
 
-        val document = runCatching {
-            app.get(
-                url,
-                headers = pageHeaders,
-                referer = "$mainUrl/",
-                allowRedirects = true,
-            ).document
-        }.getOrNull() ?: return newHomePageResponse(
+        val document = fetchPage(url)?.document ?: return newHomePageResponse(
             request.name,
             emptyList(),
             false,
@@ -231,16 +297,7 @@ class WebDramaTurkey2 : MainAPI() {
 
         val merged = LinkedHashMap<String, SearchResponse>()
         for (url in urls) {
-            val document = runCatching {
-                app.get(
-                    url,
-                    headers = pageHeaders,
-                    referer = "$mainUrl/",
-                    allowRedirects = true,
-                ).document
-            }.onFailure {
-                Log.w(WDT_TAG, "Arama isteği başarısız: $url", it)
-            }.getOrNull() ?: continue
+            val document = fetchPage(url)?.document ?: continue
 
             val items = document.select("div.tab-pane:not(#actors) div.col, div.col")
                 .mapNotNull { it.toSearchResult() }
@@ -272,14 +329,7 @@ class WebDramaTurkey2 : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         val pageUrl = fixUrlNull(url) ?: return null
-        val document = runCatching {
-            app.get(
-                pageUrl,
-                headers = pageHeaders,
-                referer = "$mainUrl/",
-                allowRedirects = true,
-            ).document
-        }.getOrNull() ?: return null
+        val document = fetchPage(pageUrl)?.document ?: return null
 
         val title = document.selectFirst("h1")?.text()?.trim()
             ?: document.title().substringBefore("İzle").trim()
@@ -338,28 +388,28 @@ class WebDramaTurkey2 : MainAPI() {
                 element.text().trim(),
             ).firstOrNull { !it.isNullOrBlank() } ?: return@mapNotNull null
 
-            val imageUrl = img?.attr("data-src")
-                ?.ifBlank { img.attr("src") }
-                ?.ifBlank { null }
-                ?: Regex("""url\((?:&quot;|["']?)([^)"']+)(?:&quot;|["']?)\)""")
-                    .find(element.attr("style"))
+            val imgSrc: String = img?.firstAttr("data-src", "src") ?: ""
+            val styleAttr: String = element.attr("style")
+            val imageUrl: String? = if (imgSrc.isNotBlank()) {
+                imgSrc
+            } else {
+                Regex("""url\((?:&quot;|["']?)([^)"']+)(?:&quot;|["']?)\)""")
+                    .find(styleAttr)
                     ?.groupValues?.getOrNull(1)
+            }
 
             Actor(actorName, fixUrlNull(imageUrl))
         }.distinctBy { it.name }
 
         val trailer = document.select("iframe[src], iframe[data-src], a[href], button[data-remote]")
             .mapNotNull { element ->
-                val raw = element.attr("data-src")
-                    .ifBlank { element.attr("src") }
-                    .ifBlank { element.attr("href") }
-                    .ifBlank { element.attr("data-remote") }
-                    .let { value ->
-                        Regex("""(?:trailer=)(https?%3A%2F%2F[^&]+)""", RegexOption.IGNORE_CASE)
-                            .find(value)?.groupValues?.getOrNull(1)
-                            ?.let { java.net.URLDecoder.decode(it, "UTF-8") }
-                            ?: value
-                    }
+                val rawAttr: String = element.firstAttr("data-src", "src", "href", "data-remote")
+                val raw: String = Regex(
+                    """(?:trailer=)(https?%3A%2F%2F[^&]+)""",
+                    RegexOption.IGNORE_CASE,
+                ).find(rawAttr)?.groupValues?.getOrNull(1)
+                    ?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+                    ?: rawAttr
 
                 fixUrlNull(raw)?.takeIf {
                     it.contains("youtube.com", true) || it.contains("youtu.be", true)
@@ -453,6 +503,10 @@ class WebDramaTurkey2 : MainAPI() {
         }
     }
 
+    // ------------------------------------------------------------------
+    //  LINKLER: sitedeki TÜM kaynakları (VK, Moly, Moon, Abstream, Abyss, Mate,
+    //  Diğer, WDT, Turbovio, P2P, Odnoklassniki ...) tek tek dener.
+    // ------------------------------------------------------------------
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -461,321 +515,530 @@ class WebDramaTurkey2 : MainAPI() {
     ): Boolean {
         Log.d(WDT_TAG, "loadLinks: $data")
 
-        val document = runCatching {
-            app.get(
-                data,
-                headers = pageHeaders,
-                referer = "$mainUrl/",
-                allowRedirects = true,
-            ).document
-        }.getOrNull() ?: return false
+        val pageResp = fetchPage(data) ?: return false
+        val document = pageResp.document
+        val pageCookies: Map<String, String> = pageResp.cookies
+        val csrfEl = document.selectFirst("meta[name=csrf-token]")
+        val csrf: String = if (csrfEl != null) csrfEl.attr("content") else ""
 
-        // Aynı loadLinks çağrısında bütün alternatifleri tüketme.
-        // İlk gerçekten medya linki üreten kaynak bulunduğunda dur.
-        var found = false
-
-        // Sayfada doğrudan bırakılmış gerçek player iframe/video adresleri.
-        // Navigation/footer bağlantılarını özellikle taramıyoruz.
-        val directPlayerCandidates = linkedSetOf<String>()
-
-        document.select(
-            "iframe[src], iframe[data-src], video[src], video[data-src], source[src], source[data-src]"
-        ).forEach { element ->
-            val raw = sequenceOf(
-                element.attr("data-src"),
-                element.attr("src"),
-                element.attr("data-url")
-            ).firstOrNull { it.isNotBlank() }.orEmpty()
-
-            if (
-                raw.contains("vidmoly", true) ||
-                raw.contains("filemoon", true) ||
-                raw.contains("ok.ru", true) ||
-                raw.contains("odnoklassniki", true) ||
-                raw.contains("vk.com", true) ||
-                raw.contains("vkvideo.ru", true) ||
-                raw.contains("abstream", true) ||
-                raw.contains("upn", true) ||
-                raw.contains("abyss", true) ||
-                raw.contains("moly", true) ||
-                raw.contains("moon", true) ||
-                raw.contains("p2p", true)
-            ) {
-                fixUrlNull(raw)?.let { directPlayerCandidates += it }
+        val seen = HashSet<String>()
+        var total = 0
+        val emit: (ExtractorLink) -> Unit = { link ->
+            if (seen.add(link.url)) {
+                total++
+                callback(link)
             }
         }
 
-        for (playerUrl in directPlayerCandidates) {
-            Log.d(WDT_TAG, "Doğrudan player adayı deneniyor: $playerUrl")
-            if (
-                resolveIframe(
-                    playerUrl,
-                    data,
-                    "Doğrudan Kaynak",
-                    subtitleCallback,
-                    callback,
-                )
-            ) {
-                found = true
+        // Sayfadaki bütün kaynak düğmeleri (id -> ad)
+        val sources = LinkedHashMap<String, String>()
+        for (el in document.select("[data-embed]")) {
+            val id = el.attr("data-embed").trim()
+            if (id.isBlank()) continue
+            val label = el.selectFirst("span.name")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            if (!sources.containsKey(id) || sources[id] == "Kaynak") {
+                sources[id] = cleanLabel(label ?: sources[id] ?: "Kaynak")
+            }
+        }
+        Log.d(WDT_TAG, "Bulunan kaynak sayısı: ${sources.size}")
+
+        var blocked = false
+        var consecutiveLocks = 0
+        for ((embedId, label) in sources.entries.sortedBy { sourcePriority(it.value) }) {
+            if (blocked) break
+            var tries = 0
+            while (tries < 2) {
+                tries++
+                Log.d(WDT_TAG, "Kaynak deneniyor: $label | embedId=$embedId (deneme $tries)")
+                val ex = runCatching {
+                    resolveSource(embedId, label, data, pageCookies, csrf, subtitleCallback, emit)
+                }.exceptionOrNull()
+                if (ex is EmbedChallengeException) {
+                    if (tries < 2) {
+                        Thread.sleep(3500L)
+                        continue
+                    }
+                    consecutiveLocks++
+                    if (ex.turnstile || consecutiveLocks >= 3) {
+                        Log.w(WDT_TAG, "Site doğrulaması/kilit devrede, kalan kaynaklar atlandı")
+                        blocked = true
+                    }
+                } else {
+                    consecutiveLocks = 0
+                    if (ex != null) Log.w(WDT_TAG, "Kaynak hatası ($label): ${ex.message}")
+                }
                 break
             }
         }
 
-        // Asıl WDT kaynak akışı: data-embed -> AJAX -> video.php -> iframe/player.
-        if (!found) {
-            val buttons = document
-                .select("button[data-embed], a[data-embed], .dropdown-source[data-embed], [data-embed]")
-                .filter { it.attr("data-embed").trim().isNotBlank() }
-                .distinctBy { it.attr("data-embed").trim() }
-
-            for (button in buttons) {
-                val embedId = button.attr("data-embed").trim()
-                val sourceName = button.selectFirst("span.name")?.text()?.trim()
-                    ?: button.text().trim().takeIf { it.isNotBlank() }
-                    ?: "Alternatif"
-
-                Log.d(WDT_TAG, "Kaynak deneniyor: " + sourceName + " | embedId=" + embedId)
-
-                val ajaxResponse = runCatching {
-                    app.post(
-                        "$mainUrl/ajax/embed",
-                        headers = mapOf(
-                            "User-Agent" to USER_AGENT,
-                            "X-Requested-With" to "XMLHttpRequest",
-                            "Referer" to data,
-                            "Accept" to "*/*",
-                        ),
-                        referer = data,
-                        data = mapOf("id" to embedId),
-                        cacheTime = 0,
-                    )
-                }.getOrNull() ?: continue
-
-                Log.d(WDT_TAG, "AJAX HTTP=" + ajaxResponse.code + " | source=" + sourceName)
-                if (!ajaxResponse.isSuccessful) continue
-
-                val ajaxText = ajaxResponse.text
-
-                val videoPhpUrl = Regex(
-                    """src\s*=\s*["']([^"']+)["']""",
-                    RegexOption.IGNORE_CASE
-                ).find(ajaxText)?.groupValues?.getOrNull(1)
-                    ?.replace("\\/", "/")
-                    ?.replace("&amp;", "&")
-                    ?.let(::fixUrlNull)
-                    ?: Regex(
-                        """(?:https?:)?//[^\s"'<>]*video\.php\?[^\s"'<>]+""",
-                        RegexOption.IGNORE_CASE
-                    ).find(ajaxText)?.value
-                        ?.replace("\\/", "/")
-                        ?.let(::fixUrlNull)
-
-                Log.d(WDT_TAG, "video.php=" + videoPhpUrl + " | source=" + sourceName)
-
-                if (videoPhpUrl.isNullOrBlank()) {
-                    val fallbackIframe = Regex(
-                        """(?:src|iframe)[^"']*["'](https?://[^"']+)["']""",
-                        RegexOption.IGNORE_CASE
-                    ).find(ajaxText)?.groupValues?.getOrNull(1)
-
-                    if (!fallbackIframe.isNullOrBlank()) {
-                        found = resolveIframe(
-                            fallbackIframe,
-                            data,
-                            sourceName,
-                            subtitleCallback,
-                            callback,
-                        ) || found
-                    }
-                    continue
-                }
-
-                val videoResponse = runCatching {
-                    app.get(
-                        videoPhpUrl,
-                        headers = mapOf(
-                            "User-Agent" to USER_AGENT,
-                            "Referer" to data,
-                        ),
-                        referer = data,
-                        allowRedirects = true,
-                        cacheTime = 0,
-                    )
-                }.getOrNull() ?: continue
-
-                if (!videoResponse.isSuccessful) continue
-
-                val videoHtml = videoResponse.text
-
-                val iframeUrl = Regex(
-                    """<iframe[^>]+(?:id=["']main-iframe["'][^>]+)?src=["']([^"']+)["']""",
-                    RegexOption.IGNORE_CASE
-                ).find(videoHtml)?.groupValues?.getOrNull(1)?.let(::fixUrlNull)
-                    ?: Regex(
-                        """src=["'](https?://[^"']+)["']""",
-                        RegexOption.IGNORE_CASE
-                    ).find(videoHtml)?.groupValues?.getOrNull(1)?.let(::fixUrlNull)
-
-                Log.d(WDT_TAG, "iframe=" + iframeUrl + " | source=" + sourceName)
-
-                if (!iframeUrl.isNullOrBlank()) {
-                    found = resolveIframe(
-                        iframeUrl,
-                        data,
-                        sourceName,
-                        subtitleCallback,
-                        callback,
-                    )
-                }
-
-                // video.php içinde medya adresi bulunuyorsa doğrudan kullan.
-                if (!found) {
-                    Regex(
-                        """["'](https?://[^"']+\.(?:m3u8|mp4|mpd)[^"']*)["']""",
-                        RegexOption.IGNORE_CASE
-                    ).findAll(videoHtml).forEach { match ->
-                        val stream = match.groupValues[1]
-                        val type = when {
-                            stream.contains(".mpd", true) -> ExtractorLinkType.DASH
-                            stream.contains(".m3u8", true) -> ExtractorLinkType.M3U8
-                            else -> ExtractorLinkType.VIDEO
-                        }
-                        callback(
-                            newExtractorLink(
-                                source = name,
-                                name = "$name - $sourceName",
-                                url = stream,
-                                type = type,
-                            ) {
-                                quality = Qualities.Unknown.value
-                                referer = videoPhpUrl
-                                headers = mapOf(
-                                    "User-Agent" to USER_AGENT,
-                                    "Referer" to videoPhpUrl,
-                                )
-                            }
-                        )
-                        found = true
-                    }
-                }
-
-                Regex(
-                    """["'](?:subtitle|subtitles|captions?)["']\s*[:=]\s*["']([^"']+(?:\.vtt|\.srt)[^"']*)["']""",
-                    RegexOption.IGNORE_CASE
-                ).findAll(videoHtml).forEach { match ->
-                    fixUrlNull(match.groupValues[1])?.let { subtitle ->
-                        runCatching {
-                            subtitleCallback(SubtitleFile("Türkçe", subtitle))
-                        }
-                    }
-                }
-            }
-        }
-
-        // Kaynak düğmesi bulunamazsa iframe fallback.
-        if (!found) {
+        // Düğme yoksa / hiçbir şey çıkmadıysa sayfadaki iframe'leri dene.
+        if (total == 0) {
             for (iframe in document.select("iframe[src], iframe[data-src]")) {
-                val raw = iframe.attr("data-src").ifBlank { iframe.attr("src") }
+                val raw: String = iframe.firstAttr("data-src", "src")
                 val iframeUrl = fixUrlNull(raw) ?: continue
-
-                if (resolveIframe(
-                        iframeUrl,
-                        data,
-                        "Alternatif",
-                        subtitleCallback,
-                        callback,
-                    )
-                ) {
-                    found = true
-                    break
+                if (iframeUrl.startsWith("about:")) continue
+                runCatching {
+                    resolveHost(iframeUrl, "$mainUrl/", "Alternatif", subtitleCallback, emit, 0)
                 }
             }
         }
 
-        Log.d(WDT_TAG, "loadLinks sonucu found=" + found)
-        return found
+        Log.d(WDT_TAG, "loadLinks sonucu link sayısı=$total")
+        return total > 0
     }
 
-    private suspend fun resolveIframe(
-        iframeUrl: String,
-        referer: String,
-        sourceName: String,
+    private fun cleanLabel(raw: String): String =
+        raw.replace(Regex("""\s*\(.*?\)"""), "")
+            .replace("ARIZALI:", "")
+            .trim()
+            .ifBlank { "Kaynak" }
+
+    // ajax/embed -> video.php -> gerçek player adresi
+    private suspend fun resolveSource(
+        embedId: String,
+        label: String,
+        pageUrl: String,
+        pageCookies: Map<String, String>,
+        csrf: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
-        depth: Int = 0,
+        emit: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val ajaxHeaders = HashMap<String, String>()
+        ajaxHeaders["User-Agent"] = USER_AGENT
+        ajaxHeaders["X-Requested-With"] = "XMLHttpRequest"
+        ajaxHeaders["Referer"] = pageUrl
+        ajaxHeaders["Accept"] = "*/*"
+        val ajax = throttled(1100) {
+            app.post(
+                "$mainUrl/ajax/embed",
+                headers = ajaxHeaders,
+                referer = pageUrl,
+                data = mapOf("id" to embedId),
+                cacheTime = 0,
+            )
+        }
+        val body = ajax.text
+        if (body.contains("challenges.cloudflare.com", true) ||
+            body.contains("cf-turnstile", true)
+        ) {
+            Log.d(WDT_TAG, "Turnstile doğrulaması istendi: $label")
+            throw EmbedChallengeException(true)
+        }
+        if (!ajax.isSuccessful) {
+            Log.d(WDT_TAG, "ajax/embed HTTP ${ajax.code} | $label | ${body.take(120)}")
+            return false
+        }
+        Log.d(WDT_TAG, "ajax/embed ok | $label | ${body.take(160).replace("\n", " ")}")
+
+        // Kilitli kaynak: gövdede iframe yoksa kilit say (kısa süre sonra tekrar denenir)
+        if (body.contains("embed-lock", true) && !body.contains("<iframe", true)) {
+            val snippet = Jsoup.parse(body).text().take(160)
+            Log.d(WDT_TAG, "Kaynak kilitli/kapalı: $label | $snippet")
+            throw EmbedChallengeException(false)
+        }
+
+        // DÜZELTME: jspecify @Nullable hatası için tipler açıkça String yapıldı.
+        val frameEl = Jsoup.parse(body).selectFirst("iframe[src], iframe[data-src]")
+        val frameSrc: String? = if (frameEl != null) {
+            val s: String = frameEl.firstAttr("data-src", "src")
+            s.replace("&amp;", "&")
+        } else {
+            Regex("""src\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(body)?.groupValues?.getOrNull(1)
+        }
+        val first = fixUrlNull(frameSrc?.replace("\\/", "/")) ?: return false
+
+        if (!first.contains("video.php", true)) {
+            return resolveHost(first, "$mainUrl/", label, subtitleCallback, emit, 0)
+        }
+
+        val videoResponse = throttled(500) {
+            app.get(
+                first,
+                headers = mapOf("User-Agent" to USER_AGENT, "Referer" to pageUrl),
+                referer = pageUrl,
+                allowRedirects = true,
+                cacheTime = 0,
+            )
+        }
+        if (!videoResponse.isSuccessful) return false
+        val videoHtml = videoResponse.text
+
+        val innerEl = Jsoup.parse(videoHtml).selectFirst("iframe#main-iframe, iframe[src]")
+        val inner: String? = if (innerEl != null) {
+            val s: String = innerEl.attr("src")
+            s.replace("&amp;", "&")
+        } else {
+            Regex("""src=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(videoHtml)?.groupValues?.getOrNull(1)
+        }
+        val innerUrl = fixUrlNull(inner)
+        Log.d(WDT_TAG, "iframe=$innerUrl | source=$label")
+
+        if (!innerUrl.isNullOrBlank() && !innerUrl.startsWith("about:")) {
+            return resolveHost(innerUrl, "$mainUrl/", label, subtitleCallback, emit, 0)
+        }
+        // video.php içinde doğrudan medya varsa
+        return scrapeMedia(videoHtml, first, label, subtitleCallback, emit)
+    }
+
+    // Player adresine göre doğru çözücüyü seç
+    private suspend fun resolveHost(
+        url: String,
+        referer: String,
+        label: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        emit: (ExtractorLink) -> Unit,
+        depth: Int,
     ): Boolean {
         if (depth > 2) return false
+        val u = fixUrlNull(url.trim().replace("\\/", "/").replace("&amp;", "&")) ?: return false
+        if (u.startsWith("about:") || u.contains("/yok.html", true)) return false
+        if (u.contains("cloudflare.com", true)) return false
 
-        val normalized = fixUrlNull(
-            iframeUrl
-                .trim()
-                .replace("\\/", "/")
-                .replace("&amp;", "&")
-        ) ?: return false
+        val host = runCatching { java.net.URI(u).host.orEmpty().lowercase() }.getOrDefault("")
+        if (host.isBlank()) return false
+        Log.d(WDT_TAG, "resolveHost: $host | $u")
 
-        var emitted = false
+        // 1) Log analizinden çıkarılan özel çözücüler
+        val own = runCatching {
+            when {
+                host.contains("dtpasn") -> resolveFirePlayer(u, label, emit)
+                host.contains("streamcash") -> resolveStreamCash(u, label, emit)
+                host.contains("bulgu.net") -> resolveBulgu(u, label, emit)
+                host.endsWith("upns.online") || host.contains("playerp2p") ->
+                    resolveP2p(u, label, emit)
+                host.contains("vidmoly") -> resolveVidmoly(u, label, emit)
+                host.contains("vk.com") || host.contains("vkvideo") ->
+                    resolveVk(u, label, emit)
+                else -> false
+            }
+        }.getOrDefault(false)
+        if (own) return true
 
-        fun emitLink(link: ExtractorLink) {
-            emitted = true
-            callback(link)
+        // 2) CloudStream yerleşik extractor'ları (VK, Vidmoly, Filemoon, Odnoklassniki ...)
+        if (tryBuiltin(u, referer, subtitleCallback, emit)) return true
+
+        // 3) Yedek domain denemeleri
+        if (host.contains("bysetayico")) {
+            val id = u.substringAfterLast('/').substringBefore('?')
+            if (tryBuiltin("https://filemoon.sx/e/$id", referer, subtitleCallback, emit)) return true
+        }
+        if (host.contains("vk.com") && u.contains("video_ext.php")) {
+            val alt = u.replace("vk.com/video_ext.php", "vkvideo.ru/video_ext.php")
+            if (tryBuiltin(alt, referer, subtitleCallback, emit)) return true
         }
 
-        // VK
-        if (!emitted &&
-            (normalized.contains("vkvideo.ru", true) || normalized.contains("vk.com", true))
-        ) {
-            runCatching {
-                loadExtractor(
-                    normalized,
-                    referer,
-                    subtitleCallback
-                ) { link -> emitLink(link) }
-            }.onFailure {
-                Log.d(WDT_TAG, "VK extractor hatası: " + it.message)
+        // 4) Genel sayfa tarama (packed JS, m3u8/mp4/mpd, iç içe iframe)
+        return resolveGeneric(u, referer, label, subtitleCallback, emit, depth)
+    }
+
+    private suspend fun tryBuiltin(
+        url: String,
+        referer: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        emit: (ExtractorLink) -> Unit,
+    ): Boolean {
+        var got = false
+        runCatching {
+            loadExtractor(url, referer, subtitleCallback) { link ->
+                got = true
+                emit(link)
+            }
+        }.onFailure { Log.d(WDT_TAG, "extractor hata: ${it.message}") }
+        return got
+    }
+
+    // ---------------- WDT (dtpasn.asia FirePlayer) ----------------
+    private suspend fun resolveFirePlayer(
+        playerUrl: String,
+        label: String,
+        emit: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val uri = java.net.URI(playerUrl)
+        val base = "${uri.scheme}://${uri.host}"
+        val hash = Regex("""/video/([0-9a-fA-F]+)""").find(playerUrl)
+            ?.groupValues?.getOrNull(1) ?: return false
+
+        val resp = app.post(
+            "$base/player/index.php?data=$hash&do=getVideo",
+            headers = mapOf(
+                "User-Agent" to USER_AGENT,
+                "X-Requested-With" to "XMLHttpRequest",
+                "Referer" to playerUrl,
+                "Origin" to base,
+                "Accept" to "*/*",
+            ),
+            referer = playerUrl,
+            data = mapOf("hash" to hash, "r" to "$mainUrl/"),
+            cacheTime = 0,
+        )
+        if (!resp.isSuccessful) return false
+
+        val json = JSONObject(resp.text)
+        val hls = json.optBoolean("hls", true)
+        val candidates = listOf(
+            json.optString("videoSource"),
+            json.optString("securedLink"),
+        ).map { it.replace("\\/", "/") }.filter { it.startsWith("http") }
+
+        for (candidate in candidates) {
+            Log.d(WDT_TAG, "FirePlayer medya: $candidate")
+            emitStream(candidate, "$base/", label, mediaType(candidate, hls), emit)
+            return true
+        }
+        return false
+    }
+
+    // ---------------- streamcash.to ("Diğer") ----------------
+    private suspend fun resolveStreamCash(
+        embedUrl: String,
+        label: String,
+        emit: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val html = app.get(
+            embedUrl,
+            headers = mapOf("User-Agent" to USER_AGENT, "Referer" to "$mainUrl/"),
+            referer = "$mainUrl/",
+        ).text
+
+        val b64 = Regex("""window\.__PCr\s*=\s*['"]([^'"]+)['"]""").find(html)
+            ?.groupValues?.getOrNull(1) ?: return false
+        val padded = b64 + "=".repeat((4 - b64.length % 4) % 4)
+        val decoded = String(
+            android.util.Base64.decode(padded, android.util.Base64.DEFAULT),
+            Charsets.UTF_8,
+        )
+        val stream = Regex(""""src"\s*:\s*"([^"]+)"""").find(decoded)
+            ?.groupValues?.getOrNull(1)?.replace("\\/", "/") ?: return false
+
+        emitStream(stream, embedUrl, label, mediaType(stream, true), emit)
+        return true
+    }
+
+    // ---------------- bulgu.net/ok (Odnoklassniki) ----------------
+    private suspend fun resolveBulgu(
+        embedUrl: String,
+        label: String,
+        emit: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val html = app.get(
+            embedUrl,
+            headers = mapOf("User-Agent" to USER_AGENT, "Referer" to "$mainUrl/"),
+            referer = "$mainUrl/",
+        ).text
+        if (html.contains("yok.html", true)) return false
+
+        val block = Regex(
+            """const\s+qualities\s*=\s*(\[.*?\])\s*;""",
+            RegexOption.DOT_MATCHES_ALL,
+        ).find(html)?.groupValues?.getOrNull(1) ?: return false
+
+        val arr = JSONArray(block)
+        var got = false
+        for (i in arr.length() - 1 downTo 0) {
+            val q = arr.optJSONObject(i) ?: continue
+            val raw = q.optString("url").replace("\\/", "/")
+            val abs = absolutizePlayerUrl(raw, embedUrl) ?: continue
+
+            val redirect = runCatching {
+                app.get(
+                    abs,
+                    headers = mapOf("User-Agent" to USER_AGENT, "Referer" to embedUrl),
+                    referer = embedUrl,
+                    allowRedirects = false,
+                )
+            }.getOrNull()
+            val location = redirect?.headers?.get("Location")
+            val finalUrl = if (!location.isNullOrBlank()) {
+                absolutizePlayerUrl(location, abs) ?: continue
+            } else abs
+
+            val qName = q.optString("name").takeIf { it.isNotBlank() }
+            val shown = if (qName != null) "$label $qName" else label
+            emitStream(finalUrl, embedUrl, shown, mediaType(finalUrl), emit)
+            got = true
+        }
+        return got
+    }
+
+    // ---------------- upns.online / playerp2p.online (P2P, Turbovio) ----------------
+    private suspend fun resolveP2p(
+        playerUrl: String,
+        label: String,
+        emit: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val uri = java.net.URI(playerUrl)
+        val id = uri.fragment?.takeIf { it.isNotBlank() } ?: return false
+        val host = uri.host
+        val resp = app.get(
+            "https://$host/api/public/resolve?file1=$id&host=$host",
+            headers = mapOf("User-Agent" to USER_AGENT, "Referer" to playerUrl),
+            referer = playerUrl,
+            cacheTime = 0,
+        )
+        if (!resp.isSuccessful) return false
+
+        val text = resp.text.replace("\\/", "/").replace("\\u0026", "&")
+        var got = false
+        Regex("""https?://[^\s"'<>\\]+?\.(?:m3u8|mp4|mpd|txt)(?:\?[^\s"'<>\\]*)?""",
+            RegexOption.IGNORE_CASE)
+            .findAll(text).map { it.value }.distinct().forEach { media ->
+                emitStream(media, playerUrl, label, mediaType(media), emit)
+                got = true
+            }
+        return got
+    }
+
+    // Kaçışlı JS/JSON metnini düzleştir
+    private fun unescapeJs(raw: String): String =
+        raw.replace("\\/", "/")
+            .replace("\\u002F", "/", true)
+            .replace("\\u0026", "&", true)
+            .replace("\\x26", "&", true)
+            .replace("&amp;", "&")
+
+    private val mediaRegex = Regex(
+        """https?://[^\s"'<>\\]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]*)?""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    // ---------------- Vidmoly ----------------
+    private suspend fun resolveVidmoly(
+        embedUrl: String,
+        label: String,
+        emit: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val streamReferer = "https://vidmoly.biz/"
+        val id = Regex("""embed-([A-Za-z0-9]+)""").find(embedUrl)?.groupValues?.getOrNull(1)
+        val candidates = LinkedHashSet<String>()
+        candidates += embedUrl
+        if (id != null) {
+            for (d in listOf("vidmoly.biz", "vidmoly.net", "vidmoly.to", "vidmoly.me")) {
+                candidates += "https://$d/embed-$id.html"
+                candidates += "https://$d/w/$id"
             }
         }
 
-        // Önce CloudStream yerleşik extractor'ları.
-        // dtpasn player'ı aşağıdaki qualities çözümleyicisi ile açılır.
-        if (!emitted &&
-            !normalized.contains("dtpasn.asia", true) &&
-            !normalized.contains("dtpasn.com", true)
-        ) {
-            runCatching {
-                Log.d(WDT_TAG, "Yerleşik extractor deneniyor: " + normalized)
-                loadExtractor(
-                    normalized,
-                    referer,
-                    subtitleCallback
-                ) { link ->
-                    Log.d(WDT_TAG, "Yerleşik extractor link üretti: " + link.url)
-                    emitLink(link)
+        var got = false
+        for (candidate in candidates) {
+            val html = runCatching {
+                app.get(
+                    candidate,
+                    headers = mapOf(
+                        "User-Agent" to USER_AGENT,
+                        "Referer" to "$mainUrl/",
+                        "Accept" to "text/html,application/xhtml+xml,*/*;q=0.8",
+                    ),
+                    referer = "$mainUrl/",
+                    allowRedirects = true,
+                ).text
+            }.getOrNull() ?: continue
+
+            var text = unescapeJs(html)
+            if (text.contains("eval(function(p,a,c,k,e", true)) {
+                text += "\n" + unescapeJs(runCatching { getAndUnpack(html) }.getOrDefault(""))
+            }
+            val found = linkedSetOf<String>()
+            mediaRegex.findAll(text).forEach { found += it.value }
+            Regex("""["']?file["']?\s*:\s*["']([^"']+?\.(?:m3u8|mp4)[^"']*)["']""",
+                RegexOption.IGNORE_CASE)
+                .findAll(text).forEach { m ->
+                    absolutizePlayerUrl(m.groupValues[1], candidate)?.let { found += it }
                 }
-            }.onFailure {
-                Log.d(WDT_TAG, "Yerleşik extractor hata: " + it.message)
+
+            Log.d(WDT_TAG, "Vidmoly: $candidate -> html=${html.length} medya=${found.size}")
+            if (found.isEmpty()) {
+                if (html.length < 1500) Log.d(WDT_TAG, "Vidmoly gövde: ${html.take(300)}")
+                continue
+            }
+            for (m in found) {
+                emitStream(m, streamReferer, label, mediaType(m), emit)
+                got = true
+            }
+            if (got) break
+        }
+        return got
+    }
+
+    // ---------------- VK video_ext ----------------
+    private suspend fun resolveVk(
+        embedUrl: String,
+        label: String,
+        emit: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val candidates = LinkedHashSet<String>()
+        candidates += embedUrl
+        candidates += embedUrl.replace("vk.com/video_ext.php", "vkvideo.ru/video_ext.php")
+        val agents = listOf(
+            USER_AGENT,
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) " +
+                "Chrome/124.0.0.0 Mobile Safari/537.36",
+        )
+
+        var got = false
+        for (candidate in candidates) {
+            for (ua in agents) {
+                val html = runCatching {
+                    app.get(
+                        candidate,
+                        headers = mapOf(
+                            "User-Agent" to ua,
+                            "Referer" to "https://vk.com/",
+                            "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8",
+                            "Accept" to "text/html,application/xhtml+xml,*/*;q=0.8",
+                        ),
+                        referer = "https://vk.com/",
+                        allowRedirects = true,
+                    ).text
+                }.getOrNull() ?: continue
+
+                val text = unescapeJs(html)
+                val hlsList = linkedSetOf<String>()
+                Regex(""""(?:hls|hls_ondemand|hls_live|hls_fmp4)"\s*:\s*"(https?://[^"]+)"""")
+                    .findAll(text).forEach { hlsList += it.groupValues[1] }
+                val mp4List = linkedMapOf<String, String>()
+                Regex(""""url(\d{3,4})"\s*:\s*"(https?://[^"]+)"""")
+                    .findAll(text).forEach { mp4List[it.groupValues[2]] = it.groupValues[1] }
+                if (hlsList.isEmpty() && mp4List.isEmpty()) {
+                    mediaRegex.findAll(text).forEach { m ->
+                        if (m.value.contains(".m3u8", true)) hlsList += m.value
+                        else mp4List[m.value] = ""
+                    }
+                }
+
+                Log.d(WDT_TAG, "VK: $candidate -> html=${html.length} hls=${hlsList.size} mp4=${mp4List.size}")
+                if (hlsList.isEmpty() && mp4List.isEmpty()) {
+                    Log.d(WDT_TAG, "VK gövde: ${html.take(300).replace("\n", " ")}")
+                    continue
+                }
+                for (h in hlsList) {
+                    emitStream(h, "https://vk.com/", "$label HLS", ExtractorLinkType.M3U8, emit)
+                    got = true
+                }
+                for ((u, q) in mp4List) {
+                    emitStream(u, "https://vk.com/", if (q.isBlank()) label else "$label ${q}p",
+                        ExtractorLinkType.VIDEO, emit)
+                    got = true
+                }
+                if (got) return true
             }
         }
+        return got
+    }
 
-        // WDT player: const qualities = [...] -> redirect -> gerçek medya URL.
-        if (!emitted) {
-            runCatching {
-                emitted = resolveQualityPlayer(
-                    normalized,
-                    referer,
-                    sourceName,
-                    subtitleCallback,
-                    callback
-                ) || emitted
-            }.onFailure {
-                Log.d(WDT_TAG, "qualities çözümleme hatası: " + it.message)
-            }
-        }
-
-        if (emitted) return true
-
+    // ---------------- Genel çözücü (Abstream, Mate, Turbovio, vb. yedek) ----------------
+    private suspend fun resolveGeneric(
+        url: String,
+        referer: String,
+        label: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        emit: (ExtractorLink) -> Unit,
+        depth: Int,
+    ): Boolean {
         val response = runCatching {
             app.get(
-                normalized,
+                url,
                 headers = mapOf(
                     "User-Agent" to USER_AGENT,
                     "Referer" to referer,
@@ -785,266 +1048,101 @@ class WebDramaTurkey2 : MainAPI() {
                 allowRedirects = true,
             )
         }.getOrNull() ?: return false
-
         if (!response.isSuccessful) return false
 
         val html = response.text
-        val directCandidates = linkedSetOf<String>()
-
-        Regex(
-            """https?://[^"'<>\s]+(?:\/[^"'<>\s]*)*\.(?:m3u8|mp4|mpd)(?:\?[^"'<>\s]*)?""",
-            RegexOption.IGNORE_CASE
-        ).findAll(html)
-            .map { it.value.replace("\\/", "/").replace("\u0026", "&") }
-            .forEach { directCandidates += it }
-
-        Regex(
-            """["'](?:file|src|url|source|videoSource|securedLink)["']?\s*[:=]\s*["']([^"']+)["']""",
-            RegexOption.IGNORE_CASE
-        ).findAll(html)
-            .map { it.groupValues[1].replace("\\/", "/").replace("\u0026", "&") }
-            .filter {
-                it.contains(".m3u8", true) ||
-                it.contains(".mp4", true) ||
-                it.contains(".mpd", true)
-            }
-            .forEach { raw ->
-                fixUrlNull(raw)?.let { directCandidates += it }
-            }
-
-        response.document.select("video[src], source[src], source[data-src]").forEach { el ->
-            val raw = el.attr("data-src").ifBlank { el.attr("src") }
-            fixUrlNull(raw)?.let { candidate ->
-                if (
-                    candidate.contains(".m3u8", true) ||
-                    candidate.contains(".mp4", true) ||
-                    candidate.contains(".mpd", true)
-                ) {
-                    directCandidates += candidate
-                }
-            }
+        if (
+            html.contains("no longer available", true) ||
+            html.contains("video not found", true) ||
+            html.contains("file not found", true)
+        ) {
+            Log.d(WDT_TAG, "Dosya silinmiş/süresi dolmuş: $url")
+            return false
         }
 
-        for (stream in directCandidates) {
-            val type = when {
-                stream.contains(".mpd", true) -> ExtractorLinkType.DASH
-                stream.contains(".m3u8", true) -> ExtractorLinkType.M3U8
-                else -> ExtractorLinkType.VIDEO
+        if (scrapeMedia(html, url, label, subtitleCallback, emit)) return true
+
+        val frames = response.document.select("iframe[src], iframe[data-src]")
+            .mapNotNull {
+                val raw: String = it.firstAttr("data-src", "src")
+                fixUrlNull(raw)
             }
-
-            runCatching {
-                callback(
-                    newExtractorLink(
-                        source = name,
-                        name = "$name - $sourceName",
-                        url = stream,
-                        type = type,
-                    ) {
-                        quality = Qualities.Unknown.value
-                        this.referer = normalized
-                        headers = mapOf(
-                            "User-Agent" to USER_AGENT,
-                            "Referer" to normalized,
-                        )
-                    }
-                )
-                emitted = true
-            }
-        }
-
-        if (!emitted) {
-            val nestedFrames = response.document
-                .select("iframe[src], iframe[data-src]")
-                .mapNotNull { frame ->
-                    val raw = frame.attr("data-src").ifBlank { frame.attr("src") }
-                    fixUrlNull(raw)
-                }
-                .filter { it.isNotBlank() }
-                .distinct()
-                .filterNot { it == normalized }
-
-            for (nested in nestedFrames) {
-                if (
-                    resolveIframe(
-                        nested,
-                        normalized,
-                        sourceName,
-                        subtitleCallback,
-                        callback,
-                        depth + 1,
-                    )
-                ) {
-                    emitted = true
-                    break
-                }
-            }
-        }
-
-        Regex(
-            """https?://[^"'<>\s]+(?:\/[^"'<>\s]*)*\.(?:vtt|srt)(?:\?[^"'<>\s]*)?""",
-            RegexOption.IGNORE_CASE
-        ).findAll(html)
-            .map { it.value.replace("\\/", "/").replace("\u0026", "&") }
+            .filter { it != url && !it.startsWith("about:") }
             .distinct()
-            .forEach { sub ->
-                runCatching {
-                    subtitleCallback(SubtitleFile("Türkçe", sub))
-                }
-            }
-
-        return emitted
+        for (frame in frames) {
+            if (resolveHost(frame, url, label, subtitleCallback, emit, depth + 1)) return true
+        }
+        return false
     }
 
-    private suspend fun resolveQualityPlayer(
-        playerUrl: String,
-        referer: String,
-        sourceName: String,
+    private suspend fun scrapeMedia(
+        html: String,
+        pageUrl: String,
+        label: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
+        emit: (ExtractorLink) -> Unit,
     ): Boolean {
-        val response = app.get(
-            playerUrl,
-            headers = mapOf(
-                "User-Agent" to USER_AGENT,
-                "Referer" to referer,
-                "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            ),
-            referer = referer,
-            allowRedirects = true,
-            cacheTime = 0,
-        )
+        var text = html
+        if (text.contains("eval(function(p,a,c,k,e", true)) {
+            text += "\n" + runCatching { getAndUnpack(html) }.getOrDefault("")
+        }
+        text = text.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
 
-        if (!response.isSuccessful) return false
+        val medias = linkedSetOf<String>()
+        Regex("""https?://[^\s"'<>\\]+?\.(?:m3u8|mp4|mpd)(?:\?[^\s"'<>\\]*)?""",
+            RegexOption.IGNORE_CASE)
+            .findAll(text).forEach { medias += it.value }
+        Regex("""["'](?:file|src|url|source|videoSource)["']?\s*[:=]\s*["']([^"']+\.(?:m3u8|mp4|mpd)[^"']*)["']""",
+            RegexOption.IGNORE_CASE)
+            .findAll(text).forEach { m ->
+                absolutizePlayerUrl(m.groupValues[1], pageUrl)?.let { medias += it }
+            }
 
-        val html = response.text
-        var emitted = false
-
-        // Bazı player'larda gerçek medya adresleri:
-        // const qualities = [{ "name": "720p", "url": "/redirect/..." }, ...];
-        val qualityUrls = linkedSetOf<String>()
-
-        val qualitiesBlock = Regex(
-            """(?:const|let|var)\s+qualities\s*=\s*(\[.*?\])\s*;""",
-            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
-        ).find(html)?.groupValues?.getOrNull(1)
-
-        val qualitySource = qualitiesBlock ?: html
-
-        Regex(
-            """["'](?:url|file|src)["']\s*:\s*["']([^"']+)["']""",
-            RegexOption.IGNORE_CASE
-        ).findAll(qualitySource).forEach { match ->
-            val raw = match.groupValues[1]
-                .replace("\\/","/")
-                .replace("\\u0026","&")
-            absolutizePlayerUrl(raw, playerUrl)?.let { qualityUrls += it }
+        var got = false
+        for (media in medias) {
+            emitStream(media, pageUrl, label, mediaType(media), emit)
+            got = true
         }
 
-        // En yüksek kalite genellikle dizinin sonunda geliyor.
-        for (qualityUrl in qualityUrls.toList().asReversed()) {
-            Log.d(WDT_TAG, "Quality URL: " + qualityUrl)
+        Regex("""https?://[^\s"'<>\\]+?\.(?:vtt|srt)(?:\?[^\s"'<>\\]*)?""", RegexOption.IGNORE_CASE)
+            .findAll(text).map { it.value }.distinct().forEach { sub ->
+                runCatching { subtitleCallback(SubtitleFile("Türkçe", sub)) }
+            }
+        return got
+    }
 
-            val redirectResponse = runCatching {
-                app.get(
-                    qualityUrl,
-                    headers = mapOf(
-                        "User-Agent" to USER_AGENT,
-                        "Referer" to playerUrl,
-                    ),
-                    referer = playerUrl,
-                    allowRedirects = false,
+    private fun mediaType(url: String, hlsHint: Boolean = false): ExtractorLinkType = when {
+        url.contains(".mpd", true) -> ExtractorLinkType.DASH
+        hlsHint || url.contains(".m3u8", true) || url.contains("master.txt", true) ->
+            ExtractorLinkType.M3U8
+        else -> ExtractorLinkType.VIDEO
+    }
+
+    private suspend fun emitStream(
+        url: String,
+        referer: String,
+        label: String,
+        type: ExtractorLinkType,
+        emit: (ExtractorLink) -> Unit,
+    ) {
+        val effRef = if (url.contains("vmpx.online", true) || url.contains("vidmoly", true))
+            "https://vidmoly.biz/" else referer
+        emit(
+            newExtractorLink(
+                source = name,
+                name = "$name - $label",
+                url = url,
+                type = type,
+            ) {
+                quality = Qualities.Unknown.value
+                this.referer = effRef
+                headers = mapOf(
+                    "User-Agent" to USER_AGENT,
+                    "Referer" to effRef,
+                    "Origin" to effRef.trimEnd('/'),
                 )
-            }.getOrNull()
-
-            val location = redirectResponse?.headers?.get("Location")
-                ?.replace("\\/","/")
-                ?.replace("\\u0026","&")
-
-            val finalUrl = when {
-                !location.isNullOrBlank() ->
-                    absolutizePlayerUrl(location, playerUrl)
-                qualityUrl.contains(".m3u8", true) ||
-                    qualityUrl.contains(".mp4", true) ||
-                    qualityUrl.contains(".mpd", true) ->
-                    qualityUrl
-                else -> null
             }
-
-            if (finalUrl.isNullOrBlank()) continue
-
-            val type = when {
-                finalUrl.contains(".mpd", true) -> ExtractorLinkType.DASH
-                finalUrl.contains(".m3u8", true) -> ExtractorLinkType.M3U8
-                else -> ExtractorLinkType.VIDEO
-            }
-
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name = "$name - $sourceName",
-                    url = finalUrl,
-                    type = type,
-                ) {
-                    quality = Qualities.Unknown.value
-                    this.referer = playerUrl
-                    headers = mapOf(
-                        "User-Agent" to USER_AGENT,
-                        "Referer" to playerUrl,
-                    )
-                }
-            )
-
-            Log.d(WDT_TAG, "Gerçek medya URL bulundu: " + finalUrl)
-            emitted = true
-            break
-        }
-
-        // Player sayfasında doğrudan m3u8/mp4/mpd bulunuyorsa ayrıca dene.
-        if (!emitted) {
-            Regex(
-                """https?://[^"'<>\\s]+\.(?:m3u8|mp4|mpd)(?:\?[^"'<()>\s]*)?""",
-                RegexOption.IGNORE_CASE
-            ).findAll(html)
-                .map { it.value.replace("\\/","/").replace("\u0026","&") }
-                .distinct()
-                .forEach { stream ->
-                    val type = when {
-                        stream.contains(".mpd", true) -> ExtractorLinkType.DASH
-                        stream.contains(".m3u8", true) -> ExtractorLinkType.M3U8
-                        else -> ExtractorLinkType.VIDEO
-                    }
-
-                    callback(
-                        newExtractorLink(
-                            source = name,
-                            name = "$name - $sourceName",
-                            url = stream,
-                            type = type,
-                        ) {
-                            quality = Qualities.Unknown.value
-                            this.referer = playerUrl
-                            headers = mapOf(
-                                "User-Agent" to USER_AGENT,
-                                "Referer" to playerUrl,
-                            )
-                        }
-                    )
-                    emitted = true
-                }
-        }
-
-        // Altyazı
-        Regex(
-            """https?://[^"'<>\s]+\\.(?:vtt|srt)(?:\\?[^"'<>\s]*)?""",
-            RegexOption.IGNORE_CASE
-        ).findAll(html)
-            .map { it.value.replace("\\/","/").replace("\u0026","&") }
-            .distinct()
-            .forEach { subtitle ->
-                runCatching { subtitleCallback(SubtitleFile("Türkçe", subtitle)) }
-            }
-
-        return emitted
+        )
     }
 
     private fun absolutizePlayerUrl(raw: String, base: String): String? {
