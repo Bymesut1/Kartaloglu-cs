@@ -541,6 +541,11 @@ class WebDramaTurkey2 : MainAPI() {
 
         val pageResp = fetchPage(data) ?: return false
         val document = pageResp.document
+        val pageCookies: Map<String, String> = pageResp.cookies
+        val csrfEl = document.selectFirst("meta[name=csrf-token]")
+        val csrf: String = if (csrfEl != null) csrfEl.attr("content") else ""
+        Log.d(WDT_TAG, "Sayfa çerezleri: ${pageCookies.keys} | csrf=${csrf.isNotBlank()}")
+        val blocked = BooleanArray(1)
 
         val seen = HashSet<String>()
         var total = 0
@@ -574,8 +579,9 @@ class WebDramaTurkey2 : MainAPI() {
 
         // 1) Hedef 4 kaynak
         for ((embedId, label) in primary) {
+            if (blocked[0]) break
             Log.d(WDT_TAG, "Kaynak deneniyor: $label | embedId=$embedId")
-            val iframeUrl = fetchIframeWithRetry(embedId, label, data) ?: continue
+            val iframeUrl = fetchIframeWithRetry(embedId, label, data, pageCookies, csrf, blocked) ?: continue
             val host = hostOf(iframeUrl)
             val kind = wantedKind(host)
             Log.d(WDT_TAG, "Kaynak adresi: $label -> $iframeUrl (kind=$kind)")
@@ -599,8 +605,8 @@ class WebDramaTurkey2 : MainAPI() {
                 runCatching { resolveFallback(url, "$mainUrl/", label, subtitleCallback, emit, 0) }
             }
             for ((embedId, label) in secondary) {
-                if (total > 0) break
-                val iframeUrl = fetchIframeWithRetry(embedId, label, data) ?: continue
+                if (total > 0 || blocked[0]) break
+                val iframeUrl = fetchIframeWithRetry(embedId, label, data, pageCookies, csrf, blocked) ?: continue
                 runCatching { resolveFallback(iframeUrl, "$mainUrl/", label, subtitleCallback, emit, 0) }
             }
         }
@@ -632,13 +638,22 @@ class WebDramaTurkey2 : MainAPI() {
         embedId: String,
         label: String,
         pageUrl: String,
+        pageCookies: Map<String, String>,
+        csrf: String,
+        blocked: BooleanArray,
     ): String? {
-        for (attempt in 1..3) {
+        for (attempt in 1..2) {
             try {
-                return fetchIframeUrl(embedId, label, pageUrl)
+                return fetchIframeUrl(embedId, label, pageUrl, pageCookies, csrf)
             } catch (e: EmbedChallengeException) {
                 Log.d(WDT_TAG, "Kilit/doğrulama ($label) deneme $attempt")
-                if (attempt < 3) Thread.sleep(2500L * attempt)
+                if (attempt < 2) {
+                    Thread.sleep(6000L)
+                } else {
+                    // Site doğrulama istiyor: istek yağdırmayı bırak
+                    blocked[0] = true
+                    Log.w(WDT_TAG, "Site doğrulaması devrede, kalan kaynaklar atlandı")
+                }
             } catch (e: kotlin.coroutines.cancellation.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -654,17 +669,21 @@ class WebDramaTurkey2 : MainAPI() {
         embedId: String,
         label: String,
         pageUrl: String,
+        pageCookies: Map<String, String>,
+        csrf: String,
     ): String? {
         val ajaxHeaders = HashMap<String, String>()
         ajaxHeaders["User-Agent"] = USER_AGENT
         ajaxHeaders["X-Requested-With"] = "XMLHttpRequest"
         ajaxHeaders["Referer"] = pageUrl
         ajaxHeaders["Accept"] = "*/*"
+        if (csrf.isNotBlank()) ajaxHeaders["X-CSRF-TOKEN"] = csrf
         val ajax = throttled(700) {
             app.post(
                 "$mainUrl/ajax/embed",
                 headers = ajaxHeaders,
                 referer = pageUrl,
+                cookies = pageCookies,
                 data = mapOf("id" to embedId),
                 cacheTime = 0,
             )
@@ -673,7 +692,7 @@ class WebDramaTurkey2 : MainAPI() {
         if (body.contains("challenges.cloudflare.com", true) ||
             body.contains("cf-turnstile", true)
         ) {
-            Log.d(WDT_TAG, "Turnstile doğrulaması istendi: $label")
+            Log.d(WDT_TAG, "Turnstile doğrulaması istendi: $label | HTTP ${ajax.code} | ${body.take(300).replace("\n", " ")}")
             throw EmbedChallengeException(true)
         }
         if (!ajax.isSuccessful) {
@@ -704,6 +723,7 @@ class WebDramaTurkey2 : MainAPI() {
                 first,
                 headers = mapOf("User-Agent" to USER_AGENT, "Referer" to pageUrl),
                 referer = pageUrl,
+                cookies = pageCookies,
                 allowRedirects = true,
                 cacheTime = 0,
             )
@@ -1012,7 +1032,10 @@ class WebDramaTurkey2 : MainAPI() {
                 }
 
             Log.d(WDT_TAG, "Vidmoly: $candidate -> html=${html.length} medya=${found.size}")
-            if (found.isEmpty()) continue
+            if (found.isEmpty()) {
+                if (html.length < 3000) Log.d(WDT_TAG, "Vidmoly gövde: ${html.take(250).replace("\n", " ")}")
+                continue
+            }
 
             var got = false
             for (m in found) {
