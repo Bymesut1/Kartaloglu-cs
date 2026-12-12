@@ -9,6 +9,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import com.lagradost.nicehttp.NiceResponse
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.net.URLEncoder
 
 private const val WDT_TAG = "WebDramaTurkey2"
@@ -25,6 +29,41 @@ private fun Element.firstAttr(vararg names: String): String {
         if (v.isNotBlank()) return v
     }
     return ""
+}
+
+// ---- Site istek sınırlayıcı: site arka arkaya gelen isteklere Turnstile/embed-lock ile cevap veriyor ----
+private val siteMutex = Mutex()
+private var lastSiteCall = 0L
+
+private suspend fun <T> throttled(minGapMs: Long, block: suspend () -> T): T =
+    siteMutex.withLock {
+        val wait = minGapMs - (System.currentTimeMillis() - lastSiteCall)
+        if (wait > 0) delay(wait)
+        try {
+            block()
+        } finally {
+            lastSiteCall = System.currentTimeMillis()
+        }
+    }
+
+private class EmbedChallengeException(val turnstile: Boolean) : Exception("embed challenge")
+
+private fun looksChallengedPage(text: String): Boolean =
+    text.length < 20000 &&
+        (text.contains("challenges.cloudflare.com", true) || text.contains("Just a moment", true))
+
+private fun sourcePriority(label: String): Int = when {
+    label.contains("WDT", true) -> 0
+    label.contains("Odnoklassniki", true) -> 1
+    label.contains("VK", true) -> 2
+    label.contains("Moly", true) -> 3
+    label.contains("Moon", true) -> 4
+    label.contains("Abstream", true) -> 5
+    label.contains("Abyss", true) -> 6
+    label.contains("Turbovio", true) -> 7
+    label.contains("Mate", true) -> 8
+    label.contains("P2P", true) -> 9
+    else -> 10
 }
 
 class WebDramaTurkey2 : MainAPI() {
@@ -68,6 +107,25 @@ class WebDramaTurkey2 : MainAPI() {
         "Referer" to "$mainUrl/",
     )
 
+    private suspend fun fetchPage(url: String, referer: String = "$mainUrl/"): NiceResponse? {
+        for (attempt in 0 until 3) {
+            val r = runCatching {
+                throttled(450) {
+                    app.get(
+                        url,
+                        headers = pageHeaders,
+                        referer = referer,
+                        allowRedirects = true,
+                    )
+                }
+            }.getOrNull()
+            if (r != null && r.isSuccessful && !looksChallengedPage(r.text)) return r
+            Log.d(WDT_TAG, "fetchPage tekrar ($attempt): $url")
+            delay(1500L * (attempt + 1))
+        }
+        return null
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val data = request.data
         val url = if (data == "$mainUrl/") {
@@ -78,14 +136,7 @@ class WebDramaTurkey2 : MainAPI() {
 
         Log.d(WDT_TAG, "getMainPage: $url")
 
-        val document = runCatching {
-            app.get(
-                url,
-                headers = pageHeaders,
-                referer = "$mainUrl/",
-                allowRedirects = true,
-            ).document
-        }.getOrNull() ?: return newHomePageResponse(
+        val document = fetchPage(url)?.document ?: return newHomePageResponse(
             request.name,
             emptyList(),
             false,
@@ -248,16 +299,7 @@ class WebDramaTurkey2 : MainAPI() {
 
         val merged = LinkedHashMap<String, SearchResponse>()
         for (url in urls) {
-            val document = runCatching {
-                app.get(
-                    url,
-                    headers = pageHeaders,
-                    referer = "$mainUrl/",
-                    allowRedirects = true,
-                ).document
-            }.onFailure {
-                Log.w(WDT_TAG, "Arama isteği başarısız: $url", it)
-            }.getOrNull() ?: continue
+            val document = fetchPage(url)?.document ?: continue
 
             val items = document.select("div.tab-pane:not(#actors) div.col, div.col")
                 .mapNotNull { it.toSearchResult() }
@@ -289,14 +331,7 @@ class WebDramaTurkey2 : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         val pageUrl = fixUrlNull(url) ?: return null
-        val document = runCatching {
-            app.get(
-                pageUrl,
-                headers = pageHeaders,
-                referer = "$mainUrl/",
-                allowRedirects = true,
-            ).document
-        }.getOrNull() ?: return null
+        val document = fetchPage(pageUrl)?.document ?: return null
 
         val title = document.selectFirst("h1")?.text()?.trim()
             ?: document.title().substringBefore("İzle").trim()
@@ -482,14 +517,11 @@ class WebDramaTurkey2 : MainAPI() {
     ): Boolean {
         Log.d(WDT_TAG, "loadLinks: $data")
 
-        val document = runCatching {
-            app.get(
-                data,
-                headers = pageHeaders,
-                referer = "$mainUrl/",
-                allowRedirects = true,
-            ).document
-        }.getOrNull() ?: return false
+        val pageResp = fetchPage(data) ?: return false
+        val document = pageResp.document
+        val pageCookies: Map<String, String> = pageResp.cookies
+        val csrfEl = document.selectFirst("meta[name=csrf-token]")
+        val csrf: String = if (csrfEl != null) csrfEl.attr("content") else ""
 
         val seen = HashSet<String>()
         var total = 0
@@ -512,12 +544,32 @@ class WebDramaTurkey2 : MainAPI() {
         }
         Log.d(WDT_TAG, "Bulunan kaynak sayısı: ${sources.size}")
 
-        for ((embedId, label) in sources) {
-            Log.d(WDT_TAG, "Kaynak deneniyor: $label | embedId=$embedId")
-            runCatching {
-                resolveSource(embedId, label, data, subtitleCallback, emit)
-            }.onFailure {
-                Log.w(WDT_TAG, "Kaynak hatası ($label): ${it.message}")
+        var blocked = false
+        var consecutiveLocks = 0
+        for ((embedId, label) in sources.entries.sortedBy { sourcePriority(it.value) }) {
+            if (blocked) break
+            var tries = 0
+            while (tries < 2) {
+                tries++
+                Log.d(WDT_TAG, "Kaynak deneniyor: $label | embedId=$embedId (deneme $tries)")
+                val ex = runCatching {
+                    resolveSource(embedId, label, data, pageCookies, csrf, subtitleCallback, emit)
+                }.exceptionOrNull()
+                if (ex is EmbedChallengeException) {
+                    if (tries < 2) {
+                        delay(3500)
+                        continue
+                    }
+                    consecutiveLocks++
+                    if (ex.turnstile || consecutiveLocks >= 3) {
+                        Log.w(WDT_TAG, "Site doğrulaması/kilit devrede, kalan kaynaklar atlandı")
+                        blocked = true
+                    }
+                } else {
+                    consecutiveLocks = 0
+                    if (ex != null) Log.w(WDT_TAG, "Kaynak hatası ($label): ${ex.message}")
+                }
+                break
             }
         }
 
@@ -548,34 +600,45 @@ class WebDramaTurkey2 : MainAPI() {
         embedId: String,
         label: String,
         pageUrl: String,
+        pageCookies: Map<String, String>,
+        csrf: String,
         subtitleCallback: (SubtitleFile) -> Unit,
         emit: (ExtractorLink) -> Unit,
     ): Boolean {
-        val ajax = app.post(
-            "$mainUrl/ajax/embed",
-            headers = mapOf(
-                "User-Agent" to USER_AGENT,
-                "X-Requested-With" to "XMLHttpRequest",
-                "Referer" to pageUrl,
-                "Accept" to "*/*",
-            ),
-            referer = pageUrl,
-            data = mapOf("id" to embedId),
-            cacheTime = 0,
-        )
-        if (!ajax.isSuccessful) return false
-        val body = ajax.text
-
-        // Kilitli kaynak: gövdede yine de iframe/medya varsa dene, yoksa logla.
-        if (body.contains("embed-lock", true) &&
-            !body.contains("<iframe", true) &&
-            !Regex("""https?://[^\s"'<>]+""").containsMatchIn(
-                body.replace(Regex("""https?://(?:www\.)?webdramaturkey2\.com[^\s"'<>]*"""), "")
+        val ajaxHeaders = HashMap<String, String>()
+        ajaxHeaders["User-Agent"] = USER_AGENT
+        ajaxHeaders["X-Requested-With"] = "XMLHttpRequest"
+        ajaxHeaders["Referer"] = pageUrl
+        ajaxHeaders["Origin"] = mainUrl
+        ajaxHeaders["Accept"] = "*/*"
+        if (csrf.isNotBlank()) {
+            ajaxHeaders["X-CSRF-TOKEN"] = csrf
+            ajaxHeaders["X-CSRF-Token"] = csrf
+        }
+        val ajax = throttled(1100) {
+            app.post(
+                "$mainUrl/ajax/embed",
+                headers = ajaxHeaders,
+                referer = pageUrl,
+                cookies = pageCookies,
+                data = mapOf("id" to embedId),
+                cacheTime = 0,
             )
+        }
+        val body = ajax.text
+        if (body.contains("challenges.cloudflare.com", true) ||
+            body.contains("cf-turnstile", true)
         ) {
+            Log.d(WDT_TAG, "Turnstile doğrulaması istendi: $label")
+            throw EmbedChallengeException(true)
+        }
+        if (!ajax.isSuccessful) return false
+
+        // Kilitli kaynak: gövdede iframe yoksa kilit say (kısa süre sonra tekrar denenir)
+        if (body.contains("embed-lock", true) && !body.contains("<iframe", true)) {
             val snippet = Jsoup.parse(body).text().take(160)
             Log.d(WDT_TAG, "Kaynak kilitli/kapalı: $label | $snippet")
-            return false
+            throw EmbedChallengeException(false)
         }
 
         // DÜZELTME: jspecify @Nullable hatası için tipler açıkça String yapıldı.
@@ -593,13 +656,16 @@ class WebDramaTurkey2 : MainAPI() {
             return resolveHost(first, "$mainUrl/", label, subtitleCallback, emit, 0)
         }
 
-        val videoResponse = app.get(
-            first,
-            headers = mapOf("User-Agent" to USER_AGENT, "Referer" to pageUrl),
-            referer = pageUrl,
-            allowRedirects = true,
-            cacheTime = 0,
-        )
+        val videoResponse = throttled(500) {
+            app.get(
+                first,
+                headers = mapOf("User-Agent" to USER_AGENT, "Referer" to pageUrl),
+                referer = pageUrl,
+                cookies = pageCookies,
+                allowRedirects = true,
+                cacheTime = 0,
+            )
+        }
         if (!videoResponse.isSuccessful) return false
         val videoHtml = videoResponse.text
 
@@ -633,6 +699,7 @@ class WebDramaTurkey2 : MainAPI() {
         if (depth > 2) return false
         val u = fixUrlNull(url.trim().replace("\\/", "/").replace("&amp;", "&")) ?: return false
         if (u.startsWith("about:") || u.contains("/yok.html", true)) return false
+        if (u.contains("cloudflare.com", true)) return false
 
         val host = runCatching { java.net.URI(u).host.orEmpty().lowercase() }.getOrDefault("")
         if (host.isBlank()) return false
@@ -870,6 +937,10 @@ class WebDramaTurkey2 : MainAPI() {
         val hls = Regex(""""hls"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
         if (!hls.isNullOrBlank()) {
             emitStream(hls, "https://vk.com/", "$label HLS", ExtractorLinkType.M3U8, emit)
+            got = true
+        }
+        Regex(""""(?:hls_ondemand|hls_live)"\s*:\s*"([^"]+)"""").findAll(html).forEach { m ->
+            emitStream(m.groupValues[1], "https://vk.com/", "$label HLS", ExtractorLinkType.M3U8, emit)
             got = true
         }
         Regex(""""url(\d{3,4})"\s*:\s*"([^"]+)"""").findAll(html).forEach { m ->
