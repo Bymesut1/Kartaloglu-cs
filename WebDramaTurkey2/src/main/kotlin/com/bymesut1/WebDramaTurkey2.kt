@@ -566,9 +566,15 @@ class WebDramaTurkey2 : MainAPI() {
         if (!ajax.isSuccessful) return false
         val body = ajax.text
 
-        // "UQ ... kapatıldı" gibi kilitli kaynaklar
-        if (body.contains("embed-lock", true)) {
-            Log.d(WDT_TAG, "Kaynak kilitli/kapalı: $label")
+        // Kilitli kaynak: gövdede yine de iframe/medya varsa dene, yoksa logla.
+        if (body.contains("embed-lock", true) &&
+            !body.contains("<iframe", true) &&
+            !Regex("""https?://[^\s"'<>]+""").containsMatchIn(
+                body.replace(Regex("""https?://(?:www\.)?webdramaturkey2\.com[^\s"'<>]*"""), "")
+            )
+        ) {
+            val snippet = Jsoup.parse(body).text().take(160)
+            Log.d(WDT_TAG, "Kaynak kilitli/kapalı: $label | $snippet")
             return false
         }
 
@@ -640,6 +646,9 @@ class WebDramaTurkey2 : MainAPI() {
                 host.contains("bulgu.net") -> resolveBulgu(u, label, emit)
                 host.endsWith("upns.online") || host.contains("playerp2p") ->
                     resolveP2p(u, label, emit)
+                host.contains("vidmoly") -> resolveVidmoly(u, label, emit)
+                host.contains("vk.com") || host.contains("vkvideo") ->
+                    resolveVk(u, label, emit)
                 else -> false
             }
         }.getOrDefault(false)
@@ -819,6 +828,58 @@ class WebDramaTurkey2 : MainAPI() {
         return got
     }
 
+    // ---------------- Vidmoly (tek tırnaklı JSON'a dayanıklı) ----------------
+    private suspend fun resolveVidmoly(
+        embedUrl: String,
+        label: String,
+        emit: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val origin = "https://vidmoly.biz/"
+        val html = app.get(
+            embedUrl,
+            headers = mapOf("User-Agent" to USER_AGENT, "Referer" to "$mainUrl/"),
+            referer = "$mainUrl/",
+        ).text
+        val text = html.replace("\\/", "/")
+        var got = false
+        Regex("""["']?file["']?\s*:\s*["'](https?://[^"']+?\.(?:m3u8|mp4)[^"']*)["']""",
+            RegexOption.IGNORE_CASE)
+            .findAll(text).map { it.groupValues[1] }.distinct().forEach { m ->
+                emitStream(m, origin, label, mediaType(m), emit)
+                got = true
+            }
+        return got
+    }
+
+    // ---------------- VK video_ext ----------------
+    private suspend fun resolveVk(
+        embedUrl: String,
+        label: String,
+        emit: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val html = app.get(
+            embedUrl,
+            headers = mapOf(
+                "User-Agent" to USER_AGENT,
+                "Referer" to "https://vk.com/",
+                "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8",
+            ),
+            referer = "https://vk.com/",
+        ).text.replace("\\/", "/")
+        var got = false
+        val hls = Regex(""""hls"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
+        if (!hls.isNullOrBlank()) {
+            emitStream(hls, "https://vk.com/", "$label HLS", ExtractorLinkType.M3U8, emit)
+            got = true
+        }
+        Regex(""""url(\d{3,4})"\s*:\s*"([^"]+)"""").findAll(html).forEach { m ->
+            emitStream(m.groupValues[2], "https://vk.com/", "$label ${m.groupValues[1]}p",
+                ExtractorLinkType.VIDEO, emit)
+            got = true
+        }
+        return got
+    }
+
     // ---------------- Genel çözücü (Abstream, Mate, Turbovio, vb. yedek) ----------------
     private suspend fun resolveGeneric(
         url: String,
@@ -917,6 +978,8 @@ class WebDramaTurkey2 : MainAPI() {
         type: ExtractorLinkType,
         emit: (ExtractorLink) -> Unit,
     ) {
+        val effRef = if (url.contains("vmpx.online", true) || url.contains("vidmoly", true))
+            "https://vidmoly.biz/" else referer
         emit(
             newExtractorLink(
                 source = name,
@@ -925,10 +988,11 @@ class WebDramaTurkey2 : MainAPI() {
                 type = type,
             ) {
                 quality = Qualities.Unknown.value
-                this.referer = referer
+                this.referer = effRef
                 headers = mapOf(
                     "User-Agent" to USER_AGENT,
-                    "Referer" to referer,
+                    "Referer" to effRef,
+                    "Origin" to effRef.trimEnd('/'),
                 )
             }
         )
