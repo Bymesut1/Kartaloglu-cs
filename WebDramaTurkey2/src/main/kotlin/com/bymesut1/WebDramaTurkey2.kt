@@ -6,9 +6,6 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.NiceResponse
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
@@ -29,19 +26,20 @@ private fun Element.firstAttr(vararg names: String): String {
 }
 
 // ---- Site istek sınırlayıcı: arka arkaya gelen isteklere site kilit/doğrulama ile cevap veriyor ----
-private val siteMutex = Mutex()
+private val siteLock = java.util.concurrent.Semaphore(1)
 private var lastSiteCall = 0L
 
-private suspend fun <T> throttled(minGapMs: Long, block: suspend () -> T): T =
-    siteMutex.withLock {
+private suspend fun <T> throttled(minGapMs: Long, block: suspend () -> T): T {
+    siteLock.acquire()
+    try {
         val wait = minGapMs - (System.currentTimeMillis() - lastSiteCall)
-        if (wait > 0) delay(wait)
-        try {
-            block()
-        } finally {
-            lastSiteCall = System.currentTimeMillis()
-        }
+        if (wait > 0) Thread.sleep(wait)
+        return block()
+    } finally {
+        lastSiteCall = System.currentTimeMillis()
+        siteLock.release()
     }
+}
 
 private class EmbedChallengeException(val turnstile: Boolean) : Exception("embed challenge")
 
@@ -143,7 +141,7 @@ class WebDramaTurkey2 : MainAPI() {
             }.getOrNull()
             if (r != null && r.isSuccessful && !looksChallengedPage(r.text)) return r
             Log.d(WDT_TAG, "fetchPage tekrar ($attempt): $url")
-            delay(1500L * (attempt + 1))
+            Thread.sleep(1500L * (attempt + 1))
         }
         return null
     }
@@ -640,8 +638,8 @@ class WebDramaTurkey2 : MainAPI() {
                 return fetchIframeUrl(embedId, label, pageUrl)
             } catch (e: EmbedChallengeException) {
                 Log.d(WDT_TAG, "Kilit/doğrulama ($label) deneme $attempt")
-                if (attempt < 3) delay(2500L * attempt)
-            } catch (e: kotlinx.coroutines.CancellationException) {
+                if (attempt < 3) Thread.sleep(2500L * attempt)
+            } catch (e: kotlin.coroutines.cancellation.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w(WDT_TAG, "Kaynak hatası ($label): ${e.message}")
