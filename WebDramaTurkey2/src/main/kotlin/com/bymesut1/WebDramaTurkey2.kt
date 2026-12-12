@@ -13,6 +13,20 @@ import java.net.URLEncoder
 
 private const val WDT_TAG = "WebDramaTurkey2"
 
+/**
+ * Jsoup'un attr() fonksiyonu yeni sürümlerde jspecify @Nullable ile işaretli.
+ * Kotlin bu işareti çıkarım yapılan tipe taşıyınca derleme hatası veriyor
+ * ("Type annotation class 'org.jspecify.annotations.Nullable' ... inaccessible").
+ * Tipleri açıkça String olarak belirterek bunu önlüyoruz.
+ */
+private fun Element.firstAttr(vararg names: String): String {
+    for (n in names) {
+        val v: String = this.attr(n)
+        if (v.isNotBlank()) return v
+    }
+    return ""
+}
+
 class WebDramaTurkey2 : MainAPI() {
 
     override var mainUrl = "https://webdramaturkey2.com"
@@ -341,28 +355,28 @@ class WebDramaTurkey2 : MainAPI() {
                 element.text().trim(),
             ).firstOrNull { !it.isNullOrBlank() } ?: return@mapNotNull null
 
-            val imageUrl = img?.attr("data-src")
-                ?.ifBlank { img.attr("src") }
-                ?.ifBlank { null }
-                ?: Regex("""url\((?:&quot;|["']?)([^)"']+)(?:&quot;|["']?)\)""")
-                    .find(element.attr("style"))
+            val imgSrc: String = img?.firstAttr("data-src", "src") ?: ""
+            val styleAttr: String = element.attr("style")
+            val imageUrl: String? = if (imgSrc.isNotBlank()) {
+                imgSrc
+            } else {
+                Regex("""url\((?:&quot;|["']?)([^)"']+)(?:&quot;|["']?)\)""")
+                    .find(styleAttr)
                     ?.groupValues?.getOrNull(1)
+            }
 
             Actor(actorName, fixUrlNull(imageUrl))
         }.distinctBy { it.name }
 
         val trailer = document.select("iframe[src], iframe[data-src], a[href], button[data-remote]")
             .mapNotNull { element ->
-                val raw = element.attr("data-src")
-                    .ifBlank { element.attr("src") }
-                    .ifBlank { element.attr("href") }
-                    .ifBlank { element.attr("data-remote") }
-                    .let { value ->
-                        Regex("""(?:trailer=)(https?%3A%2F%2F[^&]+)""", RegexOption.IGNORE_CASE)
-                            .find(value)?.groupValues?.getOrNull(1)
-                            ?.let { java.net.URLDecoder.decode(it, "UTF-8") }
-                            ?: value
-                    }
+                val rawAttr: String = element.firstAttr("data-src", "src", "href", "data-remote")
+                val raw: String = Regex(
+                    """(?:trailer=)(https?%3A%2F%2F[^&]+)""",
+                    RegexOption.IGNORE_CASE,
+                ).find(rawAttr)?.groupValues?.getOrNull(1)
+                    ?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+                    ?: rawAttr
 
                 fixUrlNull(raw)?.takeIf {
                     it.contains("youtube.com", true) || it.contains("youtu.be", true)
@@ -510,7 +524,7 @@ class WebDramaTurkey2 : MainAPI() {
         // Düğme yoksa / hiçbir şey çıkmadıysa sayfadaki iframe'leri dene.
         if (total == 0) {
             for (iframe in document.select("iframe[src], iframe[data-src]")) {
-                val raw = iframe.attr("data-src").ifBlank { iframe.attr("src") }
+                val raw: String = iframe.firstAttr("data-src", "src")
                 val iframeUrl = fixUrlNull(raw) ?: continue
                 if (iframeUrl.startsWith("about:")) continue
                 runCatching {
@@ -558,11 +572,15 @@ class WebDramaTurkey2 : MainAPI() {
             return false
         }
 
-        val frameSrc = Jsoup.parse(body).selectFirst("iframe[src], iframe[data-src]")
-            ?.let { it.attr("data-src").ifBlank { it.attr("src") } }
-            ?.replace("&amp;", "&")
-            ?: Regex("""src\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        // DÜZELTME: jspecify @Nullable hatası için tipler açıkça String yapıldı.
+        val frameEl = Jsoup.parse(body).selectFirst("iframe[src], iframe[data-src]")
+        val frameSrc: String? = if (frameEl != null) {
+            val s: String = frameEl.firstAttr("data-src", "src")
+            s.replace("&amp;", "&")
+        } else {
+            Regex("""src\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
                 .find(body)?.groupValues?.getOrNull(1)
+        }
         val first = fixUrlNull(frameSrc?.replace("\\/", "/")) ?: return false
 
         if (!first.contains("video.php", true)) {
@@ -579,10 +597,14 @@ class WebDramaTurkey2 : MainAPI() {
         if (!videoResponse.isSuccessful) return false
         val videoHtml = videoResponse.text
 
-        val inner = Jsoup.parse(videoHtml).selectFirst("iframe#main-iframe, iframe[src]")
-            ?.attr("src")?.replace("&amp;", "&")
-            ?: Regex("""src=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE)
+        val innerEl = Jsoup.parse(videoHtml).selectFirst("iframe#main-iframe, iframe[src]")
+        val inner: String? = if (innerEl != null) {
+            val s: String = innerEl.attr("src")
+            s.replace("&amp;", "&")
+        } else {
+            Regex("""src=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE)
                 .find(videoHtml)?.groupValues?.getOrNull(1)
+        }
         val innerUrl = fixUrlNull(inner)
         Log.d(WDT_TAG, "iframe=$innerUrl | source=$label")
 
@@ -833,7 +855,10 @@ class WebDramaTurkey2 : MainAPI() {
         if (scrapeMedia(html, url, label, subtitleCallback, emit)) return true
 
         val frames = response.document.select("iframe[src], iframe[data-src]")
-            .mapNotNull { fixUrlNull(it.attr("data-src").ifBlank { it.attr("src") }) }
+            .mapNotNull {
+                val raw: String = it.firstAttr("data-src", "src")
+                fixUrlNull(raw)
+            }
             .filter { it != url && !it.startsWith("about:") }
             .distinct()
         for (frame in frames) {
