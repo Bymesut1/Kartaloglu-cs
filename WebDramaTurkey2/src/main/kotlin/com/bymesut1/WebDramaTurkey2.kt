@@ -10,9 +10,6 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import com.lagradost.nicehttp.NiceResponse
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import java.net.URLEncoder
 
 private const val WDT_TAG = "WebDramaTurkey2"
@@ -32,19 +29,20 @@ private fun Element.firstAttr(vararg names: String): String {
 }
 
 // ---- Site istek sınırlayıcı: site arka arkaya gelen isteklere Turnstile/embed-lock ile cevap veriyor ----
-private val siteMutex = Mutex()
+private val siteLock = java.util.concurrent.Semaphore(1)
 private var lastSiteCall = 0L
 
-private suspend fun <T> throttled(minGapMs: Long, block: suspend () -> T): T =
-    siteMutex.withLock {
+private suspend fun <T> throttled(minGapMs: Long, block: suspend () -> T): T {
+    siteLock.acquire()
+    try {
         val wait = minGapMs - (System.currentTimeMillis() - lastSiteCall)
-        if (wait > 0) delay(wait)
-        try {
-            block()
-        } finally {
-            lastSiteCall = System.currentTimeMillis()
-        }
+        if (wait > 0) Thread.sleep(wait)
+        return block()
+    } finally {
+        lastSiteCall = System.currentTimeMillis()
+        siteLock.release()
     }
+}
 
 private class EmbedChallengeException(val turnstile: Boolean) : Exception("embed challenge")
 
@@ -121,7 +119,7 @@ class WebDramaTurkey2 : MainAPI() {
             }.getOrNull()
             if (r != null && r.isSuccessful && !looksChallengedPage(r.text)) return r
             Log.d(WDT_TAG, "fetchPage tekrar ($attempt): $url")
-            delay(1500L * (attempt + 1))
+            Thread.sleep(1500L * (attempt + 1))
         }
         return null
     }
@@ -557,7 +555,7 @@ class WebDramaTurkey2 : MainAPI() {
                 }.exceptionOrNull()
                 if (ex is EmbedChallengeException) {
                     if (tries < 2) {
-                        delay(3500)
+                        Thread.sleep(3500L)
                         continue
                     }
                     consecutiveLocks++
