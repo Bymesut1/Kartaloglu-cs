@@ -177,6 +177,7 @@ class CizgiVeDizi : MainAPI() {
         var trName: String? = null
         var enName: String? = null
         var desc: String? = null
+        var href: String? = null
     }
 
     private val epRegex = Regex("""/dizi/([^/]+)/[^/]+/(\d+)/[^/]*/?$""")
@@ -190,6 +191,7 @@ class CizgiVeDizi : MainAPI() {
             if (decode(m.groupValues[1]).lowercase() != siteId) return@forEach
             val b = m.groupValues[2].toInt()
             val row = rows.getOrPut(b) { Row(b) }
+            if (row.href == null) row.href = fixUrl(a.attr("href"))
             val tr = a.closest("tr")
             val label = labelRegex.find(a.text())
             if (label != null) {
@@ -242,7 +244,7 @@ class CizgiVeDizi : MainAPI() {
             val year = Regex("""\d{1,2} (?:Ocak|Şubat|Mart|Nisan|Mayıs|Haziran|Temmuz|Ağustos|Eylül|Ekim|Kasım|Aralık) (\d{4})""")
                 .find(bodyText)?.groupValues?.get(1)?.toIntOrNull()
             val tmdb = findTmdb("movie", listOfNotNull(title, original), year, null, null)
-            return newMovieLoadResponse(title, url, TvType.Movie, dataUrl(siteId, 1)) {
+            return newMovieLoadResponse(title, url, TvType.Movie, dataUrl(siteId, 1, url)) {
                 posterUrl = tmdb?.img("poster_path", "w500") ?: sitePoster
                 backgroundPosterUrl = tmdb?.img("backdrop_path", "original")
                 plot = tmdb?.str("overview") ?: sitePlot
@@ -288,7 +290,7 @@ class CizgiVeDizi : MainAPI() {
             // Sezon TMDB'de yoksa (anime) genel bölüm numarasıyla 1. sezona bakılır
             val info = if (row.season in available) seasonData[row.season]?.get(row.episode)
             else seasonData[1]?.get(row.b)
-            newEpisode(dataUrl(siteId, row.b)) {
+            newEpisode(dataUrl(siteId, row.b, row.href)) {
                 this.season = row.season
                 this.episode = row.episode
                 val tmdbName = info?.str("name")?.takeUnless { it.matches(Regex("""\d+\. Bölüm""")) }
@@ -410,6 +412,13 @@ class CizgiVeDizi : MainAPI() {
 
     // ---------------- Video ----------------
 
+    private val playerKeyRegex = Regex("""[?&](?:k|key)=([^&"'\s<>\\]+)""")
+    private val playerPageRegex = Regex("""(?:https?://[^"'\s<>]*)?/diziyeni/player\.php\?[^"'\s<>\\]+""")
+    private val mediaRegex = Regex("""https?://[^"'\s<>()\\]+?\.(?:m3u8|mp4)(?:\?[^"'\s<>()\\]*)?""", RegexOption.IGNORE_CASE)
+    private val directMediaRegex = Regex("""\.(?:m3u8|mp4)(?:\?|$)""", RegexOption.IGNORE_CASE)
+    private val iframeRegex = Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val sourcesRegex = Regex("""video_sources\.php\?[^"'\s<>\\]+""")
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -417,32 +426,164 @@ class CizgiVeDizi : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val siteId = decode(Regex("""[?&]s=([^&]+)""").find(data)?.groupValues?.get(1) ?: return false)
-        val b = Regex("""[?&]b=(\d+)""").find(data)?.groupValues?.get(1) ?: return false
-        val json = JSONObject(
-            siteGet(
-                "$mainUrl/diziyeni/video_sources.php?s=${enc(siteId)}&b=$b",
-                referer = "$mainUrl/dizi/${enc(siteId)}/",
-                ajax = true
-            )
+        val b = Regex("""[?&]b=(\d+)""").find(data)?.groupValues?.get(1) ?: "1"
+        val pageUrl = Regex("""[?&]u=([^&]+)""").find(data)?.groupValues?.get(1)?.let { decode(it) }
+        val isFilm = pageUrl?.contains("/film/") == true
+        val seen = HashSet<String>()
+
+        // 1) Standart kaynak listesi
+        val kind = if (isFilm) "film" else "dizi"
+        val referer = pageUrl ?: "$mainUrl/$kind/${enc(siteId)}/"
+        var ok = trySources(
+            "$mainUrl/diziyeni/video_sources.php?s=${enc(siteId)}&b=$b",
+            referer, subtitleCallback, callback, seen
         )
-        val sources = json.optJSONArray("sources") ?: return false
-        var count = 0
-        for (i in 0 until sources.length()) {
-            val source = sources.optJSONObject(i) ?: continue
-            val embed = source.str("embed") ?: continue
-            val label = source.str("kanal") ?: source.str("ad") ?: "Kaynak ${i + 1}"
-            try {
-                if (embed.contains("/diziyeni/player.php")) {
-                    val key = Regex("""[?&]k=([^&]+)""").find(embed)?.groupValues?.get(1) ?: continue
-                    if (emitDirect(decode(key), label, callback)) count++
-                } else if (loadExtractor(fixUrl(embed), "$mainUrl/", subtitleCallback, callback)) {
-                    count++
+
+        // 2) Olmazsa bölüm / film sayfasının kendisini tara
+        if (!ok && pageUrl != null) {
+            val html = try {
+                siteGet(pageUrl)
+            } catch (e: Exception) {
+                Log.d("CVD", "sayfa: ${e.message}")
+                ""
+            }
+            if (html.isNotEmpty()) {
+                val text = html.replace("\\/", "/").replace("&amp;", "&")
+                for (m in sourcesRegex.findAll(text)) {
+                    if (m.value.contains("$") || m.value.contains("{") || m.value.contains("+")) continue
+                    if (trySources("$mainUrl/diziyeni/${m.value}", pageUrl, subtitleCallback, callback, seen)) ok = true
                 }
+                if (scanPage(html, pageUrl, "Kaynak", subtitleCallback, callback, seen, 0)) ok = true
+            }
+        }
+        return ok
+    }
+
+    private suspend fun trySources(
+        url: String,
+        referer: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+        seen: MutableSet<String>
+    ): Boolean {
+        val body = try {
+            siteGet(url, referer = referer, ajax = true)
+        } catch (e: Exception) {
+            Log.d("CVD", "kaynak listesi: ${e.message}")
+            return false
+        }
+        var ok = false
+        for ((embed, label) in parseSourceList(body)) {
+            try {
+                if (handleEmbed(embed, label, subtitleCallback, callback, seen, 0)) ok = true
             } catch (e: Exception) {
                 Log.d("CVD", "kaynak $label: ${e.message}")
             }
         }
-        return count > 0
+        return ok
+    }
+
+    private fun parseSourceList(body: String): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>()
+        val trimmed = body.trim()
+        val arr: JSONArray? = try {
+            if (trimmed.startsWith("[")) JSONArray(trimmed)
+            else {
+                val o = JSONObject(trimmed)
+                o.optJSONArray("sources") ?: o.optJSONArray("kaynaklar")
+                    ?: o.optJSONArray("data") ?: o.optJSONArray("videos")
+            }
+        } catch (e: Exception) {
+            null
+        }
+        if (arr == null) return out
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i)
+            if (o == null) {
+                val s = arr.optString(i)
+                if (s.isNotBlank()) out.add(s to "Kaynak ${i + 1}")
+                continue
+            }
+            val label = o.str("kanal") ?: o.str("ad") ?: o.str("name") ?: o.str("title") ?: "Kaynak ${i + 1}"
+            val link = listOf("embed", "url", "src", "file", "link", "iframe", "video")
+                .firstNotNullOfOrNull { o.str(it) } ?: continue
+            out.add(link to label)
+        }
+        return out
+    }
+
+    private suspend fun handleEmbed(
+        raw: String,
+        label: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+        seen: MutableSet<String>,
+        depth: Int
+    ): Boolean {
+        val link = raw.replace("\\/", "/").replace("&amp;", "&").trim()
+        if (link.isEmpty() || !seen.add(link)) return false
+        if (link.startsWith("<")) return scanPage(link, mainUrl, label, subtitleCallback, callback, seen, depth)
+        val full = fixUrl(link)
+        val isPlayer = full.contains("/diziyeni/player.php")
+        if (isPlayer) {
+            val key = playerKeyRegex.find(full)?.groupValues?.get(1)
+            if (key != null && emitDirect(decode(key), label, callback)) return true
+        }
+        if (directMediaRegex.containsMatchIn(full)) {
+            emitMedia(full, label, callback)
+            return true
+        }
+        if (!isPlayer && loadExtractor(full, "$mainUrl/", subtitleCallback, callback)) return true
+        if (depth >= 2) return false
+        val html = try {
+            fetchText(full)
+        } catch (e: Exception) {
+            return false
+        }
+        return scanPage(html, full, label, subtitleCallback, callback, seen, depth + 1)
+    }
+
+    private suspend fun scanPage(
+        html: String,
+        base: String,
+        label: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+        seen: MutableSet<String>,
+        depth: Int
+    ): Boolean {
+        val text = html.replace("\\/", "/").replace("&amp;", "&")
+        var ok = false
+        for (m in playerPageRegex.findAll(text)) {
+            if (handleEmbed(m.value, label, subtitleCallback, callback, seen, depth)) ok = true
+        }
+        for (m in mediaRegex.findAll(text)) {
+            if (seen.add(m.value)) {
+                emitMedia(m.value, label, callback)
+                ok = true
+            }
+        }
+        for (m in iframeRegex.findAll(text)) {
+            val src = m.groupValues[1]
+            if (src.startsWith("about:") || src.startsWith("javascript:")) continue
+            if (handleEmbed(src, label, subtitleCallback, callback, seen, depth)) ok = true
+        }
+        return ok
+    }
+
+    private suspend fun fetchText(url: String): String =
+        if (url.startsWith(mainUrl) || url.startsWith(videoUrl)) siteGet(url)
+        else app.get(url, headers = mapOf("User-Agent" to ua), referer = "$mainUrl/").text
+
+    private fun emitMedia(url: String, label: String, callback: (ExtractorLink) -> Unit) {
+        val type = if (url.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+        callback(
+            newExtractorLink(name, "$name - $label", url, type) {
+                this.referer = "$mainUrl/"
+                this.quality = Qualities.Unknown.value
+                this.headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/")
+            }
+        )
     }
 
     private suspend fun emitDirect(key: String, label: String, callback: (ExtractorLink) -> Unit): Boolean {
@@ -453,11 +594,26 @@ class CizgiVeDizi : MainAPI() {
                 headers = mapOf("User-Agent" to ua, "Origin" to mainUrl, "Accept" to "*/*"),
                 referer = "$mainUrl/"
             )
-            val path = res.headers["x-cvd-video-url"]
-            if (path == null) {
+            var found: String? = res.headers["x-cvd-video-url"]
+            if (found.isNullOrBlank()) {
+                val body = res.text.trim()
+                found = when {
+                    body.startsWith("http") && !body.contains(" ") && !body.contains("\n") -> body
+                    body.startsWith("{") -> try {
+                        val o = JSONObject(body)
+                        o.str("url") ?: o.str("video") ?: o.str("link") ?: o.str("src")
+                    } catch (e: Exception) {
+                        null
+                    }
+                    else -> null
+                }
+            }
+            val path: String = found ?: ""
+            if (path.isBlank()) {
                 Thread.sleep(1500L * (attempt + 1))
                 continue
             }
+            val fullUrl = if (path.startsWith("http")) path else "$videoUrl$path"
             val headers = mutableMapOf(
                 "User-Agent" to ua,
                 "Accept" to "*/*",
@@ -468,8 +624,9 @@ class CizgiVeDizi : MainAPI() {
             )
             val cookie = res.cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
             if (cookie.isNotEmpty()) headers["Cookie"] = cookie
+            val type = if (fullUrl.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             callback(
-                newExtractorLink(name, "$name - $label", "$videoUrl$path", ExtractorLinkType.VIDEO) {
+                newExtractorLink(name, "$name - $label", fullUrl, type) {
                     referer = "$mainUrl/"
                     quality = Qualities.Unknown.value
                     this.headers = headers
@@ -482,7 +639,8 @@ class CizgiVeDizi : MainAPI() {
 
     // ---------------- Yardımcılar ----------------
 
-    private fun dataUrl(siteId: String, b: Int) = "$mainUrl/cvd?s=${enc(siteId)}&b=$b"
+    private fun dataUrl(siteId: String, b: Int, page: String? = null) =
+        "$mainUrl/cvd?s=${enc(siteId)}&b=$b" + (if (page != null) "&u=${enc(page)}" else "")
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
 
