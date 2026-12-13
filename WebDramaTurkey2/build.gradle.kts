@@ -1,4 +1,4 @@
-version = 15
+version = 11
 
 cloudstream {
     language = "tr"
