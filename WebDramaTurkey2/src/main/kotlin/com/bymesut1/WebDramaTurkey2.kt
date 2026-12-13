@@ -6,20 +6,10 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.NiceResponse
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
-import java.security.KeyPairGenerator
-import java.security.Signature
-import java.security.interfaces.ECPublicKey
-import java.security.spec.ECGenParameterSpec
-import javax.crypto.Cipher
-import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 private const val WDT_TAG = "WebDramaTurkey2"
 
@@ -58,36 +48,42 @@ private fun looksChallengedPage(text: String): Boolean =
         (text.contains("challenges.cloudflare.com", true) || text.contains("Just a moment", true))
 
 // Hedef 4 kaynak
-private enum class WantedKind { OK, ABSTREAM, STREAMCASH, MOLY, WDT, VK, MOON, ABYSS, TURBO, P2P }
+private enum class WantedKind { OK, ABSTREAM, STREAMCASH, MOLY }
 
 private fun kindTitle(k: WantedKind): String = when (k) {
-    WantedKind.MOLY -> "Moly"
     WantedKind.OK -> "Odnoklassniki"
     WantedKind.ABSTREAM -> "Abstream"
     WantedKind.STREAMCASH -> "Streamcash"
+    WantedKind.MOLY -> "Moly"
 }
 
 private fun hostOf(u: String): String =
     runCatching { java.net.URI(u).host.orEmpty().lowercase() }.getOrDefault("")
 
 private fun wantedKind(host: String): WantedKind? = when {
-    host.contains("moly") -> WantedKind.MOLY
     host.contains("bulgu.net") -> WantedKind.OK
     host.contains("abstream") -> WantedKind.ABSTREAM
     host.contains("streamcash") -> WantedKind.STREAMCASH
+    host.contains("moly") -> WantedKind.MOLY
     else -> null
 }
 
-// Artık hiçbir kaynak dışlanmıyor; hepsi aynı akıştan geçer.
-private fun isExcludedLabel(label: String): Boolean = label.isBlank()
+// Bu etiketler hedef 4 kaynak değil: önce atlanır, hiçbir hedef kaynak çıkmazsa yedek olarak denenir.
+private fun isExcludedLabel(label: String): Boolean =
+    label.contains("WDT", true) ||
+        label.contains("VK", true) ||
+        label.contains("Moon", true) ||
+        label.contains("Abyss", true) ||
+        label.contains("Turbovio", true) ||
+        label.contains("Mate", true) ||
+        label.contains("P2P", true)
 
 private fun labelRank(label: String): Int = when {
-    label.contains("Moly", true) -> 0
-    label.contains("Odnoklassniki", true) -> 1
-    label.contains("Abstream", true) -> 2
-    
+    label.contains("Odnoklassniki", true) -> 0
+    label.contains("Abstream", true) -> 1
+    label.contains("Moly", true) -> 2
     label.contains("Diğer", true) || label.contains("Diger", true) -> 3
-    else -> 11
+    else -> 9
 }
 
 class WebDramaTurkey2 : MainAPI() {
@@ -590,11 +586,7 @@ class WebDramaTurkey2 : MainAPI() {
             val kind = wantedKind(host)
             Log.d(WDT_TAG, "Kaynak adresi: $label -> $iframeUrl (kind=$kind)")
             if (kind == null) {
-                // Tanınmayan sunucu (Mate, content.st vb.): yerleşik extractor + genel tarama
-                val ok = runCatching {
-                    resolveFallback(iframeUrl, "$mainUrl/", label, subtitleCallback, emit, 0)
-                }.getOrDefault(false)
-                if (!ok) leftovers.add(label to iframeUrl)
+                leftovers.add(label to iframeUrl)
                 continue
             }
             val n = (counts[kind] ?: 0) + 1
@@ -765,14 +757,6 @@ class WebDramaTurkey2 : MainAPI() {
                 WantedKind.ABSTREAM -> resolveAbstream(url, label, subtitleCallback, emit)
                 WantedKind.STREAMCASH -> resolveStreamCash(url, label, emit)
                 WantedKind.MOLY -> resolveVidmoly(url, label, subtitleCallback, emit)
-                WantedKind.WDT -> resolveFirePlayer(url, label, emit)
-                WantedKind.VK -> resolveVk(url, label, emit)
-                WantedKind.MOON ->
-                    if (hostOf(url).contains("byse")) resolveByse(url, label, subtitleCallback, emit)
-                    else false
-                WantedKind.ABYSS -> resolveGeneric(url, "$mainUrl/", label, subtitleCallback, emit, 0)
-                WantedKind.TURBO -> resolveGeneric(url, "$mainUrl/", label, subtitleCallback, emit, 0)
-                WantedKind.P2P -> resolveP2p(url, label, emit)
             }
         }.getOrElse {
             Log.w(WDT_TAG, "$label çözücü hatası: ${it.message}")
@@ -802,14 +786,6 @@ class WebDramaTurkey2 : MainAPI() {
             if (runCatching { resolveFirePlayer(u, label, emit) }.getOrDefault(false)) return true
         }
         if (tryBuiltin(u, referer, subtitleCallback, emit)) return true
-        if (host.contains("byse")) {
-            val id = u.substringAfterLast('/').substringBefore('?')
-            if (tryBuiltin("https://filemoon.sx/e/$id", referer, subtitleCallback, emit)) return true
-        }
-        if (host.contains("vk.com") && u.contains("video_ext")) {
-            val alt = u.replace("vk.com/video_ext.php", "vkvideo.ru/video_ext.php")
-            if (tryBuiltin(alt, referer, subtitleCallback, emit)) return true
-        }
         return resolveGeneric(u, referer, label, subtitleCallback, emit, depth)
     }
 
@@ -1076,377 +1052,6 @@ class WebDramaTurkey2 : MainAPI() {
         return false
     }
 
-    private fun derToRaw(der: ByteArray): ByteArray {
-        var idx = 2
-        if ((der[1].toInt() and 0x80) != 0) idx += der[1].toInt() and 0x7f
-        val rLen = der[idx + 1].toInt() and 0xff
-        val r = der.copyOfRange(idx + 2, idx + 2 + rLen)
-        idx += 2 + rLen
-        val sLen = der[idx + 1].toInt() and 0xff
-        val sv = der.copyOfRange(idx + 2, idx + 2 + sLen)
-        return fix32(r) + fix32(sv)
-    }
-
-    private fun powQr(t: IntArray) {
-        t[0] = t[0] + t[1]; t[3] = Integer.rotateLeft(t[3] xor t[0], 16)
-        t[2] = t[2] + t[3]; t[1] = Integer.rotateLeft(t[1] xor t[2], 12)
-        t[0] = t[0] + t[1]; t[3] = Integer.rotateLeft(t[3] xor t[0], 8)
-        t[2] = t[2] + t[3]; t[1] = Integer.rotateLeft(t[1] xor t[2], 7)
-    }
-
-    private fun powHash(input: ByteArray): IntArray {
-        val e = intArrayOf(1779033703, 3144134277L.toInt(), 1013904242, 2773480762L.toInt())
-        for (b in input) {
-            e[0] = e[0] + (b.toInt() and 0xff)
-            e[0] = Integer.rotateLeft(e[0], 7)
-            powQr(e)
-        }
-        repeat(8) { powQr(e) }
-        val r = IntArray(512)
-        for (i in 0 until 512) {
-            powQr(e)
-            r[i] = e[0] xor e[2]
-        }
-        for (round in 0 until 2) {
-            for (si in 0 until 512) {
-                val a = r[si] and 511
-                var c = r[si] + r[a]
-                c = Integer.rotateLeft(c, 13)
-                c = c xor (r[(si + 1) and 511] * POW_LR)
-                r[si] = c
-                e[0] = e[0] xor c
-                powQr(e)
-            }
-        }
-        val n = IntArray(8)
-        for (i in 0 until 8) {
-            powQr(e)
-            var sv = e[0]
-            val a = i * 64
-            for (c in 0 until 64) {
-                val d = r[a + c]
-                sv = sv + d
-                sv = Integer.rotateLeft(sv, 5)
-                sv = sv xor (d * POW_HR)
-            }
-            n[i] = sv xor e[2]
-        }
-        return n
-    }
-
-    private fun powZeros(h: IntArray): Int {
-        var z = 0
-        for (w in h) {
-            if (w == 0) { z += 32; continue }
-            return z + Integer.numberOfLeadingZeros(w)
-        }
-        return z
-    }
-
-    private fun solvePow(nonce: String, difficulty: Int, timeoutMs: Long): String? {
-        if (difficulty <= 0) return "0"
-        val prefix = "$nonce:"
-        val start = System.currentTimeMillis()
-        var counter = 0L
-        while (true) {
-            for (k in 0 until 256) {
-                val bytes = (prefix + counter.toString()).toByteArray(Charsets.ISO_8859_1)
-                if (powZeros(powHash(bytes)) >= difficulty) return counter.toString()
-                counter++
-            }
-            if (System.currentTimeMillis() - start > timeoutMs) return null
-        }
-    }
-
-    private fun byseHeaders(
-        referer: String,
-        origin: String?,
-        embedCtx: Boolean,
-        parentHost: String,
-        parentFrame: String,
-        json: Boolean = false,
-        extra: Map<String, String> = emptyMap(),
-    ): Map<String, String> {
-        val h = LinkedHashMap<String, String>()
-        h["User-Agent"] = BYSE_UA
-        h["Accept"] = "*/*"
-        h["Accept-Language"] = "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7"
-        h["Referer"] = referer
-        if (origin != null) h["Origin"] = origin
-        if (json) h["Content-Type"] = "application/json"
-        if (embedCtx) {
-            h["X-Embed-Origin"] = parentHost
-            h["X-Embed-Parent"] = parentFrame
-            h["X-Embed-Referer"] = "$mainUrl/"
-        }
-        h.putAll(extra)
-        return h
-    }
-
-    private suspend fun resolveByse(
-        embedUrl: String,
-        label: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        emit: (ExtractorLink) -> Unit,
-    ): Boolean {
-        val code = Regex("""/(?:e|d|v|embed)/([A-Za-z0-9]+)""").find(embedUrl)
-            ?.groupValues?.getOrNull(1) ?: return false
-        val uri = java.net.URI(embedUrl)
-        val embedOrigin = "${uri.scheme}://${uri.host}"
-        val parentHost = java.net.URI(mainUrl).host.orEmpty()
-        val parentFrame = "$embedOrigin/e/$code"
-        val jsonType = "application/json".toMediaTypeOrNull()
-
-        // 1) details -> oynatıcının asıl alan adı
-        val detailsText = app.get(
-            "$embedOrigin/api/videos/$code/embed/details",
-            headers = byseHeaders(parentFrame, null, true, parentHost, parentFrame),
-            referer = parentFrame,
-            cacheTime = 0,
-        ).text
-        val frameUrl = runCatching { JSONObject(detailsText).optString("embed_frame_url") }
-            .getOrDefault("")
-        val frameOrigin = if (frameUrl.isNotBlank()) {
-            java.net.URI(frameUrl).let { "${it.scheme}://${it.host}" }
-        } else embedOrigin
-        val frameReferer = if (frameUrl.isNotBlank()) frameUrl else "$frameOrigin/e/$code"
-        Log.d(WDT_TAG, "Byse: code=$code frame=$frameOrigin")
-
-        // 2) challenge
-        val chText = app.post(
-            "$frameOrigin/api/videos/access/challenge",
-            headers = byseHeaders(frameReferer, frameOrigin, false, parentHost, parentFrame),
-            referer = frameReferer,
-            data = emptyMap(),
-            cacheTime = 0,
-        ).text
-        val chJson = JSONObject(chText)
-        val challengeId = chJson.optString("challenge_id")
-        val nonce = chJson.optString("nonce")
-        if (challengeId.isBlank() || nonce.isBlank()) {
-            Log.d(WDT_TAG, "Byse challenge boş: ${chText.take(200)}")
-            return false
-        }
-
-        // 3) attest: ECDSA P-256 anahtarı üret, nonce'u imzala
-        val kpg = KeyPairGenerator.getInstance("EC")
-        kpg.initialize(ECGenParameterSpec("secp256r1"))
-        val kp = kpg.generateKeyPair()
-        val sig = Signature.getInstance("SHA256withECDSA")
-        sig.initSign(kp.private)
-        sig.update(nonce.toByteArray(Charsets.UTF_8))
-        val signature = b64url(derToRaw(sig.sign()))
-        val pub = kp.public as ECPublicKey
-        val jwk = JSONObject()
-            .put("kty", "EC").put("crv", "P-256")
-            .put("x", b64url(fix32(pub.w.affineX.toByteArray())))
-            .put("y", b64url(fix32(pub.w.affineY.toByteArray())))
-
-        val client = JSONObject()
-            .put("user_agent", BYSE_UA)
-            .put("brand_full_versions", JSONArray()
-                .put(JSONObject().put("brand", "Chromium").put("version", "137.0.0.0"))
-                .put(JSONObject().put("brand", "Not/A)Brand").put("version", "24.0.0.0")))
-            .put("platform", "Android")
-            .put("architecture", "")
-            .put("bitness", "")
-            .put("platform_version", "10.0.0")
-            .put("model", "K")
-            .put("ua_full_version", "137.0.0.0")
-            .put("pixel_ratio", 2.75)
-            .put("screen_width", 412)
-            .put("screen_height", 915)
-            .put("color_depth", 24)
-            .put("languages", JSONArray(listOf("tr-TR", "tr", "en-US", "en")))
-            .put("timezone", "Europe/Istanbul")
-            .put("hardware_concurrency", 8)
-            .put("device_memory", 4)
-            .put("touch_points", 5)
-            .put("webgl_vendor", "Qualcomm")
-            .put("webgl_renderer", "Adreno (TM) 610")
-            .put("canvas_hash", byseCanvas)
-            .put("audio_hash", byseAudio)
-            .put("webgl_params_hash", byseWebgl)
-            .put("fonts_hash", byseFonts)
-            .put("codecs_hash", byseCodecs)
-            .put("media_devices", "ai0ao0vi0")
-            .put("pointer_type", "coarse,touch")
-            .put("extra", JSONObject()
-                .put("vendor", "Google Inc.")
-                .put("appVersion", BYSE_UA.removePrefix("Mozilla/")))
-        val attestBody = JSONObject()
-            .put("viewer_id", byseViewerId)
-            .put("device_id", byseDeviceId)
-            .put("challenge_id", challengeId)
-            .put("nonce", nonce)
-            .put("signature", signature)
-            .put("public_key", jwk)
-            .put("client", client)
-            .put("storage", JSONObject())
-            .put("attributes", JSONObject().put("entropy", "high"))
-
-        val attestResp = app.post(
-            "$frameOrigin/api/videos/access/attest",
-            headers = byseHeaders(frameReferer, frameOrigin, false, parentHost, parentFrame, json = true),
-            referer = frameReferer,
-            requestBody = attestBody.toString().toRequestBody(jsonType),
-            cacheTime = 0,
-        )
-        val attestText = attestResp.text
-        val att = runCatching { JSONObject(attestText) }.getOrNull()
-        val fpToken = att?.optString("token").orEmpty()
-        if (fpToken.isBlank()) {
-            Log.d(WDT_TAG, "Byse attest başarısız (${attestResp.code}): ${attestText.take(200)}")
-            return false
-        }
-        val viewerId = att!!.optString("viewer_id")
-        val deviceId = att.optString("device_id")
-        byseViewerId = viewerId
-        byseDeviceId = deviceId
-        Log.d(WDT_TAG, "Byse attest ok conf=${att.optString("confidence")}")
-        val fp = JSONObject()
-            .put("token", fpToken)
-            .put("viewer_id", viewerId)
-            .put("device_id", deviceId)
-            .put("confidence", att.optString("confidence"))
-        val cookieMap = mapOf("byse_viewer_id" to viewerId, "byse_device_id" to deviceId)
-        val apiBase = "$frameOrigin/api/videos/$code/embed"
-
-        fun hdr(json: Boolean, extra: Map<String, String> = emptyMap()) =
-            byseHeaders(frameReferer, frameOrigin, true, parentHost, parentFrame, json, extra)
-
-        // 4) settings -> captcha gerekli mi?
-        var captchaRequired = true
-        runCatching {
-            val st = app.get(
-                "$apiBase/settings",
-                headers = hdr(false),
-                referer = frameReferer,
-                cookies = cookieMap,
-                cacheTime = 0,
-            ).text
-            val sj = JSONObject(st)
-            if (sj.has("captcha_required")) captchaRequired = sj.optBoolean("captcha_required")
-            Log.d(WDT_TAG, "Byse settings captcha_required=$captchaRequired")
-        }
-
-        // 5) captcha (PoW)
-        var captchaToken: String? = null
-        if (captchaRequired) {
-            val capText = app.post(
-                "$apiBase/captcha",
-                headers = hdr(true),
-                referer = frameReferer,
-                cookies = cookieMap,
-                requestBody = JSONObject().put("fingerprint", fp).toString().toRequestBody(jsonType),
-                cacheTime = 0,
-            ).text
-            val cj = JSONObject(capText)
-            val powNonce = cj.optString("pow_nonce")
-            val difficulty = cj.optInt("pow_difficulty", 0)
-            val powToken = cj.optString("pow_token")
-            val expires = cj.optLong("expires_in", 20)
-            Log.d(WDT_TAG, "Byse PoW: difficulty=$difficulty expires=$expires")
-            val timeout = minOf(20000L, maxOf(4000L, (expires - 3) * 1000L))
-            val solution = solvePow(powNonce, difficulty, timeout)
-            if (solution == null) {
-                Log.d(WDT_TAG, "Byse PoW çözülemedi")
-                return false
-            }
-            val vText = app.post(
-                "$apiBase/captcha/verify",
-                headers = hdr(true),
-                referer = frameReferer,
-                cookies = cookieMap,
-                requestBody = JSONObject()
-                    .put("pow_token", powToken)
-                    .put("solution", solution)
-                    .put("fingerprint", fp)
-                    .toString().toRequestBody(jsonType),
-                cacheTime = 0,
-            ).text
-            val vj = JSONObject(vText)
-            captchaToken = vj.optString("token").takeIf { it.isNotBlank() }
-            Log.d(WDT_TAG, "Byse verify: status=${vj.optString("status")} reason=${vj.optString("reason")}")
-            if (captchaToken == null) return false
-        }
-
-        // 6) playback
-        val extra = HashMap<String, String>()
-        if (captchaToken != null) extra["X-Captcha-Token"] = captchaToken
-        val pbResp = app.post(
-            "$apiBase/playback",
-            headers = hdr(true, extra),
-            referer = frameReferer,
-            cookies = cookieMap,
-            requestBody = JSONObject().put("fingerprint", fp).toString().toRequestBody(jsonType),
-            cacheTime = 0,
-        )
-        if (!pbResp.isSuccessful) {
-            Log.d(WDT_TAG, "Byse playback HTTP ${pbResp.code}: ${pbResp.text.take(200)}")
-            return false
-        }
-        val pb = JSONObject(pbResp.text).optJSONObject("playback") ?: run {
-            Log.d(WDT_TAG, "Byse playback alanı yok: ${pbResp.text.take(200)}")
-            return false
-        }
-
-        // 7) AES-GCM çöz
-        val partsArr = pb.optJSONArray("key_parts") ?: return false
-        val parts = (0 until partsArr.length()).map { partsArr.optString(it) }
-        var chosen = parts
-        val ver = (pb.opt("version") as? String)?.trim()?.toIntOrNull()
-        if (ver != null && ver in 1..20) {
-            val a = ver
-            val b = 31 - ver
-            if (a in 1..parts.size && b in 1..parts.size) {
-                val sel = listOf(parts[a - 1], parts[b - 1]).filter { it.isNotEmpty() }
-                if (sel.isNotEmpty()) chosen = sel
-            }
-        }
-        var key = ByteArray(0)
-        for (part in chosen.filter { it.isNotEmpty() }) key += b64urlDecode(part)
-        val iv = b64urlDecode(pb.optString("iv"))
-        val payload = b64urlDecode(pb.optString("payload"))
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
-        val plain = String(cipher.doFinal(payload), Charsets.UTF_8)
-        val data = JSONObject(plain)
-
-        var got = false
-        val sources = data.optJSONArray("sources")
-        if (sources != null) {
-            for (i in 0 until sources.length()) {
-                val src = sources.optJSONObject(i) ?: continue
-                val url = src.optString("url").replace("\\/", "/")
-                if (url.isBlank()) continue
-                val mime = src.optString("mime_type")
-                val type = when {
-                    mime.contains("mpegurl", true) -> ExtractorLinkType.M3U8
-                    mime.contains("mp4", true) -> ExtractorLinkType.VIDEO
-                    else -> mediaType(url)
-                }
-                val q = src.optString("label").ifBlank { src.optString("quality") }
-                val shown = if (q.isBlank()) label else "$label $q"
-                emitStream(url, "$frameOrigin/", shown, type, emit, BYSE_UA)
-                got = true
-            }
-        }
-        val tracks = data.optJSONArray("tracks")
-        if (tracks != null) {
-            for (i in 0 until tracks.length()) {
-                val t = tracks.optJSONObject(i) ?: continue
-                val u = t.optString("url").replace("\\/", "/")
-                val kind = t.optString("kind")
-                if (u.isBlank() || kind.equals("thumbnails", true)) continue
-                val name = t.optString("title").ifBlank { t.optString("language") }.ifBlank { "Altyazı" }
-                runCatching { subtitleCallback(SubtitleFile(name, u)) }
-            }
-        }
-        Log.d(WDT_TAG, "Byse kaynak sayısı=${sources?.length() ?: 0}")
-        return got
-    }
-
     // ---------------- Yedek: dtpasn.asia FirePlayer (WDT) ----------------
     private suspend fun resolveFirePlayer(
         playerUrl: String,
@@ -1558,10 +1163,6 @@ class WebDramaTurkey2 : MainAPI() {
             .findAll(text).forEach { m ->
                 absolutizePlayerUrl(m.groupValues[1], pageUrl)?.let { medias.add(it) }
             }
-
-        Regex("""https?://[^\s"'<>\\]+?/play-tt/[^\s"'<>\\]+?\.txt(?:\?[^\s"'<>\\]*)?""",
-            RegexOption.IGNORE_CASE)
-            .findAll(text).forEach { medias.add(it.value) }
 
         var got = false
         for (media in medias) {
