@@ -1,0 +1,493 @@
+package com.bymesut1
+
+import com.lagradost.api.Log
+import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
+import com.lagradost.cloudstream3.utils.*
+import kotlinx.coroutines.delay
+import org.json.JSONArray
+import org.json.JSONObject
+import org.jsoup.nodes.Document
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+class CizgiVeDizi : MainAPI() {
+    override var mainUrl = "https://cizgivedizi.net"
+    override var name = "ÇizgiVeDizi"
+    override var lang = "tr"
+    override val hasMainPage = true
+    override val supportedTypes = setOf(TvType.Cartoon, TvType.Anime, TvType.TvSeries, TvType.Movie)
+
+    private val videoUrl = "https://video.cizgivedizi.net"
+    private val tmdbKey = "000316508321ce461cf81e7c6815eec7"
+    private val tmdbApi = "https://api.themoviedb.org/3"
+    private val tmdbImg = "https://image.tmdb.org/t/p/"
+    private val ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    private val pageSize = 24
+
+    private val cookieJar = ConcurrentHashMap<String, String>()
+    private val posterCache = ConcurrentHashMap<String, String>()
+    private val listCache = ConcurrentHashMap<String, List<Item>>()
+
+    private data class Item(val title: String, val url: String, val poster: String? = null)
+
+    override val mainPage = mainPageOf(
+        "home|Çizgi Diziler" to "Popüler Çizgi Diziler",
+        "home|Animeler" to "Popüler Animeler",
+        "home|Diziler" to "Popüler Diziler",
+        "home|Filmler" to "Popüler Filmler",
+        "list|cizgi-diziler" to "Çizgi Diziler (A-Z)",
+        "list|animeler" to "Animeler (A-Z)",
+        "list|diziler" to "Diziler (A-Z)",
+        "list|filmler" to "Filmler (A-Z)",
+    )
+
+    // ---------------- Site ----------------
+
+    private suspend fun siteGet(url: String, referer: String = "$mainUrl/", ajax: Boolean = false): String {
+        val headers = mutableMapOf("User-Agent" to ua, "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8")
+        if (ajax) {
+            headers["X-Requested-With"] = "XMLHttpRequest"
+            headers["Accept"] = "application/json, text/plain, */*"
+        }
+        var text = ""
+        for (attempt in 1..3) {
+            val res = app.get(url, headers = headers, referer = referer, cookies = cookieJar.toMap())
+            cookieJar.putAll(res.cookies)
+            text = res.text
+            val blocked = res.code == 403 || text.contains("<title>Bir dakika") ||
+                text.contains("id=\"outer-container\"")
+            if (!blocked) return text
+            delay(3000L * attempt)
+        }
+        throw ErrorLoadingException("Site güvenlik duvarı engelledi, biraz sonra tekrar deneyin")
+    }
+
+    private suspend fun siteDoc(url: String): Document = org.jsoup.Jsoup.parse(siteGet(url), url)
+
+    private val itemRegex = Regex("""/(dizi|film)/[^/?#]+/[^/?#]+/?$""")
+
+    private fun parseItems(root: org.jsoup.nodes.Element): List<Item> {
+        val found = LinkedHashMap<String, Item>()
+        root.select("a[href]").forEach { a ->
+            val href = fixUrl(a.attr("href"))
+            if (!href.startsWith(mainUrl) || !itemRegex.containsMatchIn(href)) return@forEach
+            val img = a.select("img").firstOrNull { !it.attr("src").contains("Logo") && !it.attr("src").contains("turresim") }
+            val poster = img?.let { it.attr("data-src").ifBlank { it.attr("src") } }
+                ?.takeIf { it.contains("Poster", true) }?.let { fixUrl(it) }
+            val title = a.selectFirst(".name, .title, h3, h4")?.text()?.takeIf { it.isNotBlank() }
+                ?: a.selectFirst("img[alt]")?.attr("alt")?.takeIf { it.isNotBlank() }
+                ?: a.text()
+            if (title.isBlank() || title.length > 150) return@forEach
+            if (title == "Bölümler" || title.startsWith("İzlemeye") || title.startsWith("Tümünü")) return@forEach
+            if (poster != null) posterCache[href] = poster
+            if (href !in found) found[href] = Item(title.trim(), href, poster)
+        }
+        return found.values.toList()
+    }
+
+    private suspend fun categoryList(slug: String): List<Item> {
+        listCache[slug]?.let { return it }
+        val items = parseItems(siteDoc("$mainUrl/$slug"))
+        if (items.isNotEmpty()) listCache[slug] = items
+        return items
+    }
+
+    private suspend fun homeSection(heading: String): List<Item> {
+        val h2 = siteDoc("$mainUrl/").select("h2").firstOrNull { it.text().trim() == heading } ?: return emptyList()
+        var box = h2.parent()
+        while (box != null && box.select("h2").size == 1) {
+            val items = parseItems(box)
+            if (items.isNotEmpty()) return items
+            box = box.parent()
+        }
+        return emptyList()
+    }
+
+    private suspend fun poster(item: Item): String? {
+        item.poster?.let { return it }
+        posterCache[item.url]?.let { return it.ifBlank { null } }
+        return try {
+            val found = siteDoc(item.url).selectFirst("meta[property=og:image]")?.attr("content").orEmpty()
+            posterCache[item.url] = found
+            found.ifBlank { null }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private suspend fun toSearch(items: List<Item>): List<SearchResponse> =
+        items.chunked(6).flatMap { chunk ->
+            chunk.amap { item ->
+                val image = poster(item)
+                if (item.url.contains("/film/")) {
+                    newMovieSearchResponse(item.title, item.url, TvType.Movie) {
+                        posterUrl = image
+                        posterHeaders = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/")
+                    }
+                } else {
+                    newTvSeriesSearchResponse(item.title, item.url, TvType.Cartoon) {
+                        posterUrl = image
+                        posterHeaders = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/")
+                    }
+                }
+            }
+        }
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val (type, key) = request.data.split("|", limit = 2)
+        val all = if (type == "home") homeSection(key) else categoryList(key)
+        val slice = all.drop((page - 1) * pageSize).take(pageSize)
+        return newHomePageResponse(request.name, toSearch(slice), hasNext = page * pageSize < all.size)
+    }
+
+    override suspend fun search(query: String): List<SearchResponse> {
+        val results = mutableListOf<Item>()
+        try {
+            val json = JSONArray(siteGet("$mainUrl/?ajax=search&q=${enc(query.trim())}", ajax = true))
+            for (i in 0 until json.length()) {
+                val o = json.optJSONObject(i) ?: continue
+                val url = o.str("url") ?: o.str("href") ?: continue
+                val title = o.str("title") ?: o.str("ad") ?: o.str("name") ?: continue
+                val image = o.str("poster") ?: o.str("resim") ?: o.str("image") ?: o.str("img")
+                val full = fixUrl(url)
+                if (itemRegex.containsMatchIn(full)) {
+                    results.add(Item(title, full, image?.takeIf { it.contains("Poster", true) }?.let { fixUrl(it) }))
+                }
+            }
+        } catch (e: Exception) {
+            Log.d("CVD", "ajax arama: ${e.message}")
+        }
+        if (results.isEmpty()) {
+            val needle = norm(query)
+            if (needle.isEmpty()) return emptyList()
+            listOf("cizgi-diziler", "animeler", "diziler", "filmler").forEach { slug ->
+                results.addAll(categoryList(slug).filter { norm(it.title).contains(needle) })
+            }
+        }
+        return toSearch(results.distinctBy { it.url }.take(36))
+    }
+
+    // ---------------- Detay ----------------
+
+    private class Row(val b: Int) {
+        var season: Int? = null
+        var episode: Int? = null
+        var trName: String? = null
+        var enName: String? = null
+        var desc: String? = null
+    }
+
+    private val epRegex = Regex("""/dizi/([^/]+)/[^/]+/(\d+)/[^/]*/?$""")
+    private val labelRegex = Regex("""(\d+)\.\s*Sezon\s*(\d+)\.\s*Bölüm""")
+
+    private fun parseEpisodes(doc: Document, siteId: String): List<Row> {
+        val rows = sortedMapOf<Int, Row>()
+        val tableNo = HashMap<Int, Int>()
+        doc.select("a[href]").forEach { a ->
+            val m = epRegex.find(fixUrl(a.attr("href"))) ?: return@forEach
+            if (decode(m.groupValues[1]).lowercase() != siteId) return@forEach
+            val b = m.groupValues[2].toInt()
+            val row = rows.getOrPut(b) { Row(b) }
+            val tr = a.closest("tr")
+            val label = labelRegex.find(a.text())
+            if (label != null) {
+                row.season = label.groupValues[1].toInt()
+                row.episode = label.groupValues[2].toInt()
+                row.trName = a.selectFirst(".name")?.text() ?: row.trName
+            } else if (tr != null) {
+                val links = tr.select("a[href]")
+                row.enName = links.firstOrNull()?.text()
+                if (row.trName == null) row.trName = links.lastOrNull()?.text()
+                tr.nextElementSibling()?.takeIf { it.select("a").isEmpty() }?.text()
+                    ?.takeIf { it.isNotBlank() }?.let { row.desc = it }
+                tr.select("td").getOrNull(1)?.text()?.toIntOrNull()?.let { tableNo[b] = it }
+            }
+        }
+        var season = 0
+        var last = Int.MAX_VALUE
+        rows.values.forEach { row ->
+            val no = tableNo[row.b]
+            if (no != null) {
+                if (no <= last) season++
+                last = no
+            }
+            if (row.season == null) row.season = if (no != null) season else 1
+            if (row.episode == null) row.episode = no ?: row.b
+        }
+        return rows.values.sortedWith(compareBy({ it.season }, { it.episode }))
+    }
+
+    override suspend fun load(url: String): LoadResponse? {
+        val doc = siteDoc(url)
+        val title = doc.selectFirst("h1")?.text()?.trim() ?: return null
+        val isMovie = url.contains("/film/")
+        val siteId = decode(Regex("""/(?:dizi|film)/([^/]+)""").find(url)?.groupValues?.get(1) ?: return null).lowercase()
+        val sitePoster = doc.selectFirst("meta[property=og:image]")?.attr("content")
+        val siteGenres = doc.select("img[src*=turresim]").map { it.attr("alt") }
+        val bodyText = doc.body().text()
+        val sitePlot = Regex("""Özet:\s*(.+?)\s*Not Ekle""").find(bodyText)?.groupValues?.get(1)
+            ?: doc.selectFirst("meta[property=og:description]")?.attr("content")
+
+        val isAnime = siteGenres.any { it.contains("anim", true) && it.length <= 6 }
+        val isLive = siteGenres.any { it.equals("Dizi", true) }
+
+        if (isMovie) {
+            val original = doc.selectFirst("h1")?.nextElementSibling()?.ownText()?.trim()
+                ?.takeIf { it.isNotBlank() && it.length < 100 }
+            val year = Regex("""\d{1,2} (?:Ocak|Şubat|Mart|Nisan|Mayıs|Haziran|Temmuz|Ağustos|Eylül|Ekim|Kasım|Aralık) (\d{4})""")
+                .find(bodyText)?.groupValues?.get(1)?.toIntOrNull()
+            val tmdb = findTmdb("movie", listOfNotNull(title, original), year, null, null)
+            return newMovieLoadResponse(title, url, TvType.Movie, dataUrl(siteId, 1)) {
+                posterUrl = tmdb?.img("poster_path", "w500") ?: sitePoster
+                backgroundPosterUrl = tmdb?.img("backdrop_path", "original")
+                plot = tmdb?.str("overview") ?: sitePlot
+                this.year = year ?: tmdb?.str("release_date")?.take(4)?.toIntOrNull()
+                tags = tmdb?.genres()
+                duration = tmdb?.optInt("runtime")?.takeIf { it > 0 }
+                score = Score.from10(tmdb?.optDouble("vote_average")?.takeIf { it > 0 })
+                actors = tmdb?.cast()
+                addImdbId(tmdb?.optJSONObject("external_ids")?.str("imdb_id"))
+            }
+        }
+
+        val rows = parseEpisodes(doc, siteId)
+        val firstEn = rows.firstOrNull { it.season == 1 && it.episode == 1 }?.enName
+        val tmdb = if (title.contains("Kısalar")) null
+        else findTmdb("tv", listOf(title), null, !isLive, firstEn)
+        val tmdbId = tmdb?.optInt("id")
+
+        val available = mutableMapOf<Int, Int>()
+        tmdb?.optJSONArray("seasons")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val s = arr.getJSONObject(i)
+                available[s.optInt("season_number")] = s.optInt("episode_count")
+            }
+        }
+
+        val seasonData = HashMap<Int, Map<Int, JSONObject>>()
+        if (tmdbId != null) {
+            val wanted = rows.mapNotNull { it.season }.distinct().filter { it in available }.toMutableSet()
+            if (rows.any { it.season !in available }) wanted.add(1)
+            wanted.toList().chunked(5).forEach { chunk ->
+                chunk.amap { s ->
+                    s to tmdbGet("/tv/$tmdbId/season/$s")?.optJSONArray("episodes")
+                }.forEach { (s, arr) ->
+                    if (arr != null) seasonData[s] = (0 until arr.length())
+                        .map { arr.getJSONObject(it) }
+                        .associateBy { it.optInt("episode_number") }
+                }
+            }
+        }
+
+        val episodes = rows.map { row ->
+            // Sezon TMDB'de yoksa (anime) genel bölüm numarasıyla 1. sezona bakılır
+            val info = if (row.season in available) seasonData[row.season]?.get(row.episode)
+            else seasonData[1]?.get(row.b)
+            newEpisode(dataUrl(siteId, row.b)) {
+                this.season = row.season
+                this.episode = row.episode
+                val tmdbName = info?.str("name")?.takeUnless { it.matches(Regex("""\d+\. Bölüm""")) }
+                name = tmdbName ?: row.trName
+                description = info?.str("overview") ?: row.desc
+                posterUrl = info?.img("still_path", "w300")
+                runTime = info?.optInt("runtime")?.takeIf { it > 0 }
+                score = Score.from10(info?.optDouble("vote_average")?.takeIf { it > 0 })
+                addDate(info?.str("air_date"))
+            }
+        }
+
+        val type = when {
+            isAnime -> TvType.Anime
+            isLive -> TvType.TvSeries
+            else -> TvType.Cartoon
+        }
+        return newTvSeriesLoadResponse(title, url, type, episodes) {
+            posterUrl = tmdb?.img("poster_path", "w500") ?: sitePoster
+            backgroundPosterUrl = tmdb?.img("backdrop_path", "original")
+            plot = tmdb?.str("overview") ?: sitePlot
+            year = tmdb?.str("first_air_date")?.take(4)?.toIntOrNull()
+            tags = tmdb?.genres() ?: siteGenres
+            score = Score.from10(tmdb?.optDouble("vote_average")?.takeIf { it > 0 })
+            actors = tmdb?.cast()
+            addImdbId(tmdb?.optJSONObject("external_ids")?.str("imdb_id"))
+        }
+    }
+
+    // ---------------- TMDB ----------------
+
+    private suspend fun tmdbGet(path: String, query: String = "", language: String = "tr-TR"): JSONObject? = try {
+        val res = app.get("$tmdbApi$path?api_key=$tmdbKey&language=$language$query")
+        if (res.code == 200) JSONObject(res.text) else null
+    } catch (e: Exception) {
+        Log.d("CVD", "tmdb: ${e.message}")
+        null
+    }
+
+    private suspend fun findTmdb(
+        type: String,
+        titles: List<String>,
+        year: Int?,
+        animation: Boolean?,
+        firstEpisode: String?,
+    ): JSONObject? {
+        val names = titles.map { it.replace(Regex("""\((dizi|Film|Klasik|\d{4})\)"""), "").trim() }
+        val wantedYear = year ?: titles.firstNotNullOfOrNull {
+            Regex("""\((\d{4})\)""").find(it)?.groupValues?.get(1)?.toIntOrNull()
+        }
+        val targets = names.map { norm(it) }.filter { it.isNotEmpty() }
+        val candidates = LinkedHashMap<Int, Pair<JSONObject, Int>>()
+        for (query in names) {
+            val arr = tmdbGet("/search/$type", "&query=${enc(query)}")?.optJSONArray("results") ?: continue
+            for (i in 0 until minOf(arr.length(), 10)) {
+                val o = arr.getJSONObject(i)
+                val found = listOf("name", "original_name", "title", "original_title")
+                    .mapNotNull { o.str(it) }.map { norm(it) }.filter { it.isNotEmpty() }
+                var points = when {
+                    found.any { it in targets } -> 100
+                    found.any { f -> targets.any { it.length >= 6 && (f.contains(it) || it.contains(f) && f.length >= 6) } } -> 60
+                    else -> 0
+                }
+                val date = o.str("release_date") ?: o.str("first_air_date")
+                val y = date?.take(4)?.toIntOrNull()
+                if (wantedYear != null && y != null) {
+                    points += when (kotlin.math.abs(wantedYear - y)) {
+                        0 -> 20
+                        1 -> 10
+                        else -> -100
+                    }
+                }
+                if (animation != null) {
+                    val genres = o.optJSONArray("genre_ids")
+                    val isAnim = genres != null && (0 until genres.length()).any { genres.optInt(it) == 16 }
+                    points += if (isAnim == animation) 15 else -25
+                }
+                candidates.getOrPut(o.getInt("id")) { o to points }
+            }
+        }
+        val sorted = candidates.entries.sortedByDescending { it.value.second }
+
+        // Aynı isimli yapımları 1. bölümün İngilizce adıyla ayır
+        var chosen: Int? = null
+        if (type == "tv" && !firstEpisode.isNullOrBlank()) {
+            for (entry in sorted.take(4)) {
+                val first = tmdbGet("/tv/${entry.key}/season/1", language = "en-US")
+                    ?.optJSONArray("episodes")?.optJSONObject(0)?.str("name") ?: continue
+                if (norm(first) == norm(firstEpisode)) {
+                    chosen = entry.key
+                    break
+                }
+            }
+        }
+        val id = chosen ?: sorted.firstOrNull { it.value.second >= 85 }?.key ?: return null
+        val detail = tmdbGet("/$type/$id", "&append_to_response=credits,external_ids") ?: return null
+        if (detail.str("overview") == null) {
+            tmdbGet("/$type/$id", language = "en-US")?.str("overview")?.let { detail.put("overview", it) }
+        }
+        return detail
+    }
+
+    private fun JSONObject.str(key: String): String? =
+        if (isNull(key)) null else optString(key).trim().takeIf { it.isNotEmpty() }
+
+    private fun JSONObject.img(key: String, size: String): String? = str(key)?.let { "$tmdbImg$size$it" }
+
+    private fun JSONObject.genres(): List<String>? = optJSONArray("genres")?.let { arr ->
+        (0 until arr.length()).mapNotNull { arr.getJSONObject(it).str("name") }
+    }?.takeIf { it.isNotEmpty() }
+
+    private fun JSONObject.cast(): List<ActorData>? = optJSONObject("credits")?.optJSONArray("cast")?.let { arr ->
+        (0 until minOf(arr.length(), 20)).mapNotNull {
+            val o = arr.getJSONObject(it)
+            val actorName = o.str("name") ?: return@mapNotNull null
+            ActorData(Actor(actorName, o.img("profile_path", "w185")), roleString = o.str("character"))
+        }
+    }
+
+    // ---------------- Video ----------------
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val siteId = decode(Regex("""[?&]s=([^&]+)""").find(data)?.groupValues?.get(1) ?: return false)
+        val b = Regex("""[?&]b=(\d+)""").find(data)?.groupValues?.get(1) ?: return false
+        val json = JSONObject(
+            siteGet(
+                "$mainUrl/diziyeni/video_sources.php?s=${enc(siteId)}&b=$b",
+                referer = "$mainUrl/dizi/${enc(siteId)}/",
+                ajax = true
+            )
+        )
+        val sources = json.optJSONArray("sources") ?: return false
+        var count = 0
+        for (i in 0 until sources.length()) {
+            val source = sources.optJSONObject(i) ?: continue
+            val embed = source.str("embed") ?: continue
+            val label = source.str("kanal") ?: source.str("ad") ?: "Kaynak ${i + 1}"
+            try {
+                if (embed.contains("/diziyeni/player.php")) {
+                    val key = Regex("""[?&]k=([^&]+)""").find(embed)?.groupValues?.get(1) ?: continue
+                    if (emitDirect(decode(key), label, callback)) count++
+                } else if (loadExtractor(fixUrl(embed), "$mainUrl/", subtitleCallback, callback)) {
+                    count++
+                }
+            } catch (e: Exception) {
+                Log.d("CVD", "kaynak $label: ${e.message}")
+            }
+        }
+        return count > 0
+    }
+
+    private suspend fun emitDirect(key: String, label: String, callback: (ExtractorLink) -> Unit): Boolean {
+        for (attempt in 0..2) {
+            val renew = if (attempt > 0) "&renew=1" else ""
+            val res = app.get(
+                "$videoUrl/yetki.php?k=${enc(key)}$renew",
+                headers = mapOf("User-Agent" to ua, "Origin" to mainUrl, "Accept" to "*/*"),
+                referer = "$mainUrl/"
+            )
+            val path = res.headers["x-cvd-video-url"]
+            if (path == null) {
+                delay(1500L * (attempt + 1))
+                continue
+            }
+            val headers = mutableMapOf(
+                "User-Agent" to ua,
+                "Accept" to "*/*",
+                "Accept-Encoding" to "identity",
+                "sec-fetch-dest" to "video",
+                "sec-fetch-mode" to "no-cors",
+                "sec-fetch-site" to "same-site",
+            )
+            val cookie = res.cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            if (cookie.isNotEmpty()) headers["Cookie"] = cookie
+            callback(
+                newExtractorLink(name, "$name - $label", "$videoUrl$path", ExtractorLinkType.VIDEO) {
+                    referer = "$mainUrl/"
+                    quality = Qualities.Unknown.value
+                    this.headers = headers
+                }
+            )
+            return true
+        }
+        return false
+    }
+
+    // ---------------- Yardımcılar ----------------
+
+    private fun dataUrl(siteId: String, b: Int) = "$mainUrl/cvd?s=${enc(siteId)}&b=$b"
+
+    private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+
+    private fun decode(s: String): String = URLDecoder.decode(s.replace("+", "%2B"), "UTF-8")
+
+    private fun norm(s: String): String = s.lowercase(Locale("tr"))
+        .replace('ı', 'i').replace('ş', 's').replace('ğ', 'g').replace('ü', 'u')
+        .replace('ö', 'o').replace('ç', 'c').replace('é', 'e').replace('â', 'a')
+        .replace(Regex("[^a-z0-9]"), "")
+}
