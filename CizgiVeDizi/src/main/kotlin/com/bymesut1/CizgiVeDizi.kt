@@ -13,7 +13,7 @@ import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.suspendCoroutine
 
 class CizgiVeDizi : MainAPI() {
     override var mainUrl = "https://cizgivedizi.net"
@@ -487,16 +487,22 @@ class CizgiVeDizi : MainAPI() {
 
     private suspend fun askAdult(): Boolean {
         val activity = com.lagradost.cloudstream3.CommonActivity.activity ?: return false
-        return suspendCancellableCoroutine { cont ->
+        return suspendCoroutine { cont ->
             activity.runOnUiThread {
-                val dialog = android.app.AlertDialog.Builder(activity)
+                var answered = false
+                fun answer(value: Boolean) {
+                    if (!answered) {
+                        answered = true
+                        cont.resume(value)
+                    }
+                }
+                android.app.AlertDialog.Builder(activity)
                     .setTitle("+18 içerik")
                     .setMessage("Bu bölüm yetişkinler için işaretlenmiş. 18 yaşından büyük olduğunuzu onaylıyor musunuz?")
-                    .setPositiveButton("18 yaşından büyüğüm, izle") { _, _ -> if (cont.isActive) cont.resume(true) }
-                    .setNegativeButton("Geri dön") { _, _ -> if (cont.isActive) cont.resume(false) }
-                    .setOnCancelListener { if (cont.isActive) cont.resume(false) }
+                    .setPositiveButton("18 yaşından büyüğüm, izle") { _, _ -> answer(true) }
+                    .setNegativeButton("Geri dön") { _, _ -> answer(false) }
+                    .setOnCancelListener { answer(false) }
                     .show()
-                cont.invokeOnCancellation { activity.runOnUiThread { dialog.dismiss() } }
             }
         }
     }
