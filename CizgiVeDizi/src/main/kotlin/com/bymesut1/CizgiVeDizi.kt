@@ -469,11 +469,12 @@ class CizgiVeDizi : MainAPI() {
     private suspend fun webViewFallback(pageUrl: String, callback: (ExtractorLink) -> Unit) {
         try {
             val resolver = WebViewResolver(
-                // video sunucusundan gelen, izin isteği / resim / altyazı olmayan ilk istek
-                interceptUrl = Regex("""^https://video\.cizgivedizi\.net/(?!yetki\.php)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)"""),
+                // izin, önizleme (preview_resolve.php, /preview/), resim ve altyazı istekleri video değil
+                interceptUrl = Regex("""^https://video\.cizgivedizi\.net/(?!yetki\.php|preview)(?![^?]*/preview/)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)"""),
                 userAgent = null,
                 useOkhttp = false,
-                script = "document.querySelectorAll('iframe').forEach(function(f){try{var v=f.contentDocument.querySelector('video');v.muted=true;v.play()}catch(e){}})",
+                // script her istekte çalışır; zamanlayıcıyı bir kez kurup videoyu başlatır
+                script = "if(!window.cvdT){window.cvdT=setInterval(function(){document.querySelectorAll('iframe').forEach(function(f){try{var v=f.contentDocument.querySelector('video');v.muted=true;v.play()}catch(e){}})},1000)}",
                 timeout = 45_000L
             )
             val request = resolver.resolveUsingWebView(url = pageUrl, referer = "$mainUrl/").first
