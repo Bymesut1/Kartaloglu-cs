@@ -55,6 +55,7 @@ jobs:
           cp DiziPod/build/*.cs3 out/
           cp BuzFilmizle3/build/*.cs3 out/
           cp ZipFilmizle/build/*.cs3 out/
+          cp CizgiVeDizi/build/*.cs3 out/
           cp FilmEkseni/build/*.cs3 out/
           cp FilmMakinesiCafe/build/*.cs3 out/
           cp Filmizletv/build/*.cs3 out/
