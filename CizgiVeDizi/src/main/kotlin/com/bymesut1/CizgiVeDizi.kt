@@ -12,6 +12,8 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
+import kotlinx.coroutines.suspendCancellableCoroutine
 
 class CizgiVeDizi : MainAPI() {
     override var mainUrl = "https://cizgivedizi.net"
@@ -466,18 +468,62 @@ class CizgiVeDizi : MainAPI() {
         return count > 0
     }
 
+    // Onay bu cihazda bir kez sorulur ve kalıcı olarak hatırlanır
+    private var adultConfirmed: Boolean
+        get() = prefs()?.getBoolean("adult_confirmed", false) == true
+        set(value) {
+            prefs()?.edit()?.putBoolean("adult_confirmed", value)?.apply()
+        }
+
+    private fun prefs() = com.lagradost.cloudstream3.CommonActivity.activity
+        ?.getSharedPreferences("cizgivedizi", android.content.Context.MODE_PRIVATE)
+
+    private suspend fun hasAgeGate(pageUrl: String): Boolean = try {
+        val html = siteGet(pageUrl)
+        html.contains("yetişkin", true) || html.contains("+18")
+    } catch (e: Exception) {
+        false
+    }
+
+    private suspend fun askAdult(): Boolean {
+        val activity = com.lagradost.cloudstream3.CommonActivity.activity ?: return false
+        return suspendCancellableCoroutine { cont ->
+            activity.runOnUiThread {
+                val dialog = android.app.AlertDialog.Builder(activity)
+                    .setTitle("+18 içerik")
+                    .setMessage("Bu bölüm yetişkinler için işaretlenmiş. 18 yaşından büyük olduğunuzu onaylıyor musunuz?")
+                    .setPositiveButton("18 yaşından büyüğüm, izle") { _, _ -> if (cont.isActive) cont.resume(true) }
+                    .setNegativeButton("Geri dön") { _, _ -> if (cont.isActive) cont.resume(false) }
+                    .setOnCancelListener { if (cont.isActive) cont.resume(false) }
+                    .show()
+                cont.invokeOnCancellation { activity.runOnUiThread { dialog.dismiss() } }
+            }
+        }
+    }
+
+    private suspend fun captureVideo(pageUrl: String, clickGate: Boolean, timeoutMs: Long): okhttp3.Request? {
+        // Onay düğmesine yalnızca kullanıcı onay verdiyse basılır
+        val gate = if (clickGate) "document.querySelectorAll('button,a').forEach(function(b){if((b.textContent||'').indexOf('büyüğüm')>-1)b.click()});" else ""
+        val resolver = WebViewResolver(
+            // izin, önizleme (preview_resolve.php, /preview/), resim ve altyazı istekleri video değil
+            interceptUrl = Regex("""^https://video\.cizgivedizi\.net/(?!yetki\.php|preview)(?![^?]*/preview/)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)"""),
+            userAgent = null,
+            useOkhttp = false,
+            // script her istekte çalışır; zamanlayıcıyı bir kez kurup videoyu başlatır
+            script = "if(!window.cvdT){window.cvdT=setInterval(function(){${gate}document.querySelectorAll('iframe').forEach(function(f){try{var v=f.contentDocument.querySelector('video');v.muted=true;v.play()}catch(e){}})},1000)}",
+            timeout = timeoutMs
+        )
+        return resolver.resolveUsingWebView(url = pageUrl, referer = "$mainUrl/").first
+    }
+
     private suspend fun webViewFallback(pageUrl: String, callback: (ExtractorLink) -> Unit) {
         try {
-            val resolver = WebViewResolver(
-                // izin, önizleme (preview_resolve.php, /preview/), resim ve altyazı istekleri video değil
-                interceptUrl = Regex("""^https://video\.cizgivedizi\.net/(?!yetki\.php|preview)(?![^?]*/preview/)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)"""),
-                userAgent = null,
-                useOkhttp = false,
-                // script her istekte çalışır; zamanlayıcıyı bir kez kurup videoyu başlatır
-                script = "if(!window.cvdT){window.cvdT=setInterval(function(){document.querySelectorAll('iframe').forEach(function(f){try{var v=f.contentDocument.querySelector('video');v.muted=true;v.play()}catch(e){}})},1000)}",
-                timeout = 45_000L
-            )
-            val request = resolver.resolveUsingWebView(url = pageUrl, referer = "$mainUrl/").first
+            var request = captureVideo(pageUrl, clickGate = adultConfirmed, timeoutMs = if (adultConfirmed) 45_000L else 15_000L)
+            // +18 onay ekranı: onayı kullanıcıya sor, kabul ederse sitedeki düğmeye bas
+            if (request == null && !adultConfirmed && hasAgeGate(pageUrl) && askAdult()) {
+                adultConfirmed = true
+                request = captureVideo(pageUrl, clickGate = true, timeoutMs = 45_000L)
+            }
             if (request == null) {
                 Log.d("CVD", "webview: video isteği yakalanamadı")
                 return
