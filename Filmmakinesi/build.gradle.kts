@@ -1,4 +1,4 @@
-version = 56
+version = 57
 
 cloudstream {
     description = "filmmakinesi.to - Film ve Dizi izle"
