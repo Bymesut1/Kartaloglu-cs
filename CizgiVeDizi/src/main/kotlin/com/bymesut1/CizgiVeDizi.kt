@@ -201,8 +201,11 @@ class CizgiVeDizi : MainAPI() {
                 val links = tr.select("a[href]")
                 row.enName = links.firstOrNull()?.text()
                 if (row.trName == null) row.trName = links.lastOrNull()?.text()
-                tr.nextElementSibling()?.takeIf { it.select("a").isEmpty() }?.text()
-                    ?.takeIf { it.isNotBlank() }?.let { row.desc = it }
+                val next: org.jsoup.nodes.Element? = tr.nextElementSibling()
+                if (next != null && next.select("a").isEmpty()) {
+                    val descText: String = next.text()
+                    if (descText.isNotBlank()) row.desc = descText
+                }
                 tr.select("td").getOrNull(1)?.text()?.toIntOrNull()?.let { tableNo[b] = it }
             }
         }
