@@ -436,6 +436,7 @@ class CizgiVeDizi : MainAPI() {
         var count = 0
         val counted: (ExtractorLink) -> Unit = { count++; callback(it) }
         Log.d("CVD", "loadLinks s=$siteId b=$b sayfa=$pageUrl")
+        forgetCachedLinks()
 
         // 1) Standart kaynak listesi
         val kind = if (isFilm) "film" else "dizi"
@@ -573,6 +574,23 @@ class CizgiVeDizi : MainAPI() {
             }
         } catch (e: Exception) {
             Log.d("CVD", "webview: ${e.message}")
+        }
+    }
+
+    // CloudStream linkleri 20 dakika saklıyor, bu sitenin video izni ise çok kısa ömürlü.
+    // Kendi kayıtlarımızı silince "İzlemeye devam et" her seferinde taze link alır.
+    private fun forgetCachedLinks() {
+        try {
+            val field = Class.forName("com.lagradost.cloudstream3.ui.player.RepoLinkGenerator")
+                .getDeclaredField("cache")
+            field.isAccessible = true
+            val cache = field.get(null) as? MutableMap<*, *> ?: return
+            synchronized(cache) {
+                val removed = cache.keys.removeAll { (it as? Pair<*, *>)?.first == name }
+                Log.d("CVD", "link önbelleği temizlendi: $removed")
+            }
+        } catch (e: Exception) {
+            Log.d("CVD", "link önbelleği temizlenemedi: $e")
         }
     }
 
