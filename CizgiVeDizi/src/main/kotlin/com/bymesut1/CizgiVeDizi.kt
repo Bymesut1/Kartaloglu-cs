@@ -492,14 +492,33 @@ class CizgiVeDizi : MainAPI() {
             android.webkit.CookieManager.getInstance().getCookie(found)?.let { headers["Cookie"] = it }
             Log.d("CVD", "webview video=$found başlıklar=${headers.keys}")
 
-            val type = if (found.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-            callback(
-                newExtractorLink(name, "$name - WebView", found, type) {
-                    referer = "$mainUrl/"
-                    quality = Qualities.Unknown.value
-                    this.headers = headers
-                }
+            // WebView bu başlıkları isteğe kendisi ekliyor, yakalanan listede görünmüyorlar
+            val fetchHeaders = mapOf(
+                "sec-fetch-dest" to "video",
+                "sec-fetch-mode" to "no-cors",
+                "sec-fetch-site" to "same-site",
+                "accept-encoding" to "identity",
+                "accept-language" to "tr-TR,tr;q=0.9,en;q=0.8",
             )
+            val full = headers + fetchHeaders
+            val plain = full.filterKeys { !it.startsWith("sec-ch-ua", true) }
+            // Sunucunun hangisini kabul ettiği bilinmiyor: biri 403 verirse oynatıcı sıradakine geçer
+            val variants = listOf(
+                Triple("Deneme 1", full + ("range" to "bytes=0-"), Qualities.P1080.value),
+                Triple("Deneme 2", full, Qualities.P720.value),
+                Triple("Deneme 3", plain, Qualities.P480.value),
+            )
+
+            val type = if (found.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+            variants.forEach { (label, variantHeaders, variantQuality) ->
+                callback(
+                    newExtractorLink(name, "$name - $label", found, type) {
+                        referer = "$mainUrl/"
+                        quality = variantQuality
+                        this.headers = variantHeaders
+                    }
+                )
+            }
         } catch (e: Exception) {
             Log.d("CVD", "webview: ${e.message}")
         }
