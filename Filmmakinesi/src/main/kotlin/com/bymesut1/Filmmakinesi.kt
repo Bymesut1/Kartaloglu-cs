@@ -22,9 +22,6 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withTimeoutOrNull
 
 class Filmmakinesi : MainAPI() {
     override var mainUrl = DomainAyar.url("Filmmakinesi", "https://filmmakinesi.to")
@@ -485,7 +482,7 @@ class Filmmakinesi : MainAPI() {
         val yearParam = if (isTv) "first_air_date_year" else "year"
         suspend fun search(withYear: Boolean): Int? = try {
             val y = if (withYear && year != null) "&$yearParam=$year" else ""
-            app.get("https://api.themoviedb.org/3/search/$kind?api_key=$tmdbKey&language=tr-TR&query=$q$y")
+            app.get("https://api.themoviedb.org/3/search/$kind?api_key=$tmdbKey&language=tr-TR&query=$q$y", timeout = 5L)
                 .parsedSafe<TmdbSearch>()?.results?.firstOrNull()?.id
         } catch (e: Exception) { null }
         return search(true) ?: search(false)
@@ -494,13 +491,13 @@ class Filmmakinesi : MainAPI() {
     // Dizi / film açıklaması: yalnızca Türkçe (TR). Türkçe yoksa null döner.
     private suspend fun tmdbOverviewTr(id: Int, isTv: Boolean): String? = try {
         val kind = if (isTv) "tv" else "movie"
-        app.get("https://api.themoviedb.org/3/$kind/$id?api_key=$tmdbKey&language=tr-TR")
+        app.get("https://api.themoviedb.org/3/$kind/$id?api_key=$tmdbKey&language=tr-TR", timeout = 5L)
             .parsedSafe<TmdbDetail>()?.overview?.trim()?.takeIf { it.isNotBlank() }
     } catch (e: Exception) { null }
 
     private suspend fun tmdbSeason(id: Int, season: Int): Map<Int, TmdbEp> {
         suspend fun fetch(lang: String): List<TmdbEp> = try {
-            app.get("https://api.themoviedb.org/3/tv/$id/season/$season?api_key=$tmdbKey&language=$lang")
+            app.get("https://api.themoviedb.org/3/tv/$id/season/$season?api_key=$tmdbKey&language=$lang", timeout = 5L)
                 .parsedSafe<TmdbSeason>()?.episodes ?: emptyList()
         } catch (e: Exception) { emptyList() }
 
@@ -569,21 +566,29 @@ class Filmmakinesi : MainAPI() {
                     }
             }
 
-            // TMDB paralel ve en çok 6 sn: bölümleri bekletmez. Siteden gelen bölümler ASLA elenmez.
-            var tmdbId: Int? = null
+            // TMDB istekleri paralel (amap) ve kısa zaman aşımlı: bölümleri bekletmez. Siteden gelen bölümler ASLA elenmez.
             var tmdbPlot: String? = null
             val seasonCache = HashMap<Int, Map<Int, TmdbEp>>()
-            withTimeoutOrNull(6_000L) {
+            try {
                 val id = tmdbFindId(title, year, true)
-                tmdbId = id
                 if (id != null) {
-                    coroutineScope {
-                        val pj = async { tmdbOverviewTr(id, true) }
-                        val sj = found.map { it.second }.distinct().map { sn -> async { sn to tmdbSeason(id, sn) } }
-                        tmdbPlot = pj.await()
-                        sj.forEach { val (sn, mp) = it.await(); seasonCache[sn] = mp }
+                    val jobs = listOf(-1) + found.map { it.second }.distinct()
+                    val res = jobs.amap { sn ->
+                        val v: Any? = if (sn == -1) tmdbOverviewTr(id, true) else tmdbSeason(id, sn)
+                        Pair(sn, v)
+                    }
+                    for ((sn, v) in res) {
+                        if (sn == -1) tmdbPlot = v as? String
+                        else {
+                            @Suppress("UNCHECKED_CAST")
+                            (v as? Map<Int, TmdbEp>)?.let { seasonCache[sn] = it }
+                        }
                     }
                 }
+            } catch (e: java.util.concurrent.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("TMDB hata ${e.message?.take(60)}")
             }
             val plot = tmdbPlot ?: sitePlot
 
@@ -612,9 +617,13 @@ class Filmmakinesi : MainAPI() {
             }
         }
 
-        val moviePlot = withTimeoutOrNull(4_000L) {
+        val moviePlot = try {
             val movieId = tmdbFindId(title, year, false)
             if (movieId != null) tmdbOverviewTr(movieId, false) else null
+        } catch (e: java.util.concurrent.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
         }
         val plot = moviePlot ?: sitePlot
         return newMovieLoadResponse(title, url, TvType.Movie, url) {
