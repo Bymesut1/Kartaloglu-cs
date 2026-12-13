@@ -575,7 +575,7 @@ class CizgiVeDizi : MainAPI() {
         if (url.startsWith(mainUrl) || url.startsWith(videoUrl)) siteGet(url)
         else app.get(url, headers = mapOf("User-Agent" to ua), referer = "$mainUrl/").text
 
-    private fun emitMedia(url: String, label: String, callback: (ExtractorLink) -> Unit) {
+    private suspend fun emitMedia(url: String, label: String, callback: (ExtractorLink) -> Unit) {
         val type = if (url.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
         callback(
             newExtractorLink(name, "$name - $label", url, type) {
