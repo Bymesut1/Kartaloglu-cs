@@ -65,7 +65,6 @@ jobs:
           cp HDFilmCehennemiland/build/*.cs3 out/
           cp HDFilmKedisi/build/*.cs3 out/
           cp Dizci/build/*.cs3 out/
-          cp Pizle720/build/*.cs3 out/
           cp SinemaCC/build/*.cs3 out/
           cp Sine5/build/*.cs3 out/
           cp Dizibal/build/*.cs3 out/
