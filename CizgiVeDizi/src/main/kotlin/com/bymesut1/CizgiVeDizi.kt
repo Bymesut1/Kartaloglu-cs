@@ -3,6 +3,7 @@ package com.bymesut1
 import com.lagradost.api.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -430,17 +431,20 @@ class CizgiVeDizi : MainAPI() {
         val pageUrl = Regex("""[?&]u=([^&]+)""").find(data)?.groupValues?.get(1)?.let { decode(it) }
         val isFilm = pageUrl?.contains("/film/") == true
         val seen = HashSet<String>()
+        var count = 0
+        val counted: (ExtractorLink) -> Unit = { count++; callback(it) }
+        Log.d("CVD", "loadLinks s=$siteId b=$b sayfa=$pageUrl")
 
         // 1) Standart kaynak listesi
         val kind = if (isFilm) "film" else "dizi"
         val referer = pageUrl ?: "$mainUrl/$kind/${enc(siteId)}/"
-        var ok = trySources(
+        trySources(
             "$mainUrl/diziyeni/video_sources.php?s=${enc(siteId)}&b=$b",
-            referer, subtitleCallback, callback, seen
+            referer, subtitleCallback, counted, seen
         )
 
         // 2) Olmazsa bölüm / film sayfasının kendisini tara
-        if (!ok && pageUrl != null) {
+        if (count == 0 && pageUrl != null) {
             val html = try {
                 siteGet(pageUrl)
             } catch (e: Exception) {
@@ -451,12 +455,32 @@ class CizgiVeDizi : MainAPI() {
                 val text = html.replace("\\/", "/").replace("&amp;", "&")
                 for (m in sourcesRegex.findAll(text)) {
                     if (m.value.contains("$") || m.value.contains("{") || m.value.contains("+")) continue
-                    if (trySources("$mainUrl/diziyeni/${m.value}", pageUrl, subtitleCallback, callback, seen)) ok = true
+                    trySources("$mainUrl/diziyeni/${m.value}", pageUrl, subtitleCallback, counted, seen)
                 }
-                if (scanPage(html, pageUrl, "Kaynak", subtitleCallback, callback, seen, 0)) ok = true
+                scanPage(html, pageUrl, "Kaynak", subtitleCallback, counted, seen, 0)
             }
         }
-        return ok
+        // 3) Son çare: sayfayı gizli WebView'da aç, video isteğini yakala
+        if (count == 0 && pageUrl != null) webViewFallback(pageUrl, counted)
+        Log.d("CVD", "bulunan link: $count")
+        return count > 0
+    }
+
+    private suspend fun webViewFallback(pageUrl: String, callback: (ExtractorLink) -> Unit) {
+        try {
+            val resolver = WebViewResolver(
+                interceptUrl = Regex("""\.(?:m3u8|mp4)(?:\?|$)|video\.cizgivedizi\.net/(?!yetki\.php)"""),
+                userAgent = null,
+                useOkhttp = false,
+                script = "document.querySelector('video')?.play()",
+                timeout = 30_000L
+            )
+            val found = app.get(pageUrl, referer = "$mainUrl/", interceptor = resolver).url
+            if (found != pageUrl) emitMedia(found, "WebView", callback)
+            else Log.d("CVD", "webview: video isteği yakalanamadı")
+        } catch (e: Exception) {
+            Log.d("CVD", "webview: ${e.message}")
+        }
     }
 
     private suspend fun trySources(
@@ -473,7 +497,9 @@ class CizgiVeDizi : MainAPI() {
             return false
         }
         var ok = false
-        for ((embed, label) in parseSourceList(body)) {
+        val sources = parseSourceList(body)
+        Log.d("CVD", "kaynak sayısı=${sources.size} cevap=${body.take(300)}")
+        for ((embed, label) in sources) {
             try {
                 if (handleEmbed(embed, label, subtitleCallback, callback, seen, 0)) ok = true
             } catch (e: Exception) {
@@ -592,8 +618,11 @@ class CizgiVeDizi : MainAPI() {
             val res = app.get(
                 "$videoUrl/yetki.php?k=${enc(key)}$renew",
                 headers = mapOf("User-Agent" to ua, "Origin" to mainUrl, "Accept" to "*/*"),
-                referer = "$mainUrl/"
+                referer = "$mainUrl/",
+                cookies = cookieJar.toMap()
             )
+            cookieJar.putAll(res.cookies)
+            Log.d("CVD", "yetki kod=${res.code} cevap=${res.text.take(200)}")
             var found: String? = res.headers["x-cvd-video-url"]
             if (found.isNullOrBlank()) {
                 val body = res.text.trim()
@@ -622,7 +651,7 @@ class CizgiVeDizi : MainAPI() {
                 "sec-fetch-mode" to "no-cors",
                 "sec-fetch-site" to "same-site",
             )
-            val cookie = res.cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            val cookie = cookieJar.entries.joinToString("; ") { "${it.key}=${it.value}" }
             if (cookie.isNotEmpty()) headers["Cookie"] = cookie
             val type = if (fullUrl.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             callback(
