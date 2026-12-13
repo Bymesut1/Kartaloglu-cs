@@ -4,7 +4,6 @@ import com.lagradost.api.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
 import com.lagradost.cloudstream3.utils.*
-import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
@@ -60,7 +59,7 @@ class CizgiVeDizi : MainAPI() {
             val blocked = res.code == 403 || text.contains("<title>Bir dakika") ||
                 text.contains("id=\"outer-container\"")
             if (!blocked) return text
-            delay(3000L * attempt)
+            Thread.sleep(3000L * attempt)
         }
         throw ErrorLoadingException("Site güvenlik duvarı engelledi, biraz sonra tekrar deneyin")
     }
@@ -456,7 +455,7 @@ class CizgiVeDizi : MainAPI() {
             )
             val path = res.headers["x-cvd-video-url"]
             if (path == null) {
-                delay(1500L * (attempt + 1))
+                Thread.sleep(1500L * (attempt + 1))
                 continue
             }
             val headers = mutableMapOf(
