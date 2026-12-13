@@ -469,15 +469,36 @@ class CizgiVeDizi : MainAPI() {
     private suspend fun webViewFallback(pageUrl: String, callback: (ExtractorLink) -> Unit) {
         try {
             val resolver = WebViewResolver(
-                interceptUrl = Regex("""\.(?:m3u8|mp4)(?:\?|$)|video\.cizgivedizi\.net/(?!yetki\.php)"""),
+                // video sunucusundan gelen, izin isteği / resim / altyazı olmayan ilk istek
+                interceptUrl = Regex("""^https://video\.cizgivedizi\.net/(?!yetki\.php)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)"""),
                 userAgent = null,
                 useOkhttp = false,
-                script = "document.querySelector('video')?.play()",
-                timeout = 30_000L
+                script = "document.querySelectorAll('iframe').forEach(function(f){try{var v=f.contentDocument.querySelector('video');v.muted=true;v.play()}catch(e){}})",
+                timeout = 45_000L
             )
-            val found = app.get(pageUrl, referer = "$mainUrl/", interceptor = resolver).url
-            if (found != pageUrl) emitMedia(found, "WebView", callback)
-            else Log.d("CVD", "webview: video isteği yakalanamadı")
+            val request = resolver.resolveUsingWebView(url = pageUrl, referer = "$mainUrl/").first
+            if (request == null) {
+                Log.d("CVD", "webview: video isteği yakalanamadı")
+                return
+            }
+            val found = request.url.toString()
+            // Oynatıcıya WebView'un kullandığı başlık ve çerezlerin aynısını ver
+            val headers = mutableMapOf<String, String>()
+            request.headers.forEach { (key, value) ->
+                if (!key.equals("Range", true)) headers[key] = value
+            }
+            if (headers.keys.none { it.equals("Referer", true) }) headers["Referer"] = "$mainUrl/"
+            android.webkit.CookieManager.getInstance().getCookie(found)?.let { headers["Cookie"] = it }
+            Log.d("CVD", "webview video=$found başlıklar=${headers.keys}")
+
+            val type = if (found.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+            callback(
+                newExtractorLink(name, "$name - WebView", found, type) {
+                    referer = "$mainUrl/"
+                    quality = Qualities.Unknown.value
+                    this.headers = headers
+                }
+            )
         } catch (e: Exception) {
             Log.d("CVD", "webview: ${e.message}")
         }
@@ -623,6 +644,8 @@ class CizgiVeDizi : MainAPI() {
             )
             cookieJar.putAll(res.cookies)
             Log.d("CVD", "yetki kod=${res.code} cevap=${res.text.take(200)}")
+            // 403: sunucu uygulama isteğini reddediyor, tekrar denemek boşuna
+            if (res.code == 403) return false
             var found: String? = res.headers["x-cvd-video-url"]
             if (found.isNullOrBlank()) {
                 val body = res.text.trim()
