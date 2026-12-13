@@ -61,32 +61,20 @@ private fun looksChallengedPage(text: String): Boolean =
 private enum class WantedKind { OK, ABSTREAM, STREAMCASH, MOLY, WDT, VK, MOON, ABYSS, TURBO, P2P }
 
 private fun kindTitle(k: WantedKind): String = when (k) {
+    WantedKind.MOLY -> "Moly"
     WantedKind.OK -> "Odnoklassniki"
     WantedKind.ABSTREAM -> "Abstream"
     WantedKind.STREAMCASH -> "Streamcash"
-    WantedKind.MOLY -> "Moly"
-    WantedKind.WDT -> "WDT"
-    WantedKind.VK -> "VK"
-    WantedKind.MOON -> "Moon"
-    WantedKind.ABYSS -> "Abyss"
-    WantedKind.TURBO -> "Turbovio"
-    WantedKind.P2P -> "P2P"
 }
 
 private fun hostOf(u: String): String =
     runCatching { java.net.URI(u).host.orEmpty().lowercase() }.getOrDefault("")
 
 private fun wantedKind(host: String): WantedKind? = when {
+    host.contains("moly") -> WantedKind.MOLY
     host.contains("bulgu.net") -> WantedKind.OK
     host.contains("abstream") -> WantedKind.ABSTREAM
     host.contains("streamcash") -> WantedKind.STREAMCASH
-    host.contains("moly") -> WantedKind.MOLY
-    host.contains("dtpasn") -> WantedKind.WDT
-    host.contains("vk.com") || host.contains("vkvideo") -> WantedKind.VK
-    host.contains("byse") || host.contains("filemoon") -> WantedKind.MOON
-    host.contains("abyss") -> WantedKind.ABYSS
-    host.contains("turbo") -> WantedKind.TURBO
-    host.endsWith("upns.online") || host.contains("playerp2p") -> WantedKind.P2P
     else -> null
 }
 
@@ -94,17 +82,11 @@ private fun wantedKind(host: String): WantedKind? = when {
 private fun isExcludedLabel(label: String): Boolean = label.isBlank()
 
 private fun labelRank(label: String): Int = when {
-    label.contains("Odnoklassniki", true) -> 0
-    label.contains("Abstream", true) -> 1
-    label.contains("Moly", true) -> 2
+    label.contains("Moly", true) -> 0
+    label.contains("Odnoklassniki", true) -> 1
+    label.contains("Abstream", true) -> 2
+    
     label.contains("Diğer", true) || label.contains("Diger", true) -> 3
-    label.contains("WDT", true) -> 4
-    label.contains("VK", true) -> 5
-    label.contains("Moon", true) -> 6
-    label.contains("Abyss", true) -> 7
-    label.contains("Turbovio", true) -> 8
-    label.contains("Mate", true) -> 9
-    label.contains("P2P", true) -> 10
     else -> 11
 }
 
@@ -1092,136 +1074,6 @@ class WebDramaTurkey2 : MainAPI() {
             if (got) return true
         }
         return false
-    }
-
-    // ---------------- upns.online / playerp2p.online (P2P) ----------------
-    private suspend fun resolveP2p(
-        playerUrl: String,
-        label: String,
-        emit: (ExtractorLink) -> Unit,
-    ): Boolean {
-        val uri = java.net.URI(playerUrl)
-        val id = uri.fragment?.takeIf { it.isNotBlank() } ?: return false
-        val host = uri.host
-        val resp = app.get(
-            "https://$host/api/public/resolve?file1=$id&host=$host",
-            headers = mapOf("User-Agent" to USER_AGENT, "Referer" to playerUrl),
-            referer = playerUrl,
-            cacheTime = 0,
-        )
-        if (!resp.isSuccessful) return false
-
-        val text = resp.text.replace("\\/", "/").replace("\\u0026", "&")
-        var got = false
-        Regex("""https?://[^\s"'<>\\]+?\.(?:m3u8|mp4|mpd|txt)(?:\?[^\s"'<>\\]*)?""",
-            RegexOption.IGNORE_CASE)
-            .findAll(text).map { it.value }.distinct().forEach { media ->
-                emitStream(media, playerUrl, label, mediaType(media), emit)
-                got = true
-            }
-        return got
-    }
-
-    // ---------------- VK video_ext ----------------
-    private suspend fun resolveVk(
-        embedUrl: String,
-        label: String,
-        emit: (ExtractorLink) -> Unit,
-    ): Boolean {
-        val candidates = LinkedHashSet<String>()
-        candidates.add(embedUrl)
-        candidates.add(embedUrl.replace("vk.com/video_ext.php", "vkvideo.ru/video_ext.php"))
-        val agents = listOf(
-            USER_AGENT,
-            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) " +
-                "Chrome/124.0.0.0 Mobile Safari/537.36",
-        )
-
-        var got = false
-        for (candidate in candidates) {
-            for (ua in agents) {
-                val html = runCatching {
-                    app.get(
-                        candidate,
-                        headers = mapOf(
-                            "User-Agent" to ua,
-                            "Referer" to "https://vk.com/",
-                            "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8",
-                            "Accept" to "text/html,application/xhtml+xml,*/*;q=0.8",
-                        ),
-                        referer = "https://vk.com/",
-                        allowRedirects = true,
-                    ).text
-                }.getOrNull() ?: continue
-
-                val text = unescapeJs(html)
-                val hlsList = linkedSetOf<String>()
-                Regex(""""(?:hls|hls_ondemand|hls_live|hls_fmp4)"\s*:\s*"(https?://[^"]+)"""")
-                    .findAll(text).forEach { hlsList.add(it.groupValues[1]) }
-                val mp4List = linkedMapOf<String, String>()
-                Regex(""""url(\d{3,4})"\s*:\s*"(https?://[^"]+)"""")
-                    .findAll(text).forEach { mp4List[it.groupValues[2]] = it.groupValues[1] }
-                if (hlsList.isEmpty() && mp4List.isEmpty()) {
-                    mediaRegex.findAll(text).forEach { m ->
-                        if (m.value.contains(".m3u8", true)) hlsList.add(m.value)
-                        else mp4List[m.value] = ""
-                    }
-                }
-
-                Log.d(WDT_TAG, "VK: $candidate -> html=${html.length} hls=${hlsList.size} mp4=${mp4List.size}")
-                if (hlsList.isEmpty() && mp4List.isEmpty()) continue
-                for (h in hlsList) {
-                    emitStream(h, "https://vk.com/", "$label HLS", ExtractorLinkType.M3U8, emit)
-                    got = true
-                }
-                for ((u, q) in mp4List) {
-                    emitStream(
-                        u, "https://vk.com/",
-                        if (q.isBlank()) label else "$label ${q}p",
-                        ExtractorLinkType.VIDEO, emit,
-                    )
-                    got = true
-                }
-                if (got) return true
-            }
-        }
-        return got
-    }
-
-    // ---------------- Moon (Byse / bysetayico) ----------------
-    // details -> access/challenge -> access/attest (ECDSA imza) -> embed/captcha (PoW)
-    // -> captcha/verify -> embed/playback (AES-GCM şifreli kaynak listesi)
-    private val BYSE_UA =
-        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) " +
-            "Chrome/137.0.0.0 Mobile Safari/537.36"
-    private val POW_LR = 2654435761L.toInt()
-    private val POW_HR = 2246822519L.toInt()
-    private val byseRandom = java.security.SecureRandom()
-    private val byseCanvas by lazy { byseRandHash() }
-    private val byseAudio by lazy { byseRandHash() }
-    private val byseWebgl by lazy { byseRandHash() }
-    private val byseFonts by lazy { byseRandHash() }
-    private val byseCodecs by lazy { byseRandHash() }
-    private var byseViewerId = ""
-    private var byseDeviceId = ""
-
-    private fun byseRandHash(): String =
-        b64url(ByteArray(32).also { byseRandom.nextBytes(it) })
-
-    private fun b64url(b: ByteArray): String = android.util.Base64.encodeToString(
-        b, android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP
-    )
-
-    private fun b64urlDecode(v: String): ByteArray = android.util.Base64.decode(
-        v, android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP
-    )
-
-    private fun fix32(x: ByteArray): ByteArray {
-        var v = x
-        while (v.size > 32 && v[0].toInt() == 0) v = v.copyOfRange(1, v.size)
-        val out = ByteArray(32)
-        v.copyInto(out, 32 - v.size)
-        return out
     }
 
     private fun derToRaw(der: ByteArray): ByteArray {
