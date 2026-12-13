@@ -12,7 +12,10 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.resume
+import kotlin.coroutines.startCoroutine
 import kotlin.coroutines.suspendCoroutine
 
 class CizgiVeDizi : MainAPI() {
@@ -120,10 +123,30 @@ class CizgiVeDizi : MainAPI() {
         }
     }
 
+    // Sitenin AVIF posterlerinin bir kısmını telefon çözemiyor; TMDB'den JPG al
+    private val tmdbPosters = ConcurrentHashMap<String, String>()
+
+    private suspend fun readablePoster(item: Item, original: String?): String? {
+        if (original != null && !original.substringBefore("?").endsWith(".avif", true)) return original
+        tmdbPosters[item.url]?.let { return it.ifBlank { original } }
+        val type = if (item.url.contains("/film/")) "movie" else "tv"
+        val query = java.net.URLEncoder.encode(item.title, "UTF-8")
+        val results = tmdbGet("/search/$type", "&query=$query")?.optJSONArray("results") ?: return original
+        val found = (0 until results.length()).mapNotNull { results.optJSONObject(it) }
+            .filter { !it.str("poster_path").isNullOrBlank() }
+        val best = found.firstOrNull { o ->
+            listOf("title", "name", "original_title", "original_name")
+                .any { o.str(it).equals(item.title, true) }
+        } ?: found.firstOrNull()
+        val url = best?.img("poster_path", "w500")
+        tmdbPosters[item.url] = url.orEmpty()
+        return url ?: original
+    }
+
     private suspend fun toSearch(items: List<Item>): List<SearchResponse> =
         items.chunked(6).flatMap { chunk ->
             chunk.amap { item ->
-                val image = poster(item)
+                val image = readablePoster(item, poster(item))
                 if (item.url.contains("/film/")) {
                     newMovieSearchResponse(item.title, item.url, TvType.Movie) {
                         posterUrl = image
@@ -436,7 +459,6 @@ class CizgiVeDizi : MainAPI() {
         var count = 0
         val counted: (ExtractorLink) -> Unit = { count++; callback(it) }
         Log.d("CVD", "loadLinks s=$siteId b=$b sayfa=$pageUrl")
-        forgetCachedLinks()
 
         // 1) Standart kaynak listesi
         val kind = if (isFilm) "film" else "dizi"
@@ -523,6 +545,120 @@ class CizgiVeDizi : MainAPI() {
         return resolver.resolveUsingWebView(url = pageUrl, referer = "$mainUrl/").first
     }
 
+    // ---------------- Yerel aracı sunucu ----------------
+
+    private class Session(
+        val pageUrl: String,
+        @Volatile var url: String,
+        @Volatile var headers: Map<String, String>,
+    )
+
+    private val sessions = ConcurrentHashMap<String, Session>()
+    private var server: java.net.ServerSocket? = null
+
+    private fun videoHeaders(request: okhttp3.Request): Map<String, String> {
+        val result = mutableMapOf<String, String>()
+        request.headers.forEach { (key, value) ->
+            if (!key.equals("Range", true) && !key.equals("Cookie", true)) result[key.lowercase()] = value
+        }
+        if ("referer" !in result) result["referer"] = "$mainUrl/"
+        result["sec-fetch-dest"] = "video"
+        result["sec-fetch-mode"] = "no-cors"
+        result["sec-fetch-site"] = "same-site"
+        result["accept-encoding"] = "identity"
+        result["accept-language"] = "tr-TR,tr;q=0.9,en;q=0.8"
+        return result
+    }
+
+    private fun upstream(session: Session, range: String?): okhttp3.Response {
+        val url = session.url
+        val builder = okhttp3.Request.Builder().url(url)
+        session.headers.forEach { (key, value) -> builder.header(key, value) }
+        android.webkit.CookieManager.getInstance().getCookie(url)?.let { builder.header("Cookie", it) }
+        builder.header("Range", range ?: "bytes=0-")
+        return app.baseClient.newCall(builder.build()).execute()
+    }
+
+    @Synchronized
+    private fun proxyPort(): Int {
+        server?.takeIf { !it.isClosed }?.let { return it.localPort }
+        val socket = java.net.ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
+        server = socket
+        kotlin.concurrent.thread(isDaemon = true) {
+            while (!socket.isClosed) {
+                try {
+                    val client = socket.accept()
+                    kotlin.concurrent.thread(isDaemon = true) { serve(client) }
+                } catch (e: Exception) {
+                    Log.d("CVD", "aracı: ${e.message}")
+                }
+            }
+        }
+        return socket.localPort
+    }
+
+    private fun serve(client: java.net.Socket) {
+        try {
+            client.use { socket ->
+                val reader = socket.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                val first = reader.readLine()?.split(" ") ?: return
+                var range: String? = null
+                while (true) {
+                    val line = reader.readLine()
+                    if (line.isNullOrEmpty()) break
+                    if (line.startsWith("Range:", true)) range = line.substringAfter(":").trim()
+                }
+                val session = sessions[first.getOrNull(1)?.substringAfterLast('/') ?: return] ?: return
+
+                val usedUrl = session.url
+                var response = upstream(session, range)
+                if (response.code == 401 || response.code == 403 || response.code == 410) {
+                    Log.d("CVD", "aracı: izin bitti (${response.code}), yenileniyor range=$range")
+                    response.close()
+                    refresh(session, usedUrl)
+                    response = upstream(session, range)
+                    Log.d("CVD", "aracı: yenileme sonrası kod=${response.code}")
+                }
+
+                response.use { res ->
+                    val whole = range == null && res.code == 206
+                    val out = socket.getOutputStream()
+                    val head = StringBuilder("HTTP/1.1 ${if (whole) "200 OK" else "${res.code} OK"}\r\n")
+                    val names = mutableListOf("Content-Type", "Content-Length")
+                    if (!whole) names.add("Content-Range")
+                    names.forEach { header -> res.header(header)?.let { head.append("$header: $it\r\n") } }
+                    head.append("Accept-Ranges: bytes\r\nConnection: close\r\n\r\n")
+                    out.write(head.toString().toByteArray(Charsets.ISO_8859_1))
+                    if (first[0] != "HEAD") res.body?.byteStream()?.copyTo(out, 64 * 1024)
+                    out.flush()
+                }
+            }
+        } catch (e: Exception) {
+            // Oynatıcı ileri sarınca eski bağlantıyı kapatır, bu normal
+            Log.d("CVD", "aracı bağlantı kapandı: ${e.message}")
+        }
+    }
+
+    // Sayfayı gizli WebView'da yeniden açıp taze video adresi ve çerez alır
+    private fun refresh(session: Session, failedUrl: String) {
+        synchronized(session) {
+            if (session.url != failedUrl) return
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var request: okhttp3.Request? = null
+            val job: suspend () -> okhttp3.Request? = {
+                captureVideo(session.pageUrl, clickGate = adultConfirmed, timeoutMs = 20_000L)
+            }
+            job.startCoroutine(Continuation(EmptyCoroutineContext) { result ->
+                request = result.getOrNull()
+                latch.countDown()
+            })
+            latch.await(25, java.util.concurrent.TimeUnit.SECONDS)
+            val fresh = request ?: return
+            session.headers = videoHeaders(fresh)
+            session.url = fresh.url.toString()
+        }
+    }
+
     private suspend fun webViewFallback(pageUrl: String, callback: (ExtractorLink) -> Unit) {
         try {
             var request = captureVideo(pageUrl, clickGate = adultConfirmed, timeoutMs = if (adultConfirmed) 45_000L else 15_000L)
@@ -536,39 +672,36 @@ class CizgiVeDizi : MainAPI() {
                 return
             }
             val found = request.url.toString()
-            // Oynatıcıya WebView'un kullandığı başlık ve çerezlerin aynısını ver
-            val headers = mutableMapOf<String, String>()
-            request.headers.forEach { (key, value) ->
-                if (!key.equals("Range", true)) headers[key] = value
-            }
-            if (headers.keys.none { it.equals("Referer", true) }) headers["Referer"] = "$mainUrl/"
-            android.webkit.CookieManager.getInstance().getCookie(found)?.let { headers["Cookie"] = it }
-            Log.d("CVD", "webview video=$found başlıklar=${headers.keys}")
-
-            // WebView bu başlıkları isteğe kendisi ekliyor, yakalanan listede görünmüyorlar
-            val fetchHeaders = mapOf(
-                "sec-fetch-dest" to "video",
-                "sec-fetch-mode" to "no-cors",
-                "sec-fetch-site" to "same-site",
-                "accept-encoding" to "identity",
-                "accept-language" to "tr-TR,tr;q=0.9,en;q=0.8",
-            )
-            val full = headers + fetchHeaders
-            val plain = full.filterKeys { !it.startsWith("sec-ch-ua", true) }
-            // Sunucunun hangisini kabul ettiği bilinmiyor: biri 403 verirse oynatıcı sıradakine geçer
-            val variants = listOf(
-                Triple("Deneme 1", full + ("range" to "bytes=0-"), Qualities.P1080.value),
-                Triple("Deneme 2", full, Qualities.P720.value),
-                Triple("Deneme 3", plain, Qualities.P480.value),
-            )
-
+            val session = Session(pageUrl, found, videoHeaders(request))
             val type = if (found.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-            variants.forEach { (label, variantHeaders, variantQuality) ->
+
+            // Aracı sunucu videoyu alabiliyorsa onu kullan: izin bitince kendisi yeniliyor
+            val code = if (type == ExtractorLinkType.VIDEO) try {
+                upstream(session, "bytes=0-1").use { it.code }
+            } catch (e: Exception) {
+                Log.d("CVD", "aracı deneme: ${e.message}")
+                0
+            } else 0
+            Log.d("CVD", "aracı deneme kodu=$code")
+
+            if (code == 200 || code == 206) {
+                val id = java.util.UUID.randomUUID().toString().replace("-", "")
+                sessions[id] = session
+                val local = "http://127.0.0.1:${proxyPort()}/v/$id"
                 callback(
-                    newExtractorLink(name, "$name - $label", found, type) {
+                    newExtractorLink(name, name, local, type) {
+                        quality = Qualities.P1080.value
+                    }
+                )
+            } else {
+                // Aracı çalışmazsa eski yöntem: doğrudan link (kısa ömürlü, saklanmasın)
+                forgetCachedLinks()
+                callback(
+                    newExtractorLink(name, "$name - Doğrudan", found, type) {
                         referer = "$mainUrl/"
-                        quality = variantQuality
-                        this.headers = variantHeaders
+                        quality = Qualities.P720.value
+                        headers = session.headers + ("range" to "bytes=0-") +
+                            listOfNotNull(android.webkit.CookieManager.getInstance().getCookie(found)?.let { "Cookie" to it })
                     }
                 )
             }
