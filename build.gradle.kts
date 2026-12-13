@@ -41,6 +41,9 @@ subprojects {
     }
 
     android {
+        // Ortak kod: her eklentinin içine derlenir
+        sourceSets.getByName("main").java.srcDir("${rootDir}/common/src/main/kotlin")
+
         defaultConfig {
             minSdk = 21
             compileSdkVersion(35)

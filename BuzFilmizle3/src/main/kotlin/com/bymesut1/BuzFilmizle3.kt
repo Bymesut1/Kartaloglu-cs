@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
@@ -19,7 +21,7 @@ private const val TAG = "BuzFilmizle3"
 private const val FASTM_REFERER = "https://myplayersvideo.xyz/"
 
 class BuzFilmizle3 : MainAPI() {
-    override var mainUrl = "https://www.buzfilmizle3.com"
+    override var mainUrl = DomainAyar.url("BuzFilmizle3", "https://www.buzfilmizle3.com")
     override var name = "BuzFilmizle3"
     override val hasMainPage = true
     override var lang = "tr"
@@ -266,7 +268,7 @@ class BuzFilmizle3 : MainAPI() {
                     badFrameHosts.none { u.contains(it, true) } &&
                     !assetRegex.containsMatchIn(u) &&
                     !u.contains("/assets/") &&
-                    !u.contains("www.buzfilmizle3.com")
+                    !u.contains(DomainAyar.host("BuzFilmizle3", "https://www.buzfilmizle3.com"))
             }
             .distinct()
             .sortedByDescending { if (it.contains("player", true) || it.contains("embed", true)) 1 else 0 }

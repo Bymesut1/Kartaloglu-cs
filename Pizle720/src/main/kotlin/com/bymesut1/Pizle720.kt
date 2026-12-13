@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Base64
 import android.util.Log
 import com.lagradost.cloudstream3.*
@@ -66,7 +68,7 @@ data class PzSeason(
 )
 
 class Pizle720 : MainAPI() {
-    override var mainUrl = "https://720pizle.click"
+    override var mainUrl = DomainAyar.url("Pizle720", "https://720pizle.click")
     override var name = "720pizle"
     override var lang = "tr"
     override val hasMainPage = true

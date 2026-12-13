@@ -1,4 +1,4 @@
-version = 10
+version = 11
 
 cloudstream {
     description = "FilmEkseni - Türkçe film ve dizi izle"

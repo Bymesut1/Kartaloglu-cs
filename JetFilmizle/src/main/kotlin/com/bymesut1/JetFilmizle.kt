@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.network.CloudflareKiller
@@ -13,7 +15,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 class JetFilmizle : MainAPI() {
-    override var mainUrl = "https://jetfilmizle.eu"
+    override var mainUrl = DomainAyar.url("JetFilmizle", "https://jetfilmizle.eu")
     override var name = "JetFilmizle"
     override var lang = "tr"
     override val hasMainPage = true

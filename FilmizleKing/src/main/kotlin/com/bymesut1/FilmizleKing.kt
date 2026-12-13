@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Base64
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
@@ -12,7 +14,7 @@ import java.net.URLEncoder
 import java.util.Locale
 
 class FilmizleKing : MainAPI() {
-    override var mainUrl = "https://filmizleking.com"
+    override var mainUrl = DomainAyar.url("FilmizleKing", "https://filmizleking.com")
     override var name = "FilmizleKing"
     override val hasMainPage = true
     override var lang = "tr"
@@ -31,7 +33,7 @@ class FilmizleKing : MainAPI() {
 
     private val siteHeaders = mapOf(
         "User-Agent" to userAgent,
-        "Referer" to "https://filmizleking.com/"
+        "Referer" to "$mainUrl/"
     )
 
     override val mainPage = mainPageOf(
@@ -294,7 +296,7 @@ class FilmizleKing : MainAPI() {
 
             val id = src.substringAfter("#")
             val base = src.substringBefore("#").trimEnd('/')
-            val apiUrl = "$base/api/video-url?id=$id&parent_domain=filmizleking.com"
+            val apiUrl = "$base/api/video-url?id=$id&parent_domain=${DomainAyar.host("FilmizleKing", "https://filmizleking.com")}"
 
             val raw = try {
                 app.get(

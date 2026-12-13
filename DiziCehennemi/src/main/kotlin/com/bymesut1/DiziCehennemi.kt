@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.network.CloudflareKiller
@@ -16,7 +18,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 class DiziCehennemi : MainAPI() {
-    override var mainUrl = "https://dizicehennemi.click"
+    override var mainUrl = DomainAyar.url("DiziCehennemi", "https://dizicehennemi.click")
     override var name = "DiziCehennemi"
     override var lang = "tr"
     override val hasMainPage = true

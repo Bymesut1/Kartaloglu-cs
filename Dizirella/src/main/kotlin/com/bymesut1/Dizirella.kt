@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import org.jsoup.nodes.Document
@@ -12,7 +14,7 @@ private const val TMDB = "https://api.themoviedb.org/3"
 private const val TMDB_IMG = "https://image.tmdb.org/t/p"
 
 class Dizirella : MainAPI() {
-    override var mainUrl = "https://dizirella.one"
+    override var mainUrl = DomainAyar.url("Dizirella", "https://dizirella.one")
     override var name = "Dizirella"
     override val hasMainPage = true
     override var lang = "tr"

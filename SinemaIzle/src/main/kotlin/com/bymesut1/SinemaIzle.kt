@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
@@ -20,7 +22,7 @@ private fun JSONObject.str(key: String): String? {
 }
 
 class SinemaIzle : MainAPI() {
-    override var mainUrl = "https://sinemaizle.org"
+    override var mainUrl = DomainAyar.url("SinemaIzle", "https://sinemaizle.org")
     override var name = "SinemaIzle"
     override var lang = "tr"
     override val hasMainPage = true

@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.network.CloudflareKiller
@@ -16,7 +18,7 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 class Webteizle : MainAPI() {
-    override var mainUrl = "https://webteizle.info"
+    override var mainUrl = DomainAyar.url("Webteizle", "https://webteizle.info")
     override var name = "Webteizle"
     override var lang = "tr"
     override val hasMainPage = true

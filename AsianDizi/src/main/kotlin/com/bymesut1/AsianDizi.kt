@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Base64
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
@@ -9,7 +11,7 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
 class AsianDizi : MainAPI() {
-    override var mainUrl = "https://asiandizi.com"
+    override var mainUrl = DomainAyar.url("AsianDizi", "https://asiandizi.com")
     override var name = "AsianDizi"
     override val hasMainPage = true
     override var lang = "tr"

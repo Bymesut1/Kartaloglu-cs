@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Base64
 import android.util.Log
 import com.lagradost.cloudstream3.*
@@ -21,7 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class Filmmakinesi : MainAPI() {
-    override var mainUrl = "https://filmmakinesi.to"
+    override var mainUrl = DomainAyar.url("Filmmakinesi", "https://filmmakinesi.to")
     override var name = "Fimmakinesi"
     override var lang = "tr"
     override val hasMainPage = true
@@ -155,7 +157,7 @@ class Filmmakinesi : MainAPI() {
 
     // ---------------- Site istekleri için ayarlar (HDFilmCehennemi ile aynı) ----------------
     private val IC = RegexOption.IGNORE_CASE
-    private val hosts = listOf("https://filmmakinesi.to", "https://www.filmmakinesi.to")
+    private val hosts = DomainAyar.host("Filmmakinesi", "https://filmmakinesi.to").let { listOf("https://$it", "https://www.$it") }
     private val uaSiteMobile = "Mozilla/5.0 (Linux; Android 13; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Mobile Safari/537.36"
     private var good: Pair<String, Boolean>? = null   // çalışan adres + UA biçimi
 

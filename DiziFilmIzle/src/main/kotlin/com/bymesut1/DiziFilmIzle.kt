@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.Actor
 import com.lagradost.cloudstream3.ActorData
 import com.lagradost.cloudstream3.ErrorLoadingException
@@ -356,19 +358,19 @@ class DiziFilmIzle : MainAPI() {
     private val tmdbApi = "https://api.themoviedb.org/3"
     private val tmdbEnabled get() = tmdbKey.isNotBlank() && tmdbKey != "BURAYA_TMDB_API_KEY"
 
-    override var mainUrl = "https://dizifilmizle.to"
+    override var mainUrl = DomainAyar.url("DiziFilmIzle", "https://dizifilmizle.to")
     override var name = "DiziFilmIzle"
     override var lang = "tr"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
     override val hasMainPage = true
 
     override val mainPage = mainPageOf(
-        "https://dizifilmizle.to/yabanci-dizi-izle" to "Diziler",
-        "https://dizifilmizle.to/turkce-dublaj-filmler" to "Türkçe Dublaj",
-        "https://dizifilmizle.to/turkce-altyazili-filmler" to "Türkçe Altyazı",
-        "https://dizifilmizle.to/ulke/turkiye-hd" to "Yerli Filmler",
-        "https://dizifilmizle.to/efsane-diziler" to "Efsane Diziler",
-        "https://dizifilmizle.to/" to "Filmler"
+        "$mainUrl/yabanci-dizi-izle" to "Diziler",
+        "$mainUrl/turkce-dublaj-filmler" to "Türkçe Dublaj",
+        "$mainUrl/turkce-altyazili-filmler" to "Türkçe Altyazı",
+        "$mainUrl/ulke/turkiye-hd" to "Yerli Filmler",
+        "$mainUrl/efsane-diziler" to "Efsane Diziler",
+        "$mainUrl/" to "Filmler"
     )
 
     companion object {
@@ -1007,7 +1009,7 @@ class DiziFilmIzle : MainAPI() {
             (baseHeaders + mapOf("X-Requested-With" to "XMLHttpRequest", "Accept" to "*/*")) to referer,
             (baseHeaders - "Cookie") to referer,
             baseHeaders to originRoot,
-            baseHeaders to "https://dizifilmizle.to/",
+            baseHeaders to "$mainUrl/",
             browserHeaders to referer
         )
         var body: String? = null

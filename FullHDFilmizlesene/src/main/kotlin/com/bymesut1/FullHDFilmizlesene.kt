@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.network.CloudflareKiller
@@ -25,7 +27,7 @@ import java.util.concurrent.ConcurrentHashMap
  *     - RapidVid/Vidmoly sayfalarındaki JW Player altyazıları (.vtt/.srt) bulunup eklenir.
  */
 class FullHDFilmizlesene : MainAPI() {
-    override var mainUrl = "https://www.fullhdfilmizlesene.now"
+    override var mainUrl = DomainAyar.url("FullHDFilmizlesene", "https://www.fullhdfilmizlesene.now")
     override var name = "FullHDFilmizlesene"
     override var lang = "tr"
     override val hasMainPage = true

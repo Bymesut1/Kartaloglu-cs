@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
@@ -18,7 +20,7 @@ private data class KedisiSource(
 )
 
 class HDFilmKedisi : MainAPI() {
-    override var mainUrl = "https://hdfilmkedisi.com"
+    override var mainUrl = DomainAyar.url("HDFilmKedisi", "https://hdfilmkedisi.com")
     override var name = "HDFilmKedisi"
     override val hasMainPage = true
     override var lang = "tr"

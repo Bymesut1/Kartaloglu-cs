@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
@@ -11,7 +13,7 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
 class HDFilmizleBest : MainAPI() {
-    override var mainUrl = "https://www.hdfilmizle.best"
+    override var mainUrl = DomainAyar.url("HDFilmizleBest", "https://www.hdfilmizle.best")
     override var name = "HDFilmizle Best"
     override val hasMainPage = true
     override var lang = "tr"

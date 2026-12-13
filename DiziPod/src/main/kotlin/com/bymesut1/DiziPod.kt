@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
@@ -15,7 +17,7 @@ private const val TAG = "DIZIPOD"
 //  Ana sağlayıcı
 // =============================================================================
 class DiziPod : MainAPI() {
-    override var mainUrl = "https://dizipod.com"
+    override var mainUrl = DomainAyar.url("DiziPod", "https://dizipod.com")
     override var name = "DiziPod"
     override var lang = "tr"
     override val hasMainPage = true
@@ -1002,7 +1004,7 @@ class DiziPodPlayer : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val ref = referer?.takeIf { it.isNotBlank() } ?: "https://dizipod.com/"
+        val ref = referer?.takeIf { it.isNotBlank() } ?: "${DomainAyar.url("DiziPod", "https://dizipod.com")}/"
         val pageHeaders = mapOf(
             "User-Agent" to ua,
             "Referer" to ref,

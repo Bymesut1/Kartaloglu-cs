@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
@@ -137,7 +139,7 @@ private object LocalHls {
 }
 
 class ZipFilmizle : MainAPI() {
-    override var mainUrl = "https://www.zipfilmizle.org"
+    override var mainUrl = DomainAyar.url("ZipFilmizle", "https://www.zipfilmizle.org")
     override var name = "ZipFilmizle"
     override val hasMainPage = true
     override var lang = "tr"
@@ -400,7 +402,7 @@ class ZipFilmizle : MainAPI() {
                     badFrameHosts.none { u.contains(it, true) } &&
                     !assetRegex.containsMatchIn(u) &&
                     !u.contains("/assets/") &&
-                    !u.contains("www.zipfilmizle.org")
+                    !u.contains(DomainAyar.host("ZipFilmizle", "https://www.zipfilmizle.org"))
             }
             .distinct()
             .sortedByDescending { if (it.contains("player", true) || it.contains("embed", true)) 1 else 0 }

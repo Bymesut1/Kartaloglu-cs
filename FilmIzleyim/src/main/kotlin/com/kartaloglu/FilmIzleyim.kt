@@ -1,5 +1,7 @@
 package com.kartaloglu
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
@@ -8,7 +10,7 @@ import org.jsoup.nodes.Document
 import java.net.URLEncoder
 
 class FilmIzleyim : MainAPI() {
-    override var mainUrl = "https://filmizleyim.com"
+    override var mainUrl = DomainAyar.url("FilmIzleyim", "https://filmizleyim.com")
     override var name = "FilmIzleyim"
     override var lang = "tr"
     override val hasMainPage = true
@@ -18,7 +20,7 @@ class FilmIzleyim : MainAPI() {
     private val tmdbKey = "000316508321ce461cf81e7c6815eec7"
     private val tmdbApi = "https://api.themoviedb.org/3"
     private val tmdbImg = "https://image.tmdb.org/t/p"
-    private val imgHost = "https://img.filmizleyim.com"
+    private val imgHost = "https://img.${DomainAyar.host("FilmIzleyim", "https://filmizleyim.com")}"
 
     private val baseHeaders get() = mapOf("Referer" to "$mainUrl/")
 

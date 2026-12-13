@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Base64
 import android.util.Log
 import com.lagradost.cloudstream3.*
@@ -29,7 +31,7 @@ private fun dumpHints(html: String) {
 }
 
 class FilmEkseni : MainAPI() {
-    override var mainUrl = "https://filmekseni.pro"
+    override var mainUrl = DomainAyar.url("FilmEkseni", "https://filmekseni.pro")
     override var name = "FilmEkseni"
     override var lang = "tr"
     override val hasMainPage = true

@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
@@ -15,7 +17,7 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 
 class DiziSol : MainAPI() {
-    override var mainUrl = "https://dizisol.com"
+    override var mainUrl = DomainAyar.url("DiziSol", "https://dizisol.com")
     override var name = "DiziSol"
     override var lang = "tr"
     override val hasMainPage = true

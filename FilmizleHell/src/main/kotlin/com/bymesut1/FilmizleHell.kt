@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Base64
 import android.util.Log
 import com.lagradost.cloudstream3.*
@@ -14,7 +16,7 @@ import java.net.URLEncoder
 import java.util.Locale
 
 class FilmizleHell : MainAPI() {
-    override var mainUrl = "https://filmizlehell.net"
+    override var mainUrl = DomainAyar.url("FilmizleHell", "https://filmizlehell.net")
     override var name = "FilmizleHell"
     override var lang = "tr"
     override val hasMainPage = true
@@ -95,7 +97,7 @@ class FilmizleHell : MainAPI() {
 
     private fun sameSite(url: String): Boolean {
         val host = runCatching { URI(url).host.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
-        return host == "filmizlehell.net" || host == "www.filmizlehell.net"
+        return host.removePrefix("www.") == DomainAyar.host("FilmizleHell", "https://filmizlehell.net")
     }
 
     private fun cleanText(value: String?): String =
@@ -939,7 +941,7 @@ class FilmizleHell : MainAPI() {
             "googlevideo.com", "ytimg.com", "gstatic.com"
         )
         if (blockedHosts.any { host == it || host.endsWith(".$it") }) return true
-        if (host == "filmizlehell.net" || host == "www.filmizlehell.net") {
+        if (host.removePrefix("www.") == DomainAyar.host("FilmizleHell", "https://filmizlehell.net")) {
             if (path.contains("/film/getembedurl") || path.contains("/film/get-embed-url")) return true
         }
         if (path == "/gtag/js" || path == "/gsi/client" ||
@@ -986,7 +988,7 @@ class FilmizleHell : MainAPI() {
             path.contains("stream") || path.endsWith(".php") || path.endsWith(".html") ||
             path.endsWith(".aspx") || path.endsWith(".asp")
         ) embeds += fixed
-        else if (host != "filmizlehell.net" && host != "www.filmizlehell.net") embeds += fixed
+        else if (host.removePrefix("www.") != DomainAyar.host("FilmizleHell", "https://filmizlehell.net")) embeds += fixed
     }
 
     private fun collectPlayerCandidates(document: Document, html: String, base: String): Pair<Set<String>, Set<String>> {

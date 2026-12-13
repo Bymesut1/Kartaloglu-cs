@@ -1,11 +1,15 @@
 package com.bymesut1
 
-import com.lagradost.cloudstream3.plugins.BasePlugin
+import com.bymesut1.common.DomainAyar
+
+import android.content.Context
+
+import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 
 @CloudstreamPlugin
-class DizifilmiPlugin : BasePlugin() {
-    override fun load() {
-        registerMainAPI(Dizifilmi())
+class DizifilmiPlugin : Plugin() {
+    override fun load(context: Context) {
+        DomainAyar.kur(this, context, "Dizifilmi", { Dizifilmi() })
     }
 }

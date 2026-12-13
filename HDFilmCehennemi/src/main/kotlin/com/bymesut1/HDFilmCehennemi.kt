@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Base64
 import android.util.Log
 import com.lagradost.cloudstream3.*
@@ -42,7 +44,7 @@ private data class EmbedResult(
 private data class Verified(val ok: Boolean, val headers: Map<String, String>, val text: String = "")
 
 class HDFilmCehennemi : MainAPI() {
-    override var mainUrl = "https://hdfilmcehennemi.nl"
+    override var mainUrl = DomainAyar.url("HDFilmCehennemi", "https://hdfilmcehennemi.nl")
     override var name = "HDFilmCehennemi"
     override var lang = "tr"
     override val hasMainPage = true
@@ -175,7 +177,7 @@ class HDFilmCehennemi : MainAPI() {
     private val tmdbApi = "https://api.themoviedb.org/3"
     private val tmdbSite = "https://www.themoviedb.org"
     private val imgBase = "https://image.tmdb.org/t/p"
-    private val hosts = listOf("https://hdfilmcehennemi.nl", "https://www.hdfilmcehennemi.nl")
+    private val hosts = DomainAyar.host("HDFilmCehennemi", "https://hdfilmcehennemi.nl").let { listOf("https://$it", "https://www.$it") }
     private val showSubbed = false          // true: "Altyazılı" oynatıcılar her zaman eklensin (false: yalnızca dual yoksa / çalışmazsa)
     private val maxPlayers = 4              // en fazla kaç oynatıcı (Close, Rapid ...)
     private val subLangs = listOf("tr", "en")   // gömülü altyazı dilleri

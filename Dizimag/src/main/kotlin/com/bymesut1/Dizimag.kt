@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
@@ -10,7 +12,7 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
 class Dizimag : MainAPI() {
-    override var mainUrl = "https://ddizimag.icu"
+    override var mainUrl = DomainAyar.url("Dizimag", "https://ddizimag.icu")
     override var name = "Dizimag"
     override val hasMainPage = true
     override var lang = "tr"

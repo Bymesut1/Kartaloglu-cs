@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.mvvm.logError
@@ -88,7 +90,7 @@ object TvYt {
 }
 
 class TvDizilerProvider : MainAPI() {
-    override var mainUrl = "https://tvdiziler.tv"
+    override var mainUrl = DomainAyar.url("TvDizilerTv", "https://tvdiziler.tv")
     override var name = "TvDiziler"
     override var lang = "tr"
     override val hasMainPage = true

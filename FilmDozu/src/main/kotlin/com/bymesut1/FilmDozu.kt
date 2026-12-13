@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
@@ -39,7 +41,7 @@ data class FdMovie(
 )
 
 class FilmDozu : MainAPI() {
-    override var mainUrl = "https://filmdozu.com"
+    override var mainUrl = DomainAyar.url("FilmDozu", "https://filmdozu.com")
     override var name = "FilmDozu"
     override var lang = "tr"
     override val hasMainPage = true

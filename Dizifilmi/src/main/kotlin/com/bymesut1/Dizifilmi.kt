@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
@@ -12,7 +14,7 @@ import java.net.URI
 import java.net.URLEncoder
 
 class Dizifilmi : MainAPI() {
-    override var mainUrl = "https://dizifilmi.com"
+    override var mainUrl = DomainAyar.url("Dizifilmi", "https://dizifilmi.com")
     override var name = "Dizifilmi"
     override val hasMainPage = true
     override var lang = "tr"

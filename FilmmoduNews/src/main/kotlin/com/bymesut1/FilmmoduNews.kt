@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
@@ -47,7 +49,7 @@ import org.jsoup.nodes.Element
  */
 
 class FilmmoduNews : MainAPI() {
-    override var mainUrl = "https://filmmodu.news"
+    override var mainUrl = DomainAyar.url("FilmmoduNews", "https://filmmodu.news")
     override var name = "FilmmoduNews"
     override var lang = "tr"
     override val hasMainPage = true

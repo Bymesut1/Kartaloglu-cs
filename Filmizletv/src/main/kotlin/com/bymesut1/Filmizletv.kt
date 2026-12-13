@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Base64
 import android.util.Log
 import com.lagradost.cloudstream3.*
@@ -20,7 +22,7 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 class Filmizletv : MainAPI() {
-    override var mainUrl = "https://filmizletv.to"
+    override var mainUrl = DomainAyar.url("Filmizletv", "https://filmizletv.to")
     override var name = "Filmizletv"
     override val hasMainPage = true
     override var lang = "tr"

@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.utils.*
@@ -13,7 +15,7 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 class Dizci : MainAPI() {
-    override var mainUrl = "https://dizci.net"
+    override var mainUrl = DomainAyar.url("Dizci", "https://dizci.net")
     override var name = "Dızcı"
     override var lang = "tr"
     override val hasMainPage = true

@@ -1,4 +1,4 @@
-version = 3
+version = 4
 
 cloudstream {
     description = "HDFilmCehennemi2 - film ve dizi (TMDB destekli bölüm bilgileri)"

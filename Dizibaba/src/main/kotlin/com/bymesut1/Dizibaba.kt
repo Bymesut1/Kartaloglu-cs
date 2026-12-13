@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -13,7 +15,7 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 
 class Dizibaba : MainAPI() {
-    override var mainUrl = "https://dizibaba.biz"
+    override var mainUrl = DomainAyar.url("Dizibaba", "https://dizibaba.biz")
     override var name = "Dizibaba"
     override val hasMainPage = true
     override var lang = "tr"

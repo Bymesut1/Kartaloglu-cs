@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
@@ -9,7 +11,7 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
 class SinemaCC : MainAPI() {
-    override var mainUrl = "https://sinemacc.com"
+    override var mainUrl = DomainAyar.url("SinemaCC", "https://sinemacc.com")
     override var name = "SinemaCC"
     override var lang = "tr"
     override val hasMainPage = true

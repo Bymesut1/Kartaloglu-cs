@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
@@ -28,7 +30,7 @@ private const val HD_TAG = "HDFilmCehennemiland"
 // tırnakların içine yapıştır. Boş bırakırsan sadece site bilgileri kullanılır.
 private const val TMDB_API_KEY = "000316508321ce461cf81e7c6815eec7"
 
-private const val HD_SITE = "https://www.hdfilmcehennemi.land"
+private val HD_SITE: String get() = DomainAyar.url("HDFilmCehennemiland", "https://www.hdfilmcehennemi.land")
 
 // Tarayıcıda (çalışan) görülen mobil Chrome UA'sı. SetPlay/FastPlay'in anti-devtools koruması
 // mobil UA görünce devre dışı kalıyor; sayfa, manifest ve oynatma isteklerinde aynı UA kullanılır.

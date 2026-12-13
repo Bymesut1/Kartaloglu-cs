@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
@@ -14,7 +16,7 @@ import java.net.URI
 import java.net.URLEncoder
 
 class DiziMom : MainAPI() {
-    override var mainUrl = "https://ddizimom.net"
+    override var mainUrl = DomainAyar.url("DiziMom", "https://ddizimom.net")
     override var name = "DiziMom"
     override var lang = "tr"
     override val hasMainPage = true
@@ -239,7 +241,7 @@ class DiziMom : MainAPI() {
             callback.invoke(newExtractorLink(source = name, name = name, url = clean, type = type) {
                 this.referer = referer
                 this.quality = Qualities.P1080.value
-                this.headers = mapOf("User-Agent" to USER_AGENT, "Referer" to referer, "Origin" to "https://ddizimom.net")
+                this.headers = mapOf("User-Agent" to USER_AGENT, "Referer" to referer, "Origin" to mainUrl)
             })
             found = true
             Log.d(name, "★ Link eklendi ($label): $clean")

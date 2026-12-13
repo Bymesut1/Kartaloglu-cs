@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
@@ -11,7 +13,7 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
 class FilmMakinesiCafe : MainAPI() {
-    override var mainUrl = "https://filmakinesi.cafe"
+    override var mainUrl = DomainAyar.url("FilmMakinesiCafe", "https://filmakinesi.cafe")
     override var name = "FilmMakinesiCafe"
     override var lang = "tr"
     override val hasMainPage = true

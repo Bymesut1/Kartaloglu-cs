@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Base64
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
@@ -14,7 +16,7 @@ import java.util.Locale
 import kotlin.random.Random
 
 class HDFilmizle : MainAPI() {
-    override var mainUrl = "https://www.hdfilmizle.ink"
+    override var mainUrl = DomainAyar.url("HDFilmizle", "https://www.hdfilmizle.ink")
     override var name = "HDFilmizle"
     override var lang = "tr"
     override val hasMainPage = true

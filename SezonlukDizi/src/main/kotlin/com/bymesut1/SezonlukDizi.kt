@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
@@ -19,7 +21,7 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.startCoroutine
 
 class SezonlukDizi : MainAPI() {
-    override var mainUrl = "https://sezonlukdizi.cc"
+    override var mainUrl = DomainAyar.url("SezonlukDizi", "https://sezonlukdizi.cc")
     override var name = "SezonlukDizi"
     override var lang = "tr"
     override val hasMainPage = true

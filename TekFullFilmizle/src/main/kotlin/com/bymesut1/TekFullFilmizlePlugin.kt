@@ -1,11 +1,15 @@
 package com.bymesut1
 
-import com.lagradost.cloudstream3.plugins.BasePlugin
+import com.bymesut1.common.DomainAyar
+
+import android.content.Context
+
+import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 
 @CloudstreamPlugin
-class TekFullFilmizlePlugin : BasePlugin() {
-    override fun load() {
-        registerMainAPI(TekFullFilmizle())
+class TekFullFilmizlePlugin : Plugin() {
+    override fun load(context: Context) {
+        DomainAyar.kur(this, context, "TekFullFilmizle", { TekFullFilmizle() })
     }
 }

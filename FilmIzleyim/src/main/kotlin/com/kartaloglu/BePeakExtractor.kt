@@ -1,5 +1,7 @@
 package com.kartaloglu
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.ExtractorApi
@@ -64,7 +66,7 @@ open class BePeakExtractor : ExtractorApi() {
             scriptCallback = { },
             timeout = 40_000L
         )
-        val (req, extra) = resolver.resolveUsingWebView(url, referer ?: "https://filmizleyim.com/")
+        val (req, extra) = resolver.resolveUsingWebView(url, referer ?: "${DomainAyar.url("FilmIzleyim", "https://filmizleyim.com")}/")
         val m3u8 = req?.url?.toString() ?: return
 
         extra.map { it.url.toString() }

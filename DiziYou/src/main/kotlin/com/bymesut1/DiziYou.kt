@@ -2,6 +2,8 @@
 
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Log
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
@@ -30,7 +32,7 @@ class DiziYou : MainAPI() {
         }
     }
 
-    override var mainUrl              = "https://www.diziyou.love"
+    override var mainUrl              = DomainAyar.url("DiziYou", "https://www.diziyou.love")
     override var name                 = "DiziYou"
     override val hasMainPage          = true
     override var lang                 = "tr"

@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.api.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
@@ -19,13 +21,13 @@ import kotlin.coroutines.startCoroutine
 import kotlin.coroutines.suspendCoroutine
 
 class CizgiVeDizi : MainAPI() {
-    override var mainUrl = "https://cizgivedizi.net"
+    override var mainUrl = DomainAyar.url("CizgiVeDizi", "https://cizgivedizi.net")
     override var name = "ÇizgiVeDizi"
     override var lang = "tr"
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Cartoon, TvType.Anime, TvType.TvSeries, TvType.Movie)
 
-    private val videoUrl = "https://video.cizgivedizi.net"
+    private val videoUrl = "https://video.${DomainAyar.host("CizgiVeDizi", "https://cizgivedizi.net")}"
     private val tmdbKey = "000316508321ce461cf81e7c6815eec7"
     private val tmdbApi = "https://api.themoviedb.org/3"
     private val tmdbImg = "https://image.tmdb.org/t/p/"

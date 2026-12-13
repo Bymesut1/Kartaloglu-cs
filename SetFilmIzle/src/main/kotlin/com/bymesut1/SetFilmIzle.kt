@@ -2,6 +2,8 @@
 
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Base64
 import android.util.Log
 import com.lagradost.cloudstream3.*
@@ -27,7 +29,7 @@ import kotlin.random.Random
 //  SetFilmIzle (film + dizi)  -  filmler: FastPlay, diziler: SetPlay (-> FastPlay / manifest)
 // =====================================================================================
 class SetFilmIzle : MainAPI() {
-    override var mainUrl = "https://www.setfilmizle.ltd"
+    override var mainUrl = DomainAyar.url("SetFilmIzle", "https://www.setfilmizle.ltd")
     override var name = "SetFilmIzle"
     override val hasMainPage = true
     override var lang = "tr"

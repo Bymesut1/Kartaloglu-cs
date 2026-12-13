@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
@@ -24,7 +26,7 @@ private class TmdbSeason(
 )
 
 class Dizibal : MainAPI() {
-    override var mainUrl = "https://dizibal.org"
+    override var mainUrl = DomainAyar.url("Dizibal", "https://dizibal.org")
     override var name = "Dizibal"
     override val hasMainPage = true
     override var lang = "tr"

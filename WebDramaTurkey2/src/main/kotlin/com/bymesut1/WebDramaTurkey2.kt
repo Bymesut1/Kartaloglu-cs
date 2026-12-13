@@ -1,5 +1,7 @@
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
+
 import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
@@ -88,7 +90,7 @@ private fun labelRank(label: String): Int = when {
 
 class WebDramaTurkey2 : MainAPI() {
 
-    override var mainUrl = "https://webdramaturkey2.com"
+    override var mainUrl = DomainAyar.url("WebDramaTurkey2", "https://webdramaturkey2.com")
     override var name = "WebDramaTurkey2"
     override var lang = "tr"
     override val hasMainPage = true

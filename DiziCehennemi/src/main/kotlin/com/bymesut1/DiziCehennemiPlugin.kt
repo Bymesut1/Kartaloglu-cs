@@ -1,12 +1,16 @@
 package com.bymesut1
 
-import com.lagradost.cloudstream3.plugins.BasePlugin
+import com.bymesut1.common.DomainAyar
+
+import android.content.Context
+
+import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 
 @CloudstreamPlugin
-class DiziCehennemiPlugin : BasePlugin() {
-    override fun load() {
+class DiziCehennemiPlugin : Plugin() {
+    override fun load(context: Context) {
         // DiziCehennemi.kt içindeki sağlayıcıyı CloudStream'e kaydeder
-        registerMainAPI(DiziCehennemi())
+        DomainAyar.kur(this, context, "DiziCehennemi", { DiziCehennemi() })
     }
 }
