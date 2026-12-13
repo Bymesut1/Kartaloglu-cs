@@ -21,6 +21,10 @@ import java.util.Locale
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 
 class Filmmakinesi : MainAPI() {
     override var mainUrl = DomainAyar.url("Filmmakinesi", "https://filmmakinesi.to")
@@ -274,16 +278,48 @@ class Filmmakinesi : MainAPI() {
 
     // ---------------- Arama ----------------
 
+    // Aynı aramayı tekrar yapınca anında gelsin (bellek önbelleği, 10 dk)
+    private val searchMem = ConcurrentHashMap<String, Pair<Long, List<SearchResponse>>>()
+
     override suspend fun search(query: String): List<SearchResponse> {
-        val q = URLEncoder.encode(query, "UTF-8")
-        return fetchList("/arama/?s=$q")
+        val qq = query.trim()
+        val key = qq.lowercase(Locale("tr"))
+        searchMem[key]?.let { if (System.currentTimeMillis() - it.first < 10 * 60_000L) return it.second }
+        val q = URLEncoder.encode(qq, "UTF-8")
+        val list = fetchList("/arama/?s=$q", true)
+        if (list.isNotEmpty()) searchMem[key] = Pair(System.currentTimeMillis(), list)
+        return list
+    }
+
+    // Site, gizli (d-none / display:none) SAHTE kartlar ve bölümler koyuyor (ör. "Güneş Evren", "719. Bölüm").
+    // Gerçek kullanıcı bunları görmez; biz de görmeyiz.
+    private fun hidden(el: org.jsoup.nodes.Element): Boolean {
+        var p: org.jsoup.nodes.Element? = el
+        while (p != null) {
+            if (p.hasClass("d-none")) return true
+            val st = p.attr("style").replace(" ", "").lowercase()
+            if (st.contains("display:none") || st.contains("visibility:hidden")) return true
+            p = p.parent()
+        }
+        return false
     }
 
     // Arama listesi: siteGet (düz istek -> Cloudflare görürse WebView) ile alınır
     @Volatile
     private var lastInfo = ""
 
-    private suspend fun fetchList(path: String): List<SearchResponse> {
+    private suspend fun fetchList(path: String, isSearch: Boolean = false): List<SearchResponse> {
+        if (isSearch) {
+            val cached = diskGet("s:$path", 30 * 60_000L)
+            if (cached != null) {
+                val d = Jsoup.parse(cached)
+                val l = searchCards(d)
+                if (l.isNotEmpty()) {
+                    log("liste önbellek kart=${l.size} ${path.take(80)}")
+                    return l
+                }
+            }
+        }
         val r = try {
             siteGet(path, patient = true)
         } catch (e: java.util.concurrent.CancellationException) {
@@ -297,9 +333,27 @@ class Filmmakinesi : MainAPI() {
             log("liste alinamadi ${path.take(80)}")
             return emptyList()
         }
-        val list = try { parseCards(Jsoup.parse(r.text)) } catch (e: Exception) { emptyList() }
+        val list = try {
+            val d = Jsoup.parse(r.text)
+            if (isSearch) searchCards(d) else parseCards(d)
+        } catch (e: Exception) { emptyList() }
+        if (isSearch && list.isNotEmpty() && r.code in 200..299) diskPut("s:$path", r.text)
         lastInfo = "kod=${r.code} len=${r.text.length}"
         log("liste kod=${r.code} len=${r.text.length} kart=${list.size} ${path.take(80)}")
+        return list
+    }
+
+    // Arama sonuçları: gizli sahte kartlar atılır; gerçek sonuçlar "kl" sınıflı kartlardır, varsa yalnızca onlar alınır
+    private fun searchCards(doc: Document): List<SearchResponse> {
+        var list = parseCards(doc)
+        val real = doc.select("div.item-relative.kl > a.item")
+            .filter { !hidden(it) }
+            .map { fixUrl(it.attr("href")) }
+            .toSet()
+        if (real.isNotEmpty()) {
+            val f = list.filter { it.url in real }
+            if (f.isNotEmpty()) list = f
+        }
         return list
     }
 
@@ -317,6 +371,7 @@ class Filmmakinesi : MainAPI() {
         for (el in doc.select("a[href]")) {
             val href = el.attr("href")
             val m = cardHref.find(href) ?: continue
+            if (hidden(el)) continue
             val box = el.parent()
             val img = el.selectFirst("img") ?: box?.selectFirst("img") ?: continue
             val url = fixUrl(href)
@@ -361,6 +416,7 @@ class Filmmakinesi : MainAPI() {
         val seen = HashSet<String>()
         return doc.select("a.item").mapNotNull { el ->
             if (el.hasClass("soon") || el.hasClass("item-ep")) return@mapNotNull null
+            if (hidden(el)) return@mapNotNull null
             val href = el.attr("href")
             val m = cardHref.find(href) ?: return@mapNotNull null
             val url = fixUrl(href)
@@ -464,13 +520,25 @@ class Filmmakinesi : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val resp = siteGet(pathOf(url), patient = true) ?: return null
-        val doc = Jsoup.parse(resp.text)
-        val html = resp.text
+        val path0 = pathOf(url)
+        // Önce taze önbellek (10 dk): posterden içeriğe tıklayınca anında açılır
+        var html: String = diskGet("d:$path0", 10 * 60_000L).orEmpty()
+        val fromCache = html.isNotBlank()
+        if (!fromCache) {
+            val resp = try { siteGet(path0, patient = true) } catch (e: java.util.concurrent.CancellationException) { throw e } catch (e: Exception) { null }
+            html = if (resp != null && !denied(resp)) resp.text else ""
+            if (html.isBlank()) {
+                // Ağ başarısız / hız sınırı: bayat önbellek (24 sa) göster
+                html = diskGet("d:$path0", catStaleMs).orEmpty()
+                if (html.isBlank()) return null
+            }
+        }
+        val doc = Jsoup.parse(html)
         val rawTitle = doc.selectFirst("h1")?.text()?.trim()
             ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
             ?: return null
         val title = cleanTitle(rawTitle).ifBlank { rawTitle }
+        if (!fromCache) diskPut("d:$path0", html)
         val poster = fixUrlNull(
             doc.selectFirst("meta[property=og:image]")?.attr("content")
                 ?: doc.selectFirst(".thumbnail-outer img")?.attr("src")
@@ -482,28 +550,47 @@ class Filmmakinesi : MainAPI() {
         if (url.contains("/dizi/")) {
             val seen = HashSet<String>()
             val found = ArrayList<Triple<String, Int, Int>>() // url, sezon, bölüm
-            Regex("href=\"([^\"]*?/sezon-(\\d+)/bolum-(\\d+)/?)\"")
-                .findAll(html).forEach { m ->
-                    val s = m.groupValues[2].toInt()
-                    val e = m.groupValues[3].toInt()
-                    if (seen.add("$s-$e")) found.add(Triple(fixUrl(m.groupValues[1]), s, e))
-                }
+            val epRe = Regex("sezon-(\\d+)/bolum-(\\d+)")
+            val epLinks = doc.select("a.item-ep[href]")
+            for (a in epLinks) {
+                if (hidden(a)) continue // gizli sahte bölümler (ör. 719. Bölüm)
+                val href = a.attr("href")
+                val m = epRe.find(href) ?: continue
+                val sN = m.groupValues[1].toInt()
+                val eN = m.groupValues[2].toInt()
+                if (seen.add("$sN-$eN")) found.add(Triple(fixUrl(href), sN, eN))
+            }
+            if (epLinks.isEmpty()) {
+                Regex("href=\"([^\"]*?/sezon-(\\d+)/bolum-(\\d+)/?)\"")
+                    .findAll(html).forEach { m ->
+                        val sN = m.groupValues[2].toInt()
+                        val eN = m.groupValues[3].toInt()
+                        if (seen.add("$sN-$eN")) found.add(Triple(fixUrl(m.groupValues[1]), sN, eN))
+                    }
+            }
 
-            // TMDB'den resmi bölüm bilgileri (isim, açıklama, görsel, yayın tarihi)
-            val tmdbId = tmdbFindId(title, year, true)
-            val plot = (if (tmdbId != null) tmdbOverviewTr(tmdbId, true) else null) ?: sitePlot
+            // TMDB paralel ve en çok 6 sn: bölümleri bekletmez. Siteden gelen bölümler ASLA elenmez.
+            var tmdbId: Int? = null
+            var tmdbPlot: String? = null
             val seasonCache = HashMap<Int, Map<Int, TmdbEp>>()
-            val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+            withTimeoutOrNull(6_000L) {
+                val id = tmdbFindId(title, year, true)
+                tmdbId = id
+                if (id != null) {
+                    coroutineScope {
+                        val pj = async { tmdbOverviewTr(id, true) }
+                        val sj = found.map { it.second }.distinct().map { sn -> async { sn to tmdbSeason(id, sn) } }
+                        tmdbPlot = pj.await()
+                        sj.forEach { val (sn, mp) = it.await(); seasonCache[sn] = mp }
+                    }
+                }
+            }
+            val plot = tmdbPlot ?: sitePlot
 
             val episodes = ArrayList<Episode>()
             for ((epUrl, s, e) in found) {
-                val info = if (tmdbId != null)
-                    seasonCache.getOrPut(s) { tmdbSeason(tmdbId, s) }[e]
-                else null
-
-                // Yayın tarihi bugünden sonraysa listeye ekleme; yayın günü kendiliğinden düşer
+                val info = seasonCache[s]?.get(e)
                 val air = info?.air_date
-                if (!air.isNullOrBlank() && air > today) continue
 
                 episodes.add(newEpisode(epUrl) {
                     this.season = s
@@ -525,8 +612,11 @@ class Filmmakinesi : MainAPI() {
             }
         }
 
-        val movieId = tmdbFindId(title, year, false)
-        val plot = (if (movieId != null) tmdbOverviewTr(movieId, false) else null) ?: sitePlot
+        val moviePlot = withTimeoutOrNull(4_000L) {
+            val movieId = tmdbFindId(title, year, false)
+            if (movieId != null) tmdbOverviewTr(movieId, false) else null
+        }
+        val plot = moviePlot ?: sitePlot
         return newMovieLoadResponse(title, url, TvType.Movie, url) {
             this.posterUrl = poster
             this.plot = plot
