@@ -78,6 +78,12 @@ class FullHDFilmizle : MainAPI() {
         "/tur/muzik" to "Müzik"
     )
 
+    // Jsoup attr() dönüş tipindeki @Nullable anotasyonu tip çıkarımını bozuyordu
+    private fun Element.attrS(name: String): String {
+        val v: String? = this.attr(name)
+        return v ?: ""
+    }
+
     // ---------------------------------------------------------------- Ana sayfa
 
     private fun pageUrl(path: String, page: Int): String {
@@ -88,21 +94,26 @@ class FullHDFilmizle : MainAPI() {
 
     private fun Element.toSearch(): SearchResponse? {
         val a = selectFirst("a.mc-link") ?: return null
-        val href = a.attr("href").ifBlank { return null }
+        val href: String = a.attrS("href")
+        if (href.isBlank()) return null
         val url = fixUrl(href)
-        val title = selectFirst(".film-title")?.text()?.trim()
-            ?: a.attr("title").removeSuffix(" izle").trim()
+        var title: String = selectFirst(".film-title")?.text()?.trim() ?: ""
+        if (title.isBlank()) title = a.attrS("title").removeSuffix(" izle").trim()
         if (title.isBlank()) return null
-        val img = selectFirst("img.mc-afis") ?: selectFirst("img")
-        val poster = img?.let { it.attr("data-src").ifBlank { it.attr("src") } }
-            ?.takeIf { it.isNotBlank() }
+        val img: Element? = selectFirst("img.mc-afis") ?: selectFirst("img")
+        var poster: String = ""
+        if (img != null) {
+            poster = img.attrS("data-src")
+            if (poster.isBlank()) poster = img.attrS("src")
+        }
+        val posterFinal: String? = if (poster.isBlank()) null else poster
         return if (href.contains("/dizi/")) {
             newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
-                this.posterUrl = fixUrlNull(poster)
+                this.posterUrl = fixUrlNull(posterFinal)
             }
         } else {
             newMovieSearchResponse(title, url, TvType.Movie) {
-                this.posterUrl = fixUrlNull(poster)
+                this.posterUrl = fixUrlNull(posterFinal)
             }
         }
     }
@@ -139,7 +150,7 @@ class FullHDFilmizle : MainAPI() {
             val title = o.optString("title").trim()
             val href = o.optString("url")
             if (title.isBlank() || href.isBlank()) continue
-            val poster = o.optString("poster").takeIf { it.isNotBlank() }
+            val poster: String? = o.optString("poster").takeIf { it.isNotBlank() }
             val url = fixUrl(href)
             if (href.contains("/dizi/") || o.optString("type") == "dizi") {
                 list.add(newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
@@ -162,13 +173,18 @@ class FullHDFilmizle : MainAPI() {
     }
 
     private fun siteCast(doc: Document): List<Pair<Actor, String?>> {
-        return doc.select(".cast-card").mapNotNull { c ->
-            val n = c.selectFirst(".cc-name")?.text()?.trim().orEmpty()
-            if (n.isBlank()) return@mapNotNull null
-            val role = c.selectFirst(".cc-role")?.text()?.trim()?.takeIf { it.isNotBlank() }
-            val img = c.selectFirst(".cc-photo img")?.attr("src")?.takeIf { it.isNotBlank() }
-            Pair(Actor(n, fixUrlNull(img)), role)
+        val result = ArrayList<Pair<Actor, String?>>()
+        for (c in doc.select(".cast-card")) {
+            val n: String = c.selectFirst(".cc-name")?.text()?.trim() ?: ""
+            if (n.isBlank()) continue
+            val roleRaw: String = c.selectFirst(".cc-role")?.text()?.trim() ?: ""
+            val role: String? = if (roleRaw.isBlank()) null else roleRaw
+            val imgEl: Element? = c.selectFirst(".cc-photo img")
+            val imgRaw: String = imgEl?.attrS("src") ?: ""
+            val img: String? = if (imgRaw.isBlank()) null else imgRaw
+            result.add(Pair(Actor(n, fixUrlNull(img)), role))
         }
+        return result
     }
 
     private fun siteTags(doc: Document): List<String> {
@@ -179,20 +195,24 @@ class FullHDFilmizle : MainAPI() {
     }
 
     private fun siteTrailer(doc: Document): String? {
-        val id = doc.selectFirst("[data-trailer-modal-open]")?.attr("data-trailer-modal-open")
-        return if (id.isNullOrBlank()) null else "https://www.youtube.com/watch?v=$id"
+        val el: Element? = doc.selectFirst("[data-trailer-modal-open]")
+        val id: String = el?.attrS("data-trailer-modal-open") ?: ""
+        return if (id.isBlank()) null else "https://www.youtube.com/watch?v=$id"
     }
 
     private suspend fun loadMovie(url: String, doc: Document): LoadResponse? {
-        val title = doc.selectFirst("h1.film-title-h1")?.text()?.trim()
+        val title: String = doc.selectFirst("h1.film-title-h1")?.text()?.trim()
             ?: doc.selectFirst("h1")?.text()?.trim() ?: return null
-        val poster = doc.selectFirst(".detail-poster img")?.attr("src")
-            ?: doc.selectFirst("meta[property=og:image]")?.attr("content")
-        val backdrop = Regex("""url\(['"]?([^'")]+)""")
-            .find(doc.selectFirst(".vp-stage")?.attr("style").orEmpty())?.groupValues?.get(1)
-        val plot = doc.selectFirst(".detail-synopsis")?.text()?.trim()
-        val year = doc.selectFirst(".fact-chip[href^=/yil/]")?.text()?.trim()?.toIntOrNull()
-        val duration = doc.select(".fact-chip").map { it.text() }
+        val posterEl: Element? = doc.selectFirst(".detail-poster img")
+        var poster: String = posterEl?.attrS("src") ?: ""
+        if (poster.isBlank()) {
+            poster = doc.selectFirst("meta[property=og:image]")?.attrS("content") ?: ""
+        }
+        val styleAttr: String = doc.selectFirst(".vp-stage")?.attrS("style") ?: ""
+        val backdrop: String? = Regex("""url\(['"]?([^'")]+)""").find(styleAttr)?.groupValues?.get(1)
+        val plot: String? = doc.selectFirst(".detail-synopsis")?.text()?.trim()
+        val year: Int? = doc.selectFirst(".fact-chip[href^=/yil/]")?.text()?.trim()?.toIntOrNull()
+        val duration: Int? = doc.select(".fact-chip").map { it.text() }
             .firstOrNull { it.contains("dakika") }
             ?.let { Regex("""\d+""").find(it)?.value?.toIntOrNull() }
         val tags = siteTags(doc)
@@ -202,7 +222,7 @@ class FullHDFilmizle : MainAPI() {
             .distinctBy { it.url }
 
         return newMovieLoadResponse(title, url, TvType.Movie, url) {
-            this.posterUrl = fixUrlNull(poster)
+            this.posterUrl = fixUrlNull(if (poster.isBlank()) null else poster)
             this.backgroundPosterUrl = fixUrlNull(backdrop)
             this.plot = plot
             this.year = year
@@ -242,30 +262,30 @@ class FullHDFilmizle : MainAPI() {
         return null
     }
 
+    private data class SiteEp(val s: Int, val e: Int, val url: String, val title: String)
+
     private suspend fun loadSeries(url: String, doc: Document): LoadResponse? {
         val h1 = doc.selectFirst("h1") ?: return null
-        val title = h1.ownText().trim().ifBlank { h1.text().trim() }
-        val year = h1.selectFirst(".ph-sub")?.text()?.let { Regex("""\d{4}""").find(it)?.value?.toIntOrNull() }
-        val sitePoster = doc.selectFirst(".detail-poster img")?.attr("src")
-            ?: doc.selectFirst("meta[property=og:image]")?.attr("content")
-        val sitePlot = doc.selectFirst(".detail-synopsis")?.text()?.trim()
-        val siteTags = siteTags(doc)
+        val title: String = h1.ownText().trim().ifBlank { h1.text().trim() }
+        val year: Int? = h1.selectFirst(".ph-sub")?.text()
+            ?.let { Regex("""\d{4}""").find(it)?.value?.toIntOrNull() }
+        val posterEl: Element? = doc.selectFirst(".detail-poster img")
+        var sitePoster: String = posterEl?.attrS("src") ?: ""
+        if (sitePoster.isBlank()) {
+            sitePoster = doc.selectFirst("meta[property=og:image]")?.attrS("content") ?: ""
+        }
+        val sitePlot: String? = doc.selectFirst(".detail-synopsis")?.text()?.trim()
+        val siteTagList = siteTags(doc)
         val siteActors = siteCast(doc)
-        val siteTrailer = siteTrailer(doc)
+        val siteTrailerUrl = siteTrailer(doc)
 
         // Sitedeki bölümler (sadece bunlar listelenir)
-        data class Ep(val s: Int, val e: Int, val url: String, val title: String)
-
-        val siteEps = ArrayList<Ep>()
-        doc.select("a.episode-box").forEach { a ->
-            val href = a.attr("href")
-            val m = Regex("""sezon-(\d+)/bolum-(\d+)""").find(href) ?: return@forEach
-            siteEps.add(
-                Ep(
-                    m.groupValues[1].toInt(), m.groupValues[2].toInt(), fixUrl(href),
-                    a.selectFirst(".eb-title")?.text()?.trim().orEmpty()
-                )
-            )
+        val siteEps = ArrayList<SiteEp>()
+        for (a in doc.select("a.episode-box")) {
+            val href: String = a.attrS("href")
+            val m = Regex("""sezon-(\d+)/bolum-(\d+)""").find(href) ?: continue
+            val et: String = a.selectFirst(".eb-title")?.text()?.trim() ?: ""
+            siteEps.add(SiteEp(m.groupValues[1].toInt(), m.groupValues[2].toInt(), fixUrl(href), et))
         }
         val ordered = siteEps.distinctBy { it.url }.sortedWith(compareBy({ it.s }, { it.e }))
 
@@ -288,48 +308,59 @@ class FullHDFilmizle : MainAPI() {
         }
 
         val episodes = ordered.map { ep ->
-            val t = seasonMap[ep.s]?.get(ep.e)
+            val t: JSONObject? = seasonMap[ep.s]?.get(ep.e)
+            val tName: String = t?.optString("name") ?: ""
+            val tOverview: String = t?.optString("overview") ?: ""
+            val tStill: String = t?.optString("still_path") ?: ""
             newEpisode(ep.url) {
-                this.name = t?.optString("name")?.takeIf { it.isNotBlank() }
-                    ?: ep.title.ifBlank { "${ep.e}. Bölüm" }
+                this.name = if (tName.isNotBlank()) tName else ep.title.ifBlank { "${ep.e}. Bölüm" }
                 this.season = ep.s
                 this.episode = ep.e
-                this.description = t?.optString("overview")?.takeIf { it.isNotBlank() }
-                this.posterUrl = t?.optString("still_path")?.takeIf { it.isNotBlank() && it != "null" }
-                    ?.let { tmdbStill + it }
+                this.description = if (tOverview.isBlank()) null else tOverview
+                this.posterUrl = if (tStill.isBlank() || tStill == "null") null else tmdbStill + tStill
             }
         }
 
-        var poster = sitePoster
+        var poster: String? = if (sitePoster.isBlank()) null else sitePoster
         var backdrop: String? = null
-        var plot = sitePlot
-        var tags = siteTags
+        var plot: String? = sitePlot
+        var tags: List<String> = siteTagList
         var actors: List<Pair<Actor, String?>> = siteActors
-        var trailer = siteTrailer
-        var yr = year
+        var trailer: String? = siteTrailerUrl
+        var yr: Int? = year
 
         if (detail != null) {
-            detail.optString("poster_path").takeIf { it.isNotBlank() && it != "null" }?.let { poster = tmdbImg + it }
-            detail.optString("backdrop_path").takeIf { it.isNotBlank() && it != "null" }?.let { backdrop = tmdbBack + it }
-            detail.optString("overview").takeIf { it.isNotBlank() }?.let { plot = it }
-            detail.optString("first_air_date").take(4).toIntOrNull()?.let { yr = it }
+            val pp = detail.optString("poster_path")
+            if (pp.isNotBlank() && pp != "null") poster = tmdbImg + pp
+            val bp = detail.optString("backdrop_path")
+            if (bp.isNotBlank() && bp != "null") backdrop = tmdbBack + bp
+            val ov = detail.optString("overview")
+            if (ov.isNotBlank()) plot = ov
+            val fy = detail.optString("first_air_date").take(4).toIntOrNull()
+            if (fy != null) yr = fy
             val g = detail.optJSONArray("genres")
             if (g != null && g.length() > 0) {
-                tags = (0 until g.length()).mapNotNull { g.optJSONObject(it)?.optString("name") }
-                    .filter { it.isNotBlank() }
+                val names = ArrayList<String>()
+                for (i in 0 until g.length()) {
+                    val n = g.optJSONObject(i)?.optString("name") ?: ""
+                    if (n.isNotBlank()) names.add(n)
+                }
+                if (names.isNotEmpty()) tags = names
             }
             val cast = detail.optJSONObject("credits")?.optJSONArray("cast")
             if (cast != null && cast.length() > 0) {
-                actors = (0 until minOf(cast.length(), 30)).mapNotNull { i ->
-                    val c = cast.optJSONObject(i) ?: return@mapNotNull null
+                val list = ArrayList<Pair<Actor, String?>>()
+                for (i in 0 until minOf(cast.length(), 30)) {
+                    val c = cast.optJSONObject(i) ?: continue
                     val n = c.optString("name")
-                    if (n.isBlank()) return@mapNotNull null
-                    val pp = c.optString("profile_path").takeIf { it.isNotBlank() && it != "null" }
-                    Pair(
-                        Actor(n, pp?.let { tmdbImg + it }),
-                        c.optString("character").takeIf { it.isNotBlank() }
-                    )
+                    if (n.isBlank()) continue
+                    val prof = c.optString("profile_path")
+                    val img: String? = if (prof.isBlank() || prof == "null") null else tmdbImg + prof
+                    val ch = c.optString("character")
+                    val role: String? = if (ch.isBlank()) null else ch
+                    list.add(Pair(Actor(n, img), role))
                 }
+                if (list.isNotEmpty()) actors = list
             }
             if (trailer == null) {
                 val vids = detail.optJSONObject("videos")?.optJSONArray("results")
@@ -370,11 +401,11 @@ class FullHDFilmizle : MainAPI() {
 
         val embeds = ArrayList<String>()
 
-        val btn = doc.selectFirst("button.vp-face[data-src-id]")
+        val btn: Element? = doc.selectFirst("button.vp-face[data-src-id]")
         if (btn != null) {
-            val type = btn.attr("data-src-type")
-            val id = btn.attr("data-src-id")
-            val key = btn.attr("data-src-token")
+            val type: String = btn.attrS("data-src-type")
+            val id: String = btn.attrS("data-src-id")
+            val key: String = btn.attrS("data-src-token")
             val ajax = mapOf("X-Requested-With" to "XMLHttpRequest", "Accept" to "*/*")
 
             val tokRes = app.get("$mainUrl/api/token", headers = ajax, referer = data, cookies = cookies)
@@ -394,17 +425,19 @@ class FullHDFilmizle : MainAPI() {
             )
             try {
                 val j = JSONObject(viewRes.text)
-                j.optString("embed").takeIf { it.startsWith("http") }?.let { embeds.add(it) }
+                val emb = j.optString("embed")
+                if (emb.startsWith("http")) embeds.add(emb)
                 val pr = j.optJSONArray("pr")
                 if (pr != null) {
                     for (i in 0 until pr.length()) {
-                        val any = pr.opt(i)
-                        val u = when (any) {
-                            is String -> any
-                            is JSONObject -> any.optString("embed").ifBlank {
-                                any.optString("url").ifBlank { any.optString("src") }
-                            }
-                            else -> ""
+                        val any: Any? = pr.opt(i)
+                        var u = ""
+                        if (any is String) {
+                            u = any
+                        } else if (any is JSONObject) {
+                            u = any.optString("embed")
+                            if (u.isBlank()) u = any.optString("url")
+                            if (u.isBlank()) u = any.optString("src")
                         }
                         if (u.startsWith("http")) embeds.add(u)
                     }
@@ -414,8 +447,8 @@ class FullHDFilmizle : MainAPI() {
         }
 
         // Sayfada doğrudan iframe varsa onu da dene
-        doc.select(".player-wrap iframe[src]").forEach { f ->
-            val s = f.attr("src")
+        for (f in doc.select(".player-wrap iframe[src]")) {
+            val s: String = f.attrS("src")
             if (s.startsWith("http")) embeds.add(s)
         }
 
