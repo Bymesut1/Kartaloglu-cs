@@ -2,25 +2,13 @@ package com.bymesut1
 
 import com.bymesut1.common.DomainAyar
 
-import android.annotation.SuppressLint
-import android.content.Context
 import android.util.Base64
 import android.util.Log
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.utils.*
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
-import org.json.JSONTokener
 import org.jsoup.nodes.Document
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -73,18 +61,8 @@ class DiziLife : MainAPI() {
         code == 403 || code == 503 ||
             (t.length < 30_000 && (t.contains("Just a moment", true) || t.contains("cf-chl", true)))
 
-    // SSL hatası veren sunucular: sonraki isteklerde doğrudan WebView kullanılır
-    private val webViewHosts: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()
-    private val webViewLock = Mutex()
-
-    private fun hostOf(url: String): String =
-        url.substringAfter("://").substringBefore("/").substringBefore("?")
-
     private suspend fun fetchFull(url: String, referer: String? = null): Pair<Int, String> {
         val h = mapOf("User-Agent" to ua, "Accept-Language" to "tr-TR,tr;q=0.9")
-        val host = hostOf(url)
-        if (host in webViewHosts) return webViewGet(url, referer)
-
         try {
             val r = app.get(url, headers = h, referer = referer)
             if (!isCf(r.code, r.text)) return r.code to r.text
@@ -92,111 +70,17 @@ class DiziLife : MainAPI() {
         } catch (e: Exception) {
             rethrow(e)
             d("fetch hata ${e.javaClass.simpleName} $url")
-            if (e is javax.net.ssl.SSLException) {
-                val w = webViewGet(url, referer)
-                if (w.second.isNotBlank()) webViewHosts.add(host)
-                return w
-            }
         }
-        try {
+        return try {
             val r2 = app.get(url, headers = h, referer = referer, interceptor = cf)
-            if (!isCf(r2.code, r2.text)) return r2.code to r2.text
+            r2.code to r2.text
         } catch (e: Exception) {
             rethrow(e)
-            d("cf fetch hata ${e.javaClass.simpleName} $url")
+            0 to ""
         }
-        return webViewGet(url, referer)
     }
 
     private suspend fun fetch(url: String, referer: String? = null): String = fetchFull(url, referer).second
-
-    // ---------------- WebView yedeği ----------------
-
-    private fun appContext(): Context? = try {
-        Class.forName("android.app.ActivityThread")
-            .getMethod("currentApplication")
-            .invoke(null) as? Context
-    } catch (e: Exception) {
-        d("context alinamadi ${e.javaClass.simpleName}")
-        null
-    }
-
-    // Sayfa açılınca aynı adresi tarayıcı içinden tekrar okuyup ham HTML'i alır
-    private val readJs = """
-        (function(){
-          if (location.protocol.indexOf('http') !== 0) return null;
-          if (window.__raw !== undefined) return window.__raw;
-          if (document.readyState === 'loading' || !document.body) return null;
-          if (/just a moment|bir dakika/i.test(document.title)) return null;
-          window.__raw = null;
-          var dom = function(){ window.__raw = document.documentElement.outerHTML; };
-          fetch(location.href, {credentials: 'include'})
-            .then(function(r){ if (!r.ok) { dom(); return; } return r.text().then(function(t){ window.__raw = t; }); })
-            .catch(dom);
-          return null;
-        })()
-    """.trimIndent()
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun webViewGet(url: String, referer: String?): Pair<Int, String> {
-        val ctx = appContext() ?: return 0 to ""
-        // Aynı anda birden fazla WebView açılmasın
-        return webViewLock.withLock {
-            withContext(Dispatchers.Main) {
-                var web: WebView? = null
-                var failed = false
-                try {
-                    val w = WebView(ctx)
-                    web = w
-                    w.settings.javaScriptEnabled = true
-                    w.settings.domStorageEnabled = true
-                    w.settings.blockNetworkImage = true
-                    w.layout(0, 0, 1080, 1920)
-                    w.webViewClient = object : WebViewClient() {
-                        override fun onReceivedError(
-                            view: WebView?,
-                            request: WebResourceRequest?,
-                            error: WebResourceError?
-                        ) {
-                            if (request?.isForMainFrame == true) {
-                                failed = true
-                                d("webview hata ${error?.errorCode} ${error?.description} $url")
-                            }
-                        }
-                    }
-                    if (referer != null) w.loadUrl(url, mapOf("Referer" to referer))
-                    else w.loadUrl(url)
-
-                    val html = withTimeoutOrNull(25_000L) {
-                        var result: String? = null
-                        while (result == null && !failed) {
-                            delay(500L)
-                            w.evaluateJavascript(readJs) { v ->
-                                if (v != null && v != "null") {
-                                    result = try {
-                                        JSONTokener(v).nextValue() as? String
-                                    } catch (e: Exception) {
-                                        null
-                                    }
-                                }
-                            }
-                        }
-                        result
-                    }.orEmpty()
-
-                    d("webview len=${html.length} $url")
-                    (if (html.isBlank()) 0 else 200) to html
-                } catch (e: Exception) {
-                    rethrow(e)
-                    d("webview istisna ${e.javaClass.simpleName} ${e.message}")
-                    0 to ""
-                } finally {
-                    web?.stopLoading()
-                    web?.destroy()
-                }
-            }
-        }
-    }
 
     private fun abs(u: String): String = when {
         u.startsWith("http") -> u
