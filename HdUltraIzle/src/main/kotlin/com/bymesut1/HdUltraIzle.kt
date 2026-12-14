@@ -1,10 +1,13 @@
 package com.bymesut1
 
 import android.util.Base64
+import android.util.Log
+import android.webkit.CookieManager
 // DomainAyar'ın gerçek paketi depoda farklıysa SADECE bu import satırını düzelt.
 import com.bymesut1.common.DomainAyar
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import org.json.JSONObject
 import org.jsoup.nodes.Document
@@ -348,6 +351,10 @@ class HdUltraIzle : MainAPI() {
      * "be-player" tabanlı gömme sayfaları (HotStream): sayfadaki data-config içindeki
      * settings, videoId parolasıyla CryptoJS-AES (EVP_BytesToKey/MD5) şifreli gelir.
      * Çözülünce video_location (ana m3u8) ve altyazılar çıkar.
+     *
+     * Liste adresi oturum çerezi olmadan 404 verebildiği için çerezler taşınır ve
+     * bağlantı yalnızca gerçekten #EXTM3U dönerse eklenir. Dönmezse sayfa WebView'de
+     * açılıp oynatıcının kendi yaptığı istek yakalanır.
      */
     private suspend fun resolveBePlayer(
         embedUrl: String,
@@ -357,7 +364,7 @@ class HdUltraIzle : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         return try {
-            val res = app.get(embedUrl, referer = referer)
+            val res = app.get(embedUrl, referer = referer, headers = mapOf("User-Agent" to USER_AGENT))
             val attr = res.document.selectFirst("#be-player-config")?.attr("data-config")
                 ?.takeIf { it.isNotBlank() } ?: return false
             val cfg = JSONObject(attr)
@@ -366,9 +373,7 @@ class HdUltraIzle : MainAPI() {
             if (videoId.isEmpty() || settings.isEmpty()) return false
 
             val json = JSONObject(decryptCryptoJs(settings, videoId))
-            val master = json.optString("video_location").takeIf { it.isNotBlank() } ?: return false
             val origin = URI(embedUrl).let { "${it.scheme}://${it.host}" }
-            val headers = mapOf("Referer" to embedUrl, "Origin" to origin)
 
             val subs = json.optJSONArray("strSubtitles")
             if (subs != null) {
@@ -377,34 +382,109 @@ class HdUltraIzle : MainAPI() {
                     if (o.isNull("file")) continue
                     val f = o.optString("file")
                     if (f.isBlank() || f == "null") continue
-                    val subUrl = if (f.startsWith("http")) f else origin + (if (f.startsWith("/")) f else "/$f")
+                    val subUrl = absolute(f, origin)
                     val l = o.optString("label").let { if (it.equals("TR", true)) "Türkçe" else it.ifBlank { "Altyazı" } }
                     subtitleCallback.invoke(SubtitleFile(l, subUrl))
                 }
             }
 
             val sourceName = "HotStream" + if (label.isNotBlank()) " $label" else ""
-            val links = M3u8Helper.generateM3u8(
-                source = sourceName,
-                streamUrl = master,
-                referer = embedUrl,
-                headers = headers
-            )
-            if (links.isNotEmpty()) {
-                links.forEach(callback)
-            } else {
-                callback.invoke(
-                    newExtractorLink(sourceName, sourceName, master, ExtractorLinkType.M3U8) {
-                        this.referer = embedUrl
-                        this.headers = headers
-                        this.quality = Qualities.Unknown.value
-                    }
-                )
+            val master = json.optString("video_location").takeIf { it.isNotBlank() }
+                ?.let { absolute(it, origin) }
+
+            // 1) Doğrudan: gömme sayfasının çerezleriyle
+            if (master != null) {
+                val headers = playHeaders(embedUrl, origin, cookieHeader(res.cookies, master))
+                if (isPlaylist(master, headers)) {
+                    emit(sourceName, master, embedUrl, headers, callback)
+                    return true
+                }
             }
+
+            // 2) Yedek: WebView'de oynatıcının istediği gerçek adresi yakala
+            val rx = Regex("""hotstream\.[a-z]+/list/|\.m3u8""")
+            val click = "document.querySelector('.jw-icon-display, .vjs-big-play-button, " +
+                ".plyr__control--overlaid, #be-player, video')?.click();"
+            val caught = app.get(
+                embedUrl,
+                referer = referer,
+                interceptor = WebViewResolver(
+                    interceptUrl = rx,
+                    userAgent = USER_AGENT,
+                    useOkhttp = false,
+                    script = click,
+                    timeout = 20_000L
+                )
+            )
+            val realUrl = caught.url
+            if (!rx.containsMatchIn(realUrl)) {
+                Log.d("HdUltra", "WebView liste istegi yakalayamadi: $embedUrl")
+                return false
+            }
+
+            val webHeaders = caught.okhttpResponse.request.headers.toMap()
+                .filterKeys { !it.equals("Range", true) }
+                .toMutableMap()
+            playHeaders(embedUrl, origin, cookieHeader(res.cookies, realUrl)).forEach { (k, v) ->
+                if (webHeaders.keys.none { it.equals(k, true) }) webHeaders[k] = v
+            }
+            // Tekrar deneme yapılmaz: adres tek kullanımlık olabilir.
+            emit(sourceName, realUrl, embedUrl, webHeaders, callback)
             true
         } catch (e: Exception) {
+            Log.d("HdUltra", "be-player hatasi: ${e.message}")
             false
         }
+    }
+
+    private fun absolute(path: String, origin: String): String = when {
+        path.startsWith("http") -> path
+        path.startsWith("//") -> "https:$path"
+        path.startsWith("/") -> origin + path
+        else -> "$origin/$path"
+    }
+
+    private fun playHeaders(embedUrl: String, origin: String, cookie: String): Map<String, String> {
+        val h = mutableMapOf(
+            "User-Agent" to USER_AGENT,
+            "Accept" to "*/*",
+            "Referer" to embedUrl,
+            "Origin" to origin,
+        )
+        if (cookie.isNotBlank()) h["Cookie"] = cookie
+        return h
+    }
+
+    private fun cookieHeader(cookies: Map<String, String>, url: String): String {
+        val own = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        val web = runCatching { CookieManager.getInstance()?.getCookie(url) }.getOrNull().orEmpty()
+        return listOf(own, web).filter { it.isNotBlank() }.joinToString("; ")
+    }
+
+    private suspend fun isPlaylist(url: String, headers: Map<String, String>): Boolean = try {
+        val r = app.get(url, headers = headers)
+        val body = r.text.trimStart()
+        Log.d("HdUltra", "liste HTTP ${r.code}: ${body.take(120)}")
+        r.code == 200 && body.startsWith("#EXTM3U")
+    } catch (e: Exception) {
+        Log.d("HdUltra", "liste istegi hatasi: ${e.message}")
+        false
+    }
+
+    private suspend fun emit(
+        sourceName: String,
+        url: String,
+        embedUrl: String,
+        headers: Map<String, String>,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        callback.invoke(
+            newExtractorLink(sourceName, sourceName, url, ExtractorLinkType.M3U8) {
+                this.referer = embedUrl
+                this.headers = headers
+                this.quality = Qualities.Unknown.value
+            }
+        )
     }
 
     private fun decryptCryptoJs(settingsJson: String, pass: String): String {
