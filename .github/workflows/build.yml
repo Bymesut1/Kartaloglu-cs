@@ -73,6 +73,7 @@ jobs:
           cp FilmIzleyim/build/*.cs3 out/
           cp TvDizilerTv/build/*.cs3 out/
           cp HDFilmizleBest/build/*.cs3 out/
+          cp HdUltraIzle/build/*.cs3 out/
           cp AsianDizi/build/*.cs3 out/
           cp HDFilmCehennemi2/build/*.cs3 out/
           cp Dizibaba/build/*.cs3 out/
