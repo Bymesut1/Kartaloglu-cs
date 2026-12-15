@@ -1,5 +1,5 @@
 // Sürüm numarası: her güncellemede 1 artır
-version = 1
+version = 2
 
 cloudstream {
     description = "FullHDFilmizle - film ve dizi (Türkçe dublaj / altyazı)"
