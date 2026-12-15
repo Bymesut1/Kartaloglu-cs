@@ -79,6 +79,7 @@ jobs:
           cp Dizibaba/build/*.cs3 out/
           cp FilmizleKing/build/*.cs3 out/
           cp FullHDFilmizle/build/*.cs3 out/
+          cp DiziLife/build/*.cs3 out/
           cp YouTubeOriginal/build/*.cs3 out/
           cp build/plugins.json out/
           cd out
