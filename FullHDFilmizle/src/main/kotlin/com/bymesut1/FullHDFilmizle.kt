@@ -6,6 +6,9 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
+import okhttp3.Interceptor
+import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
@@ -517,6 +520,49 @@ class FullHDFilmizle : MainAPI() {
             }
         )
         return true
+    }
+
+    // ---------------------------------------------------------------- Oynatma listesi onarımı
+
+    // Vidmixi bazı videolarda Int sınırını aşan BANDWIDTH değeri gönderiyor (örn. 3016522000).
+    // ExoPlayer bunu okuyamayıp "Source error (2000)" veriyor; liste oynatıcıya gitmeden düzeltilir.
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor? {
+        if (!extractorLink.name.endsWith("Vidmixi")) return null
+
+        return Interceptor { chain ->
+            val response = chain.proceed(chain.request())
+            val body: ResponseBody? = response.body
+            // Video parçalarına dokunma, sadece m3u8 listeleri
+            if (body == null || !response.isSuccessful || response.peekBody(7).string() != "#EXTM3U") {
+                response
+            } else {
+                val type = body.contentType()
+                val fixed = fixBandwidth(body.string())
+                response.newBuilder()
+                    .removeHeader("Content-Length")
+                    .removeHeader("Content-Encoding")
+                    .body(fixed.toResponseBody(type))
+                    .build()
+            }
+        }
+    }
+
+    private fun fixBandwidth(playlist: String): String {
+        // BANDWIDTH ve AVERAGE-BANDWIDTH değerlerinin ikisini de yakalar
+        val regex = Regex("""BANDWIDTH=(\d+)""")
+        val max = regex.findAll(playlist)
+            .mapNotNull { it.groupValues[1].toLongOrNull() }
+            .maxOrNull() ?: return playlist
+        if (max <= Int.MAX_VALUE) return playlist
+
+        // Kalite sıralaması bozulmasın diye tüm değerler aynı oranda küçültülür
+        var divisor = 1000L
+        while (max / divisor > Int.MAX_VALUE) divisor *= 1000L
+
+        return regex.replace(playlist) { match ->
+            val value = match.groupValues[1].toLongOrNull() ?: 0L
+            "BANDWIDTH=${(value / divisor).coerceAtLeast(1L)}"
+        }
     }
 
     private fun hexToBytes(h: String): ByteArray =
