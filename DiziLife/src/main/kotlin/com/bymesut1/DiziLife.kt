@@ -434,7 +434,11 @@ class DiziLife : MainAPI() {
         val vals = Regex(Regex.escape(fn) + """\("([^"]+)"\)""").findAll(playerHtml)
             .map { it.groupValues[1] }.toList()
         if (vals.size < 2) return null
-        val data = revB64(vals[0])
+        var data = revB64(vals[0])
+        // Yeni oynatıcıda veri bir kat daha base64 (ters çevrilmiş base64 -> "U2FsdGVk..." metni)
+        if (!(data.size > 8 && String(data, 0, 8, Charsets.ISO_8859_1) == "Salted__")) {
+            data = b64(String(data, Charsets.ISO_8859_1).trim())
+        }
         val pass = revB64(vals[1])
         if (data.size < 17) return null
         val salt = data.copyOfRange(8, 16)
@@ -480,11 +484,18 @@ class DiziLife : MainAPI() {
         }
         if (master == null) return false
 
+        // Akış sunucusu (m3u8) isteği oynatıcı sayfasından geliyormuş gibi bekliyor:
+        // Origin = oynatıcı alan adı, Referer = oynatıcı sayfası. Siteyi gönderirsek 502 dönüyor.
+        val playerOrigin = Regex("""^(https?://[^/]+)""").find(iframeUrl)?.groupValues?.get(1) ?: iframeUrl
         callback(
             newExtractorLink(name, "$name 1080p Türkçe Dublaj / Altyazı", master, ExtractorLinkType.M3U8) {
-                this.referer = "$mainUrl/"
+                this.referer = iframeUrl
                 this.quality = Qualities.P1080.value
-                this.headers = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/")
+                this.headers = mapOf(
+                    "User-Agent" to ua,
+                    "Referer" to iframeUrl,
+                    "Origin" to playerOrigin
+                )
             }
         )
         return true
