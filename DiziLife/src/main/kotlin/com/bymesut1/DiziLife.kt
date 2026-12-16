@@ -10,15 +10,351 @@ import com.lagradost.cloudstream3.utils.*
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.jsoup.nodes.Document
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URL
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+
+// ---------------- Yerel HLS proxy (127.0.0.1) ----------------
+// Oynatıcı m3u8 + video parçalarını bu yerel sunucudan ister. Sunucu:
+//  - asıl adrese doğru Referer/Origin ile gider,
+//  - 502/5xx/429/bağlantı kopmasında kendi içinde (sabırla) yeniden dener,
+//  - sıradaki parçaları arka planda önceden indirip belleğe alır (ileri sarınca soğuk parça beklemez),
+//  - indirilen parçaları önbellekte tutar (geri/ileri sarmada tekrar indirmez).
+private object DiziLifeProxy {
+    private const val TAG = "DiziLifeProxy"
+    private const val MAX_TRY = 8
+    private const val PREFETCH = 2
+    private const val CACHE_MAX_BYTES = 48L * 1024 * 1024
+    private const val ITEM_MAX_BYTES = 16 * 1024 * 1024
+
+    private class Up(val code: Int, val type: String?, val range: String?, val body: ByteArray)
+
+    private val sessions = ConcurrentHashMap<String, Map<String, String>>()
+    private val nextOf = ConcurrentHashMap<String, List<String>>()
+    private val inflight = ConcurrentHashMap<String, java.util.concurrent.FutureTask<Up?>>()
+    private val gate = java.util.concurrent.Semaphore(6)
+    private val cache = LinkedHashMap<String, Up>(32, 0.75f, true)
+    private var cacheBytes = 0L
+
+    @Volatile
+    private var server: ServerSocket? = null
+    private val pool = Executors.newCachedThreadPool { r -> Thread(r).apply { isDaemon = true } }
+
+    private val client by lazy {
+        app.baseClient.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    @Synchronized
+    private fun port(): Int {
+        val cur = server
+        if (cur != null && !cur.isClosed) return cur.localPort
+        return try {
+            val ss = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+            server = ss
+            val t = Thread {
+                while (!ss.isClosed) {
+                    try {
+                        val c = ss.accept()
+                        pool.execute { handle(c) }
+                    } catch (e: Exception) {
+                        if (ss.isClosed) break
+                    }
+                }
+            }
+            t.isDaemon = true
+            t.start()
+            Log.d(TAG, "basladi port=${ss.localPort}")
+            ss.localPort
+        } catch (e: Exception) {
+            Log.d(TAG, "baslamadi ${e.javaClass.simpleName} ${e.message}")
+            0
+        }
+    }
+
+    private fun extOf(url: String): String {
+        val last = url.substringBefore("?").substringBefore("#").substringAfterLast("/")
+        val ext = if (last.contains(".")) "." + last.substringAfterLast(".").lowercase(Locale.ROOT) else ""
+        return if (ext in setOf(".m3u8", ".vtt", ".webvtt", ".ts", ".mp4", ".m4s", ".aac", ".key")) ext else ""
+    }
+
+    private fun proxied(p: Int, sid: String, up: String): String =
+        "http://127.0.0.1:$p/h/$sid/x${extOf(up)}?u=" + URLEncoder.encode(up, "UTF-8")
+
+    /** Adresi yerel proxy adresine çevirir; proxy açılamazsa null döner (doğrudan adres kullanılır). */
+    fun wrap(url: String, headers: Map<String, String>): String? {
+        val p = port()
+        if (p == 0) return null
+        val sid = "s" + (headers.toString().hashCode().toLong() and 0xffffffffL).toString(16)
+        sessions[sid] = headers
+        return proxied(p, sid, url)
+    }
+
+    private fun resolve(base: String, ref: String): String =
+        try {
+            URL(URL(base), ref).toString()
+        } catch (e: Exception) {
+            ref
+        }
+
+    private fun rewrite(text: String, base: String, p: Int, sid: String): String {
+        val uriRe = Regex("""URI="([^"]+)"""")
+        val isMedia = text.contains("#EXTINF")
+        val segs = ArrayList<String>()
+        val out = text.lines().joinToString("\n") { line ->
+            val t = line.trim()
+            when {
+                t.isEmpty() -> line
+                t.startsWith("#") -> uriRe.replace(line) { m ->
+                    "URI=\"" + proxied(p, sid, resolve(base, m.groupValues[1])) + "\""
+                }
+                else -> {
+                    val abs = resolve(base, t)
+                    if (isMedia) segs.add(abs)
+                    proxied(p, sid, abs)
+                }
+            }
+        }
+        if (isMedia) {
+            for (i in segs.indices) {
+                nextOf[segs[i]] = segs.subList(i + 1, minOf(segs.size, i + 1 + PREFETCH)).toList()
+            }
+        }
+        return out
+    }
+
+    // ---------- Önbellek ----------
+
+    private fun cacheGet(key: String): Up? = synchronized(cache) { cache[key] }
+
+    private fun cachePut(key: String, u: Up) {
+        if (u.code != 200 && u.code != 206) return
+        if (u.body.size > ITEM_MAX_BYTES) return
+        if (u.body.size >= 7 && String(u.body, 0, 7, Charsets.ISO_8859_1) == "#EXTM3U") return
+        synchronized(cache) {
+            val old = cache.put(key, u)
+            if (old != null) cacheBytes -= old.body.size
+            cacheBytes += u.body.size
+            val it = cache.entries.iterator()
+            while (cacheBytes > CACHE_MAX_BYTES && it.hasNext()) {
+                val e = it.next()
+                if (e.key == key) continue
+                cacheBytes -= e.value.body.size
+                it.remove()
+            }
+        }
+    }
+
+    // ---------- Ağ ----------
+
+    private fun fetchOnce(url: String, h: Map<String, String>, range: String?): Up {
+        val b = okhttp3.Request.Builder().url(url)
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity")
+        for ((k, v) in h) b.header(k, v)
+        if (range != null) b.header("Range", range)
+        gate.acquire()
+        try {
+            client.newCall(b.build()).execute().use { resp ->
+                val body = resp.body?.bytes() ?: ByteArray(0)
+                return Up(resp.code, resp.header("Content-Type"), resp.header("Content-Range"), body)
+            }
+        } finally {
+            gate.release()
+        }
+    }
+
+    /** 5xx / 429 / kopma durumunda artan bekleyişle tekrar dener. */
+    private fun fetchRetry(url: String, h: Map<String, String>, range: String?): Up? {
+        var last: Up? = null
+        for (a in 1..MAX_TRY) {
+            val r: Up? = try {
+                fetchOnce(url, h, range)
+            } catch (e: InterruptedException) {
+                return last
+            } catch (e: Exception) {
+                Log.d(TAG, "deneme $a hata ${e.javaClass.simpleName} ${e.message}")
+                null
+            }
+            if (r != null) {
+                last = r
+                if (r.code < 500 && r.code != 429 && r.code != 408) return r
+                Log.d(TAG, "deneme $a kod=${r.code} ${url.takeLast(40)}")
+            }
+            if (a < MAX_TRY) {
+                try {
+                    Thread.sleep(250L * a)
+                } catch (e: InterruptedException) {
+                    return last
+                }
+            }
+        }
+        return last
+    }
+
+    /** Parça yükleyici: önbellek -> süren indirme varsa onu bekle -> yoksa kendisi indir. */
+    private fun load(url: String, h: Map<String, String>, range: String?): Up? {
+        val key = url + "|" + (range ?: "")
+        cacheGet(key)?.let { return it }
+        var mine = false
+        val task = inflight.computeIfAbsent(key) {
+            mine = true
+            java.util.concurrent.FutureTask<Up?>(java.util.concurrent.Callable<Up?> { fetchRetry(url, h, range) })
+        }
+        if (mine) {
+            try {
+                task.run()
+                val r: Up? = try {
+                    task.get()
+                } catch (e: Exception) {
+                    null
+                }
+                if (r != null) cachePut(key, r)
+                return r
+            } finally {
+                inflight.remove(key)
+            }
+        }
+        val waited: Up? = try {
+            task.get(40, TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            null
+        }
+        if (waited != null && waited.code < 500) return waited
+        return fetchRetry(url, h, range)
+    }
+
+    private fun prefetch(url: String, h: Map<String, String>) {
+        val list = nextOf[url] ?: return
+        for (n in list) {
+            val key = "$n|"
+            if (inflight.containsKey(key)) continue
+            if (cacheGet(key) != null) continue
+            pool.execute {
+                try {
+                    load(n, h, null)
+                } catch (e: Exception) {
+                }
+            }
+        }
+    }
+
+    // ---------- Yerel sunucu ----------
+
+    private fun send(
+        out: java.io.OutputStream,
+        code: Int,
+        type: String?,
+        body: ByteArray,
+        contentRange: String?,
+        headOnly: Boolean
+    ) {
+        val msg = when (code) {
+            200 -> "OK"
+            206 -> "Partial Content"
+            404 -> "Not Found"
+            else -> "Error"
+        }
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 ").append(code).append(' ').append(msg).append("\r\n")
+        sb.append("Content-Type: ").append(type ?: "application/octet-stream").append("\r\n")
+        sb.append("Content-Length: ").append(body.size).append("\r\n")
+        sb.append("Accept-Ranges: bytes\r\n")
+        if (contentRange != null) sb.append("Content-Range: ").append(contentRange).append("\r\n")
+        sb.append("Connection: close\r\n\r\n")
+        out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+        if (!headOnly) out.write(body)
+        out.flush()
+    }
+
+    private fun handle(sock: Socket) {
+        try {
+            sock.soTimeout = 60_000
+            val inp = sock.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+            val out = sock.getOutputStream()
+            val reqLine = inp.readLine() ?: return
+            val parts = reqLine.split(" ")
+            if (parts.size < 2) return
+            val headOnly = parts[0].equals("HEAD", true)
+            val target = parts[1]
+            var range: String? = null
+            while (true) {
+                val l = inp.readLine() ?: break
+                if (l.isEmpty()) break
+                if (l.startsWith("Range:", true)) range = l.substringAfter(":").trim()
+            }
+
+            val sid = target.substringBefore("?").split("/").getOrNull(2).orEmpty()
+            val up = target.substringAfter("?", "").split("&")
+                .firstOrNull { it.startsWith("u=") }?.substring(2)
+                ?.let { URLDecoder.decode(it, "UTF-8") }
+            if (up == null) {
+                send(out, 404, "text/plain", ByteArray(0), null, headOnly)
+                return
+            }
+            val headers = sessions[sid] ?: emptyMap()
+
+            val playlistUrl = up.substringBefore("?").endsWith(".m3u8")
+            val r: Up? = if (playlistUrl) fetchRetry(up, headers, range) else load(up, headers, range)
+            if (r == null) {
+                send(out, 502, "text/plain", ByteArray(0), null, headOnly)
+                return
+            }
+
+            val isPlaylist = playlistUrl ||
+                (r.body.size >= 7 && String(r.body, 0, 7, Charsets.ISO_8859_1) == "#EXTM3U")
+            if (r.code == 200 && isPlaylist) {
+                val txt = rewrite(String(r.body, Charsets.UTF_8), up, port(), sid)
+                send(out, 200, "application/vnd.apple.mpegurl", txt.toByteArray(Charsets.UTF_8), null, headOnly)
+                return
+            }
+
+            if (!isPlaylist && (r.code == 200 || r.code == 206)) prefetch(up, headers)
+
+            // Sunucu Range'i yok saydıysa (200 döndüyse) istenen aralığı biz keseriz
+            if (range != null && r.code == 200) {
+                val m = Regex("""bytes=(\d*)-(\d*)""").find(range)
+                val total = r.body.size
+                val st = m?.groupValues?.get(1)?.toIntOrNull()
+                val en = m?.groupValues?.get(2)?.toIntOrNull()
+                if (m != null && (st != null || en != null)) {
+                    val from = st ?: (total - (en ?: 0)).coerceAtLeast(0)
+                    val to = if (st != null) (en ?: (total - 1)).coerceAtMost(total - 1) else total - 1
+                    if (from in 0..to) {
+                        send(out, 206, r.type, r.body.copyOfRange(from, to + 1), "bytes $from-$to/$total", headOnly)
+                        return
+                    }
+                }
+            }
+            send(out, r.code, r.type, r.body, r.range, headOnly)
+        } catch (e: Exception) {
+            Log.d(TAG, "istemci hata ${e.javaClass.simpleName}")
+        } finally {
+            try {
+                sock.close()
+            } catch (e: Exception) {
+            }
+        }
+    }
+}
 
 class DiziLife : MainAPI() {
     override var mainUrl = DomainAyar.url("DiziLife", "https://dizi90.life")
@@ -487,15 +823,15 @@ class DiziLife : MainAPI() {
         // Akış sunucusu (m3u8) isteği oynatıcı sayfasından geliyormuş gibi bekliyor:
         // Origin = oynatıcı alan adı, Referer = oynatıcı sayfası. Siteyi gönderirsek 502 dönüyor.
         val playerOrigin = Regex("""^(https?://[^/]+)""").find(iframeUrl)?.groupValues?.get(1) ?: iframeUrl
+        val hdr = mapOf("User-Agent" to ua, "Referer" to iframeUrl, "Origin" to playerOrigin)
+        // Yerel proxy: 502/kopma olursa kendi içinde yeniden dener (ileri sarmada hata vermez)
+        val local = DiziLifeProxy.wrap(master, hdr)
+        info.append(if (local != null) "proxy " else "direkt ")
         callback(
-            newExtractorLink(name, "$name 1080p Türkçe Dublaj / Altyazı", master, ExtractorLinkType.M3U8) {
+            newExtractorLink(name, "$name 1080p Türkçe Dublaj / Altyazı", local ?: master, ExtractorLinkType.M3U8) {
                 this.referer = iframeUrl
                 this.quality = Qualities.P1080.value
-                this.headers = mapOf(
-                    "User-Agent" to ua,
-                    "Referer" to iframeUrl,
-                    "Origin" to playerOrigin
-                )
+                this.headers = hdr
             }
         )
         return true
