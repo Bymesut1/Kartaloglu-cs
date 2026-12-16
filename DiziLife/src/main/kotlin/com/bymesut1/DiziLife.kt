@@ -29,23 +29,43 @@ import javax.crypto.spec.SecretKeySpec
 
 // ---------------- Yerel HLS proxy (127.0.0.1) ----------------
 // Oynatıcı m3u8 + video parçalarını bu yerel sunucudan ister. Sunucu:
-//  - asıl adrese doğru Referer/Origin ile gider,
-//  - 502/5xx/429/bağlantı kopmasında kendi içinde (sabırla) yeniden dener,
-//  - sıradaki parçaları arka planda önceden indirip belleğe alır (ileri sarınca soğuk parça beklemez),
-//  - indirilen parçaları önbellekte tutar (geri/ileri sarmada tekrar indirmez).
+//  - çerezleri (cookie) tutar ve siteye tarayıcı gibi gider,
+//  - bir istek 502/403 verirse FARKLI başlık/protokol yöntemlerini sırayla dener, çalışanı hatırlar,
+//  - hiçbir yöntem olmazsa oynatıcıyı doğrudan asıl adrese yönlendirir (302) -> en kötü ihtimalle eskisi gibi çalışır,
+//  - sıradaki parçaları arka planda önceden indirip belleğe alır, parçaları önbellekte tutar.
 private object DiziLifeProxy {
     private const val TAG = "DiziLifeProxy"
-    private const val MAX_TRY = 8
+    private const val VARIANTS = 5
+    private const val ROUNDS = 2
     private const val PREFETCH = 2
     private const val CACHE_MAX_BYTES = 48L * 1024 * 1024
     private const val ITEM_MAX_BYTES = 16 * 1024 * 1024
 
     private class Up(val code: Int, val type: String?, val range: String?, val body: ByteArray)
 
+    private class MemCookieJar : okhttp3.CookieJar {
+        private val store = ConcurrentHashMap<String, MutableList<okhttp3.Cookie>>()
+
+        override fun saveFromResponse(url: okhttp3.HttpUrl, cookies: List<okhttp3.Cookie>) {
+            val list = store.getOrPut(url.host) { java.util.concurrent.CopyOnWriteArrayList<okhttp3.Cookie>() }
+            for (c in cookies) {
+                list.removeAll { it.name == c.name && it.domain == c.domain && it.path == c.path }
+                list.add(c)
+            }
+        }
+
+        override fun loadForRequest(url: okhttp3.HttpUrl): List<okhttp3.Cookie> {
+            val now = System.currentTimeMillis()
+            return store.values.flatten().filter { it.expiresAt > now && it.matches(url) }
+        }
+    }
+
     private val sessions = ConcurrentHashMap<String, Map<String, String>>()
+    private val goodVariant = ConcurrentHashMap<String, Int>()
     private val nextOf = ConcurrentHashMap<String, List<String>>()
     private val inflight = ConcurrentHashMap<String, java.util.concurrent.FutureTask<Up?>>()
     private val gate = java.util.concurrent.Semaphore(6)
+    private val diag = java.util.concurrent.atomic.AtomicInteger(0)
     private val cache = LinkedHashMap<String, Up>(32, 0.75f, true)
     private var cacheBytes = 0L
 
@@ -53,13 +73,20 @@ private object DiziLifeProxy {
     private var server: ServerSocket? = null
     private val pool = Executors.newCachedThreadPool { r -> Thread(r).apply { isDaemon = true } }
 
-    private val client by lazy {
+    private val clientH2 by lazy {
         app.baseClient.newBuilder()
+            .cookieJar(MemCookieJar())
             .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .followRedirects(true)
             .followSslRedirects(true)
+            .build()
+    }
+
+    private val clientH1 by lazy {
+        clientH2.newBuilder()
+            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
             .build()
     }
 
@@ -153,28 +180,54 @@ private object DiziLifeProxy {
             val old = cache.put(key, u)
             if (old != null) cacheBytes -= old.body.size
             cacheBytes += u.body.size
-            val it = cache.entries.iterator()
-            while (cacheBytes > CACHE_MAX_BYTES && it.hasNext()) {
-                val e = it.next()
+            val iter = cache.entries.iterator()
+            while (cacheBytes > CACHE_MAX_BYTES && iter.hasNext()) {
+                val e = iter.next()
                 if (e.key == key) continue
                 cacheBytes -= e.value.body.size
-                it.remove()
+                iter.remove()
             }
         }
     }
 
     // ---------- Ağ ----------
 
-    private fun fetchOnce(url: String, h: Map<String, String>, range: String?): Up {
+    private fun isOk(code: Int): Boolean =
+        code in 200..399 || code == 404 || code == 410 || code == 416
+
+    /**
+     * v=0: verilen başlıklar + tarayıcı başlıkları (HTTP/2)
+     * v=1: aynısı, HTTP/1.1
+     * v=2: Origin olmadan
+     * v=3: Origin ve Referer olmadan
+     * v=4: Accept-Encoding: identity ile
+     */
+    private fun fetchOnce(url: String, h: Map<String, String>, range: String?, v: Int): Up {
         val b = okhttp3.Request.Builder().url(url)
-            .header("Accept", "*/*")
-            .header("Accept-Encoding", "identity")
-        for ((k, v) in h) b.header(k, v)
+        for ((k, value) in h) {
+            if (v >= 2 && k.equals("Origin", true)) continue
+            if (v == 3 && k.equals("Referer", true)) continue
+            b.header(k, value)
+        }
+        b.header("Accept", "*/*")
+        if (h.keys.none { it.equals("Accept-Language", true) }) b.header("Accept-Language", "tr-TR,tr;q=0.9,en;q=0.8")
+        if (v == 4) {
+            b.header("Accept-Encoding", "identity")
+        } else {
+            b.header("Sec-Fetch-Dest", "empty")
+            b.header("Sec-Fetch-Mode", "cors")
+            b.header("Sec-Fetch-Site", "cross-site")
+        }
         if (range != null) b.header("Range", range)
+        val cl = if (v == 1) clientH1 else clientH2
         gate.acquire()
         try {
-            client.newCall(b.build()).execute().use { resp ->
+            cl.newCall(b.build()).execute().use { resp ->
                 val body = resp.body?.bytes() ?: ByteArray(0)
+                if (resp.code >= 400 && diag.incrementAndGet() <= 10) {
+                    val snip = String(body, 0, minOf(body.size, 120), Charsets.UTF_8).replace('\n', ' ')
+                    Log.d(TAG, "tani v=$v kod=${resp.code} server=${resp.header("Server")} govde=$snip")
+                }
                 return Up(resp.code, resp.header("Content-Type"), resp.header("Content-Range"), body)
             }
         } finally {
@@ -182,42 +235,51 @@ private object DiziLifeProxy {
         }
     }
 
-    /** 5xx / 429 / kopma durumunda artan bekleyişle tekrar dener. */
-    private fun fetchRetry(url: String, h: Map<String, String>, range: String?): Up? {
+    /** Çalışan yöntemi hatırlar; hata alırsa sıradaki yöntemleri dener. */
+    private fun fetchRetry(sid: String, url: String, h: Map<String, String>, range: String?): Up? {
         var last: Up? = null
-        for (a in 1..MAX_TRY) {
-            val r: Up? = try {
-                fetchOnce(url, h, range)
-            } catch (e: InterruptedException) {
-                return last
-            } catch (e: Exception) {
-                Log.d(TAG, "deneme $a hata ${e.javaClass.simpleName} ${e.message}")
-                null
+        val start = goodVariant[sid] ?: 0
+        for (round in 0 until ROUNDS) {
+            for (i in 0 until VARIANTS) {
+                val v = (start + i) % VARIANTS
+                val r: Up? = try {
+                    fetchOnce(url, h, range, v)
+                } catch (e: InterruptedException) {
+                    return last
+                } catch (e: Exception) {
+                    Log.d(TAG, "v=$v hata ${e.javaClass.simpleName} ${e.message}")
+                    null
+                }
+                if (r != null) {
+                    if (isOk(r.code)) {
+                        if ((r.code == 200 || r.code == 206) && goodVariant.put(sid, v) != v) {
+                            Log.d(TAG, "calisan yontem=$v")
+                        }
+                        return r
+                    }
+                    last = r
+                }
             }
-            if (r != null) {
-                last = r
-                if (r.code < 500 && r.code != 429 && r.code != 408) return r
-                Log.d(TAG, "deneme $a kod=${r.code} ${url.takeLast(40)}")
-            }
-            if (a < MAX_TRY) {
+            if (round < ROUNDS - 1) {
                 try {
-                    Thread.sleep(250L * a)
+                    Thread.sleep(400)
                 } catch (e: InterruptedException) {
                     return last
                 }
             }
         }
+        Log.d(TAG, "tum yontemler basarisiz son=${last?.code} ${url.takeLast(40)}")
         return last
     }
 
     /** Parça yükleyici: önbellek -> süren indirme varsa onu bekle -> yoksa kendisi indir. */
-    private fun load(url: String, h: Map<String, String>, range: String?): Up? {
+    private fun load(sid: String, url: String, h: Map<String, String>, range: String?): Up? {
         val key = url + "|" + (range ?: "")
         cacheGet(key)?.let { return it }
         var mine = false
         val task = inflight.computeIfAbsent(key) {
             mine = true
-            java.util.concurrent.FutureTask<Up?>(java.util.concurrent.Callable<Up?> { fetchRetry(url, h, range) })
+            java.util.concurrent.FutureTask<Up?>(java.util.concurrent.Callable<Up?> { fetchRetry(sid, url, h, range) })
         }
         if (mine) {
             try {
@@ -238,11 +300,11 @@ private object DiziLifeProxy {
         } catch (e: Exception) {
             null
         }
-        if (waited != null && waited.code < 500) return waited
-        return fetchRetry(url, h, range)
+        return waited ?: fetchRetry(sid, url, h, range)
     }
 
-    private fun prefetch(url: String, h: Map<String, String>) {
+    private fun prefetch(sid: String, url: String, h: Map<String, String>) {
+        if (goodVariant[sid] == null) return
         val list = nextOf[url] ?: return
         for (n in list) {
             val key = "$n|"
@@ -250,7 +312,7 @@ private object DiziLifeProxy {
             if (cacheGet(key) != null) continue
             pool.execute {
                 try {
-                    load(n, h, null)
+                    load(sid, n, h, null)
                 } catch (e: Exception) {
                 }
             }
@@ -285,6 +347,13 @@ private object DiziLifeProxy {
         out.flush()
     }
 
+    /** Proxy başarısız olursa oynatıcıyı doğrudan asıl adrese yönlendirir. */
+    private fun redirect(out: java.io.OutputStream, location: String) {
+        val s = "HTTP/1.1 302 Found\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        out.write(s.toByteArray(Charsets.ISO_8859_1))
+        out.flush()
+    }
+
     private fun handle(sock: Socket) {
         try {
             sock.soTimeout = 60_000
@@ -313,9 +382,10 @@ private object DiziLifeProxy {
             val headers = sessions[sid] ?: emptyMap()
 
             val playlistUrl = up.substringBefore("?").endsWith(".m3u8")
-            val r: Up? = if (playlistUrl) fetchRetry(up, headers, range) else load(up, headers, range)
-            if (r == null) {
-                send(out, 502, "text/plain", ByteArray(0), null, headOnly)
+            val r: Up? = if (playlistUrl) fetchRetry(sid, up, headers, range) else load(sid, up, headers, range)
+            if (r == null || !isOk(r.code)) {
+                Log.d(TAG, "yonlendirme (302) kod=${r?.code} ${up.takeLast(40)}")
+                redirect(out, up)
                 return
             }
 
@@ -327,7 +397,7 @@ private object DiziLifeProxy {
                 return
             }
 
-            if (!isPlaylist && (r.code == 200 || r.code == 206)) prefetch(up, headers)
+            if (!isPlaylist && (r.code == 200 || r.code == 206)) prefetch(sid, up, headers)
 
             // Sunucu Range'i yok saydıysa (200 döndüyse) istenen aralığı biz keseriz
             if (range != null && r.code == 200) {
