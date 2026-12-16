@@ -21,7 +21,7 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 class DiziLife : MainAPI() {
-    override var mainUrl = DomainAyar.url("DiziLife", "https://dizi89.life")
+    override var mainUrl = DomainAyar.url("DiziLife", "https://dizi90.life")
     override var name = "DiziLife"
     override var lang = "tr"
     override val hasMainPage = true
