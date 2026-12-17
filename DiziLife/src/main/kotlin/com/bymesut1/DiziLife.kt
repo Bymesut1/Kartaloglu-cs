@@ -37,7 +37,7 @@ private object DiziLifeProxy {
     private const val TAG = "DiziLifeProxy"
     private const val VARIANTS = 5
     private const val ROUNDS = 2
-    private const val PREFETCH = 2
+    private const val PREFETCH = 1
     private const val CACHE_MAX_BYTES = 48L * 1024 * 1024
     private const val ITEM_MAX_BYTES = 16 * 1024 * 1024
 
@@ -66,6 +66,7 @@ private object DiziLifeProxy {
     private val inflight = ConcurrentHashMap<String, java.util.concurrent.FutureTask<Up?>>()
     private val gate = java.util.concurrent.Semaphore(6)
     private val diag = java.util.concurrent.atomic.AtomicInteger(0)
+    private val timeLog = java.util.concurrent.atomic.AtomicInteger(0)
     private val cache = LinkedHashMap<String, Up>(32, 0.75f, true)
     private var cacheBytes = 0L
 
@@ -263,6 +264,16 @@ private object DiziLifeProxy {
     private fun rewrite(text: String, base: String, p: Int, sid: String): String {
         val uriRe = Regex("""URI="([^"]+)"""")
         val isMedia = text.contains("#EXTINF")
+        if (text.contains("#EXT-X-STREAM-INF")) {
+            val v = text.lines().filter { it.startsWith("#EXT-X-STREAM-INF") || it.startsWith("#EXT-X-MEDIA") }
+                .joinToString(" | ") { it.substringAfter(":").take(90) }
+            Log.d(TAG, "master: $v")
+        }
+        if (isMedia) {
+            val n = text.lines().count { it.startsWith("#EXTINF") }
+            val d = text.lines().firstOrNull { it.startsWith("#EXTINF") }?.substringAfter(":")?.substringBefore(",")
+            Log.d(TAG, "medya playlist: $n parca, ilk sure=$d")
+        }
         val segs = ArrayList<String>()
         val out = text.lines().joinToString("\n") { line ->
             val t = line.trim()
@@ -401,13 +412,20 @@ private object DiziLifeProxy {
         }
         if (mine) {
             try {
+                val t0 = System.currentTimeMillis()
                 task.run()
                 val r: Up? = try {
                     task.get()
                 } catch (e: Exception) {
                     null
                 }
-                if (r != null) cachePut(key, r)
+                if (r != null) {
+                    cachePut(key, r)
+                    if (timeLog.incrementAndGet() <= 60) {
+                        val ms = System.currentTimeMillis() - t0
+                        Log.d(TAG, "parca ${r.body.size / 1024}KB ${ms}ms kod=${r.code} ${url.takeLast(16)}")
+                    }
+                }
                 return r
             } finally {
                 inflight.remove(key)
@@ -500,7 +518,11 @@ private object DiziLifeProxy {
             val headers = sessions[sid] ?: emptyMap()
 
             val playlistUrl = up.substringBefore("?").endsWith(".m3u8")
+            val tp = System.currentTimeMillis()
             val r: Up? = if (playlistUrl) fetchRetry(sid, up, headers, range) else load(sid, up, headers, range)
+            if (playlistUrl && timeLog.incrementAndGet() <= 60) {
+                Log.d(TAG, "playlist ${System.currentTimeMillis() - tp}ms ${up.takeLast(24)}")
+            }
             if (r == null || !isOk(r.code)) {
                 Log.d(TAG, "yonlendirme (302) kod=${r?.code} ${up.takeLast(40)}")
                 redirect(out, up)
