@@ -1,0 +1,1088 @@
+[
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=asiandizi.com&sz=%size%",
+        "fileHash": "sha256-e0ec47a658c667d6395637cc045886dde763fbe226ced0f14f83847adf86cc72",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 67268,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 6,
+        "internalName": "AsianDizi",
+        "description": "AsianDizi - Asya dizileri ve filmleri (TMDB bilgili, oyuncu g\u00f6rselli)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/AsianDizi.cs3",
+        "name": "AsianDizi"
+    },
+    {
+        "iconUrl": "https://www.buzfilmizle3.com/wp-content/uploads/cropped-unnamed-192x192.png",
+        "fileHash": "sha256-2636e7c290eaa2d744cbaa48eaa9a69eb829bc0c6094de699055c285cf5b0bfd",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 78601,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie"
+        ],
+        "version": 22,
+        "internalName": "BuzFilmizle3",
+        "description": "buzfilmizle3.com - Full HD film izle (Vidmoly, Bronz, FASTM)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/BuzFilmizle3.cs3",
+        "name": "BuzFilmizle3"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=cizgivedizi.net&sz=%size%",
+        "fileHash": "sha256-895129013422cc50ea3d80d038ee025f4641fb8a130793f4f346735983469624",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 78782,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Cartoon",
+            "Anime",
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 12,
+        "internalName": "CizgiVeDizi",
+        "description": "\u00c7izgi ve Dizi: \u00e7izgi dizi, anime, dizi ve film (TMDB bilgili)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/CizgiVeDizi.cs3",
+        "name": "CizgiVeDizi"
+    },
+    {
+        "iconUrl": "https://dizci.net/icon1.png",
+        "fileHash": "sha256-9160058aef38cf9aaa465547bdaef6309587b70070b11743b1c6737a56e11cb6",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 58528,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 3,
+        "internalName": "Dizci",
+        "description": "D\u0131zc\u0131 - T\u00fcrk\u00e7e dublaj ve altyaz\u0131l\u0131 film/dizi",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/Dizci.cs3",
+        "name": "Dizci"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=dizibaba.biz&sz=%size%",
+        "fileHash": "sha256-e799d4168c7866a124960df763ab72b935ab77dfcb285ca7f830ee43c26c6a8e",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 45198,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Mesut"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 2,
+        "internalName": "Dizibaba",
+        "description": "Dizibaba - dizi ve film (bilgiler TMDB'den, oyuncular sitedeki kadrodan)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/Dizibaba.cs3",
+        "name": "Dizibaba"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=dizibal.org&sz=%size%",
+        "fileHash": "sha256-fc2e3cf082ed31f6eb7cece0376647fe60f6919e33fb3ea170c10577bed4ee94",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 47799,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 3,
+        "internalName": "Dizibal",
+        "description": "Dizibal - Dizi ve film (TMDB bilgili dizi/b\u00f6l\u00fcm, oyuncu kadrolu filmler)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/Dizibal.cs3",
+        "name": "Dizibal"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=dizibol.org&sz=%size%",
+        "fileHash": "sha256-312967e8de1494a222502c97a55caeec8a1e1d231e069d35ff95849f8bff3062",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 49697,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie",
+            "Anime"
+        ],
+        "version": 3,
+        "internalName": "Dizibol",
+        "description": "Dizibol - Dizi, Film ve Anime (TMDB bilgili)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/Dizibol.cs3",
+        "name": "Dizibol"
+    },
+    {
+        "iconUrl": "https://dizicehennemi.click/favicon.ico",
+        "fileHash": "sha256-310e1eb561a69d6ff2861023ca546d8fe949bcd5a1fa3df1deab27c0907082a5",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 54150,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie",
+            "Anime"
+        ],
+        "version": 7,
+        "internalName": "DiziCehennemi",
+        "description": "DiziCehennemi: dizi, film ve anime izle (T\u00fcrk\u00e7e dublaj / altyaz\u0131)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/DiziCehennemi.cs3",
+        "name": "DiziCehennemi"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=dizifilmi.com&sz=%size%",
+        "fileHash": "sha256-adb87111714213ead9215729fc4adf38f8b8fa8931625c6b0eb1084af6089fb4",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 60690,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "bymesut1"
+        ],
+        "tvTypes": [
+            "AsianDrama",
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 4,
+        "internalName": "Dizifilmi",
+        "description": "Dizifilmi - Kore dizileri ve filmleri (TMDB bilgili)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/Dizifilmi.cs3",
+        "name": "Dizifilmi"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=dizifilmizle.to&sz=%size%",
+        "fileHash": "sha256-0efd116cc2350cb2263725c8ee574c4aaeb1065b9a72b32f95ed14a72ae28441",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 95587,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 20,
+        "internalName": "DiziFilmIzle",
+        "description": "DiziFilmIzle - dizi ve film izle (TMDB bilgili)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/DiziFilmIzle.cs3",
+        "name": "DiziFilmIzle"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=dizi82.life&sz=%size%",
+        "fileHash": "sha256-d6ae19c0d09d958ae87f9cd302dfe0c1c19c15b490c4ebb90243a800dad7df82",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 66063,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 14,
+        "internalName": "DiziLife",
+        "description": "DiziLife - film ve dizi (T\u00fcrk\u00e7e dublaj / altyaz\u0131)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/DiziLife.cs3",
+        "name": "DiziLife"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=ddizimag.icu&sz=%size%",
+        "fileHash": "sha256-89139c67f8896f1117c8251b52e92e8b0cbb37c3f0c20c20c7e27b8143be4bc5",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 47653,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie",
+            "Anime"
+        ],
+        "version": 2,
+        "internalName": "Dizimag",
+        "description": "Dizimag - Yabanc\u0131 dizi, film ve anime izle",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/Dizimag.cs3",
+        "name": "Dizimag"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=dizimanya.com&sz=%size%",
+        "fileHash": "sha256-7c0ae81ae1819e6995358bc187552b02fc11bfa4c5ee259f9094879647e01f11",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 47768,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries"
+        ],
+        "version": 1,
+        "internalName": "Dizimanya",
+        "description": "Dizimanya - yerli ve yabanc\u0131 dizi (T\u00fcrk\u00e7e dublaj / altyaz\u0131)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/Dizimanya.cs3",
+        "name": "Dizimanya"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=ddizimom.net&sz=%size%",
+        "fileHash": "sha256-764185437432362699c2d6686f2cd4b6ad565700968d6c8fd4a8e48a05aae3a0",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 52234,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 4,
+        "internalName": "DiziMom",
+        "description": "DiziMom: yabanc\u0131 dizi ve film izle (T\u00fcrk\u00e7e altyaz\u0131 / dublaj)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/DiziMom.cs3",
+        "name": "DiziMom"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=dizipod.com&sz=%size%",
+        "fileHash": "sha256-6a031a7c2b081a96865a0b2083c3ab7812fb8a08d5fcb776748352d749763237",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 88526,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 5,
+        "internalName": "DiziPod",
+        "description": "DiziPod - dizi ve film izle (TMDB bilgili)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/DiziPod.cs3",
+        "name": "DiziPod"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=dizirella.one&sz=%size%",
+        "fileHash": "sha256-9c3975762383f09e9bdb2c85220646ddfb77bc09320b8e5597b1164dc6dc50db",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 51154,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries"
+        ],
+        "version": 6,
+        "internalName": "Dizirella",
+        "description": "Dizirella - Yabanc\u0131 Dizi izle",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/Dizirella.cs3",
+        "name": "Dizirella"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=dizisol.com&sz=%size%",
+        "fileHash": "sha256-c4b0c24fedd9a498da4f1458d4c58c292e3b85b1e5aa94dc3471884da7ab7ee6",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 110306,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 13,
+        "internalName": "DiziSol",
+        "description": "DiziSol - dizi ve film izle",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/DiziSol.cs3",
+        "name": "DiziSol"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=www.diziyou.one&sz=%size%",
+        "fileHash": "sha256-25dfcf3ce9e347d01b03214ca240f3afb5827f77b31287d6682e251e6c248488",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 48584,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries"
+        ],
+        "version": 3,
+        "internalName": "DiziYou",
+        "description": "Diziyou en kaliteli T\u00fcrk\u00e7e dublaj ve altyaz\u0131l\u0131 yabanc\u0131 dizi izleme sitesidir. G\u00fcncel ve efsanevi dizileri 1080p Full HD kalitede izlemek i\u00e7in hemen t\u0131kla!",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/DiziYou.cs3",
+        "name": "DiziYou"
+    },
+    {
+        "iconUrl": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/main/FilmDozu/fd-icon.png",
+        "fileHash": "sha256-b0ea4af105a7f4c9a50dfeb7db140f2c9dd9214d32090d9288be26dcd7274c13",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 45133,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie"
+        ],
+        "version": 6,
+        "internalName": "FilmDozu",
+        "description": "FilmDozu - T\u00fcrk\u00e7e dublaj ve altyaz\u0131l\u0131 film izle (TMDB T\u00fcrk\u00e7e bilgili)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/FilmDozu.cs3",
+        "name": "FilmDozu"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=filmekseni.vip&sz=%size%",
+        "fileHash": "sha256-3395fa64f129e6b96d65b6f11b297e8fb2a1cf2c2644acac3ad78f6c87930677",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 37889,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 11,
+        "internalName": "FilmEkseni",
+        "description": "FilmEkseni - T\u00fcrk\u00e7e film ve dizi izle",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/FilmEkseni.cs3",
+        "name": "FilmEkseni"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=filmizlehell.net&sz=%size%",
+        "fileHash": "sha256-730734fd9dcc92ca662f67b2f7223c96eda10f37c021d8081db2863e7042ce1d",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 150860,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie"
+        ],
+        "version": 3,
+        "internalName": "FilmizleHell",
+        "description": "FilmizleHell - T\u00fcrk\u00e7e film izle",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/FilmizleHell.cs3",
+        "name": "FilmizleHell"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=filmizleking.com&sz=%size%",
+        "fileHash": "sha256-6b3bcaf450bbe4d4f183b71420ef0f5d4dcbaea9435c734569b42c7808648124",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 41930,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 2,
+        "internalName": "FilmizleKing",
+        "description": "FilmizleKing - T\u00fcrk\u00e7e dublaj ve altyaz\u0131l\u0131 film izle",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/FilmizleKing.cs3",
+        "name": "FilmizleKing"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=filmizletv.to&sz=%size%",
+        "fileHash": "sha256-335b513a3f6141896b4415136634d1382841a981aa67fa522489434b12b41c81",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 49787,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 7,
+        "internalName": "Filmizletv",
+        "description": "Filmizletv - Film ve dizi izle (Vidmixi, TMDB bilgili)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/Filmizletv.cs3",
+        "name": "Filmizletv"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=filmizleyim.com&sz=%size%",
+        "fileHash": "sha256-ebe231812b73af62564b9caf7b9b2bef0ffc377bccf9bd4a91eac8f604cf02a7",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 45022,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Kartaloglu"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 4,
+        "internalName": "FilmIzleyim",
+        "description": "Filmizleyim.com film ve dizi eklentisi (TMDB destekli)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/FilmIzleyim.cs3",
+        "name": "FilmIzleyim"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=filmmakinesi.to&sz=%size%",
+        "fileHash": "sha256-f4be34a941dfc8ff5858aa858ce69c01ba3eed4a3f6e56eac2408c49c3c00b20",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 139734,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 57,
+        "internalName": "Filmmakinesi",
+        "description": "filmmakinesi.to - Film ve Dizi izle",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/Filmmakinesi.cs3",
+        "name": "Filmmakinesi"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=filmakinesi.cafe&sz=%size%",
+        "fileHash": "sha256-54f9036da4ce08278f534421025bbd73fd9cd48958c1f530fde2be032a48b60e",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 62383,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime"
+        ],
+        "version": 15,
+        "internalName": "FilmMakinesiCafe",
+        "description": "FilmMakinesiCafe - Film, Dizi, Anime (TMDB bilgileriyle)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/FilmMakinesiCafe.cs3",
+        "name": "FilmMakinesiCafe"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=filmmodu.cc&sz=%size%",
+        "fileHash": "sha256-bd91a172316187149197566e3b4bd765c03b5f0a115ed64455638bb04e3603c6",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 78953,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 19,
+        "internalName": "Filmmodu",
+        "description": "Filmmodu - T\u00fcrk\u00e7e film ve dizi izle",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/Filmmodu.cs3",
+        "name": "Filmmodu"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=filmmodu.news&sz=%size%",
+        "fileHash": "sha256-96b914f9b339d263f66ce3c57f5cf06b1cdc0b1a7d575d4e9146510563a4d1f7",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 42621,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie"
+        ],
+        "version": 2,
+        "internalName": "FilmmoduNews",
+        "description": "FilmmoduNews - T\u00fcrk\u00e7e dublaj ve altyaz\u0131l\u0131 film izle",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/FilmmoduNews.cs3",
+        "name": "FilmmoduNews"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=fullhdfilmizle.now&sz=%size%",
+        "fileHash": "sha256-3f20a1366e72d1c82624a488e482af9fe8da0463acc8b932b33295f75be66c16",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 46738,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 2,
+        "internalName": "FullHDFilmizle",
+        "description": "FullHDFilmizle - film ve dizi (T\u00fcrk\u00e7e dublaj / altyaz\u0131)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/FullHDFilmizle.cs3",
+        "name": "FullHDFilmizle"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=fullhdfilmizlesene.now&sz=%size%",
+        "fileHash": "sha256-84c2dec1388f0889213d149d554ec2da576840ac6615c94621a0a467b206b77b",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 57724,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "bymesut1"
+        ],
+        "tvTypes": [
+            "Movie"
+        ],
+        "version": 5,
+        "internalName": "FullHDFilmizlesene",
+        "description": "fullhdfilmizlesene.now - Full HD film izle (T\u00fcrk\u00e7e dublaj / altyaz\u0131l\u0131)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/FullHDFilmizlesene.cs3",
+        "name": "FullHDFilmizlesene"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=hdfilmcehennemi.nl&sz=%size%",
+        "fileHash": "sha256-1e8c184edcee71cf3f1001ad5181a71c8b352fa7325dfe733dc53955705d4fc7",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 171775,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 50,
+        "internalName": "HDFilmCehennemi",
+        "description": "HDFilmCehennemi - TMDB tabanl\u0131 film ve dizi eklentisi",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/HDFilmCehennemi.cs3",
+        "name": "HDFilmCehennemi"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=hdfilmcehennemi2.biz&sz=128",
+        "fileHash": "sha256-759339cbea43ec96505cb53ac264f1fc4f1526cf0ab31a41b3c1c75ed1d2fe9b",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 48084,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 4,
+        "internalName": "HDFilmCehennemi2",
+        "description": "HDFilmCehennemi2 - film ve dizi (TMDB destekli b\u00f6l\u00fcm bilgileri)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/HDFilmCehennemi2.cs3",
+        "name": "HDFilmCehennemi2"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=hdfilmcehennemi.land&sz=%size%",
+        "fileHash": "sha256-75b382a39aa149ff751d10bd63f04618d64998a8783423f3ca3881be2ed9ada3",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 93500,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 13,
+        "internalName": "HDFilmCehennemiland",
+        "description": "HDFilmCehennemi (hdfilmcehennemi.land) - film ve dizi izle",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/HDFilmCehennemiland.cs3",
+        "name": "HDFilmCehennemiland"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=hdfilmizle.best&sz=%size%",
+        "fileHash": "sha256-4ef5d18fc889c24106c2f7dfcbf7a8b91d6452566bbc2bf47d73ccace308497e",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 49604,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 2,
+        "internalName": "HDFilmizleBest",
+        "description": "HDFilmizle - film ve dizi (dublaj & altyaz\u0131). Dizi bilgileri TMDB'den.",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/HDFilmizleBest.cs3",
+        "name": "HDFilmizleBest"
+    },
+    {
+        "iconUrl": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/main/HDFilmKedisi/icon.png",
+        "fileHash": "sha256-a93dc4968ec09ec7e8639fa56d3abbdc2bb6fa7097bc871064aa3c748c988647",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 50632,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 3,
+        "internalName": "HDFilmKedisi",
+        "description": "HD Film Kedisi - T\u00fcrk\u00e7e dublaj ve altyaz\u0131l\u0131 film/dizi (Kedi Player)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/HDFilmKedisi.cs3",
+        "name": "HDFilmKedisi"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=hdultraizle.com&sz=%size%",
+        "fileHash": "sha256-0fa492d24876925bb41f5d60310d79a90cd285989c2f1578e5a87de0be101483",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 61738,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 2,
+        "internalName": "HdUltraIzle",
+        "description": "HdUltraIzle - film ve dizi (T\u00fcrk\u00e7e dublaj / altyaz\u0131)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/HdUltraIzle.cs3",
+        "name": "HdUltraIzle"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=jetfilmizle.eu&sz=%size%",
+        "fileHash": "sha256-e89e5b1a740110af976e76d1f2dbe5d59d4b44340baaa64040811c8c8262c9e9",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 102265,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie"
+        ],
+        "version": 25,
+        "internalName": "JetFilmizle",
+        "description": "JetFilmizle - T\u00fcrk\u00e7e dublaj ve altyaz\u0131l\u0131 film izle",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/JetFilmizle.cs3",
+        "name": "JetFilmizle"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=my.mail.ru&sz=%size%",
+        "fileHash": "sha256-7acb9876db5bacb9976b8ecb2a038ec2918b2a1314148bb1cda367f530c478e0",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 41911,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie"
+        ],
+        "version": 18,
+        "internalName": "MailRu",
+        "description": "my.mail.ru kullan\u0131c\u0131 y\u00fcklemeleri: T\u00fcrk\u00e7e dublajl\u0131 filmler",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/MailRu.cs3",
+        "name": "MailRu"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=ok.ru&sz=%size%",
+        "fileHash": "sha256-678dbec9c0d258ec8c29cb1fb65373c8ba1d75f5bae7f8d65adfb2e101d648b9",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 55650,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie"
+        ],
+        "version": 10,
+        "internalName": "Okru",
+        "description": "Okru - ok.ru'daki T\u00fcrk\u00e7e dublaj film y\u00fcklemeleri",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/Okru.cs3",
+        "name": "Okru"
+    },
+    {
+        "iconUrl": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/main/RecTV/Rec-TV.png",
+        "fileHash": "sha256-a18698c220f908421068735fb0ed78bcac22ea012a7649a6a82b3a7ffe35c120",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 62050,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Live"
+        ],
+        "version": 5,
+        "internalName": "RecTV",
+        "description": "RecTV - film, dizi ve canl\u0131 TV",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/RecTV.cs3",
+        "name": "RecTV"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=www.setfilmizle.ltd&sz=%size%",
+        "fileHash": "sha256-4552695a1ebc95d5742f9a6c0a0985eeacc53b27dc484c842b30ca2fc1f196fd",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 86575,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 7,
+        "internalName": "SetFilmIzle",
+        "description": "SetFilmIzle ile en yeni film ve dizileri T\u00fcrk\u00e7e dublaj ve altyaz\u0131l\u0131, Full HD kalitede izleyin.",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/SetFilmIzle.cs3",
+        "name": "SetFilmIzle"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=sezonlukdizi.cc&sz=%size%",
+        "fileHash": "sha256-fe5af0d6e7ed68ae12f8997c27692b02ba186784d12ecd73ea51372663ee7ef2",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 180959,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries"
+        ],
+        "version": 58,
+        "internalName": "SezonlukDizi",
+        "description": "SezonlukDizi - yabanc\u0131 dizi izle (altyaz\u0131l\u0131 / dublaj)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/SezonlukDizi.cs3",
+        "name": "SezonlukDizi"
+    },
+    {
+        "iconUrl": "https://sine5.tv/uploads/sine5-orijinal-degismeden_logo320.webp",
+        "fileHash": "sha256-37fdabed062fbbade1db6693492316a04e7c1b55e9ccaae37641c9da71b90687",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 50133,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 4,
+        "internalName": "Sine5",
+        "description": "Sine5.tv film ve dizi (TMDB destekli)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/Sine5.cs3",
+        "name": "Sine5"
+    },
+    {
+        "iconUrl": "https://sinemacc.com/uploads/filmizle-2_3.webp",
+        "fileHash": "sha256-8f5a7c321c5383a5e8037bae5797db9e211e7493a4d2bda3cf527f2bebe49eab",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 37664,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 4,
+        "internalName": "SinemaCC",
+        "description": "SinemaCC - Filmler (TMDB oyuncu/dizi deste\u011fi)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/SinemaCC.cs3",
+        "name": "SinemaCC"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=sinemaizle.org&sz=%size%",
+        "fileHash": "sha256-2efe4f4740a010c4dc639e636f0ece433575ae7de368209cbac84ac3e8802df2",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 58898,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 6,
+        "internalName": "SinemaIzle",
+        "description": "Sinemaizle - film ve dizi izle",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/SinemaIzle.cs3",
+        "name": "SinemaIzle"
+    },
+    {
+        "iconUrl": "https://www.tekfullfilmizle6.com/wp-content/themes/keremiya/images/icon/favicon-32x32.png",
+        "fileHash": "sha256-44da22196c149e1ea1c5969063829074c5d21963e27d55d4bfd4693798420c32",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 71741,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "bymesut1"
+        ],
+        "tvTypes": [
+            "Movie"
+        ],
+        "version": 13,
+        "internalName": "TekFullFilmizle",
+        "description": "TekFullFilmizle - T\u00fcrk\u00e7e dublaj film izle (Platin, Gold, Silver kaynaklar\u0131)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/TekFullFilmizle.cs3",
+        "name": "TekFullFilmizle"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=tvdiziler.tv&sz=%size%",
+        "fileHash": "sha256-c7adf30e2f34005eb0ac0d75f36e4e09c71370b17634174c2a6021c19ded2142",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 62180,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 7,
+        "internalName": "TvDizilerTv",
+        "description": "TvDiziler - Yerli diziler (TMDB bilgileri, oyuncu g\u00f6rselli)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/TvDizilerTv.cs3",
+        "name": "TvDizilerTv"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=vkvideo.ru&sz=%size%",
+        "fileHash": "sha256-efabd8e0b8c577e09452e73a3ab95ea1a49777eb7485731c04ff6de201e0daa7",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 110347,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie"
+        ],
+        "version": 40,
+        "internalName": "VkVideo",
+        "description": "VK Video - vkvideo.ru'daki T\u00fcrk\u00e7e dublajl\u0131 filmler (tr dublaj / izle etiketli). Yandex yard\u0131ml\u0131 arama, TMDB posteri",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/VkVideo.cs3",
+        "name": "VkVideo"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=webdramaturkey2.com&sz=%size%",
+        "fileHash": "sha256-59a0152ed3be82cc29aec0078d81c758cd9b5acfa1677c1f65e0a95f0428c175",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 75061,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "AsianDrama",
+            "Movie",
+            "Anime",
+            "Others"
+        ],
+        "version": 19,
+        "internalName": "WebDramaTurkey2",
+        "description": "WebDramaTurkey2 - Kore, \u00c7in, Japon dizileri, filmler ve animeler",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/WebDramaTurkey2.cs3",
+        "name": "WebDramaTurkey2"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=webteizle.info&sz=%size%",
+        "fileHash": "sha256-7a8efb59888a9751ff785503cf3a49bc94ce77ffaa0b172d2dcdd7830174e7bb",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 89795,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie"
+        ],
+        "version": 14,
+        "internalName": "Webteizle",
+        "description": "Webteizle: T\u00fcrk\u00e7e dublaj ve altyaz\u0131l\u0131 film izle (Filemoon, Vidmoly)",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/Webteizle.cs3",
+        "name": "Webteizle"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=youtube.com&sz=128",
+        "fileHash": "sha256-66e19f5d83edef97cdb75ba8c984038c00bb88f706368cd3f4e2f89b3e646b45",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 26391,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Others",
+            "Live"
+        ],
+        "version": 1,
+        "internalName": "YouTubeOriginal",
+        "description": "NewPipe altyap\u0131s\u0131yla YouTube: ana sayfa (Canl\u0131 dahil), arama, video ve canl\u0131 yay\u0131n",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/YouTubeOriginal.cs3",
+        "name": "YouTubeOriginal"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=zipfilmizle.org&sz=%size%",
+        "fileHash": "sha256-ce2e66732d7862df4ffd0cffe9bb685fc6daf0e1c9cf214e63a57d3ad64c5769",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Bymesut1/Kartaloglu-cs",
+        "fileSize": 81539,
+        "status": 1,
+        "language": "tr",
+        "authors": [
+            "Bymesut1"
+        ],
+        "tvTypes": [
+            "Movie"
+        ],
+        "version": 10,
+        "internalName": "ZipFilmizle",
+        "description": "ZipFilmizle - T\u00fcrk\u00e7e dublaj ve altyaz\u0131l\u0131 film izle",
+        "url": "https://raw.githubusercontent.com/Bymesut1/Kartaloglu-cs/builds/ZipFilmizle.cs3",
+        "name": "ZipFilmizle"
+    }
+]
