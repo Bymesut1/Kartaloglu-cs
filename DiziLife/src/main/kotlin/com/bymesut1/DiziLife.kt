@@ -73,8 +73,86 @@ private object DiziLifeProxy {
     private var server: ServerSocket? = null
     private val pool = Executors.newCachedThreadPool { r -> Thread(r).apply { isDaemon = true } }
 
+    // ---------- DNS: sistem DNS çözemezse (VPN vb.) DoH ile çöz ----------
+
+    private val dohCache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
+
+    private val dohClient by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun dohLookup(host: String): List<InetAddress> {
+        val urls = listOf(
+            "https://1.1.1.1/dns-query?name=$host&type=A",
+            "https://8.8.8.8/resolve?name=$host&type=A",
+            "https://1.0.0.1/dns-query?name=$host&type=A"
+        )
+        for (u in urls) {
+            try {
+                val req = okhttp3.Request.Builder().url(u).header("Accept", "application/dns-json").build()
+                dohClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("Answer")
+                        if (arr != null) {
+                            val out = ArrayList<InetAddress>()
+                            for (i in 0 until arr.length()) {
+                                val a = arr.getJSONObject(i)
+                                if (a.optInt("type") == 1) out.add(InetAddress.getByName(a.getString("data")))
+                            }
+                            if (out.isNotEmpty()) return out
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "DoH hata ${e.javaClass.simpleName} ${e.message}")
+            }
+        }
+        return emptyList()
+    }
+
+    private val smartDns = object : okhttp3.Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            try {
+                val r = okhttp3.Dns.SYSTEM.lookup(hostname)
+                    .filter { !it.isAnyLocalAddress && !it.isLoopbackAddress }
+                if (r.isNotEmpty()) return r
+            } catch (e: java.net.UnknownHostException) {
+            }
+            synchronized(dohCache) {
+                val cached = dohCache[hostname]
+                if (cached != null && cached.first > System.currentTimeMillis()) return cached.second
+                val ips = dohLookup(hostname)
+                if (ips.isNotEmpty()) {
+                    dohCache[hostname] = Pair(System.currentTimeMillis() + 300_000L, ips)
+                    Log.d(TAG, "DoH ile cozuldu $hostname -> ${ips.first().hostAddress}")
+                    return ips
+                }
+            }
+            throw java.net.UnknownHostException(hostname)
+        }
+    }
+
+    /** Eklentinin kendi sayfa istekleri için (sistem DNS çözemezse DoH ile çalışır). */
+    fun getText(url: String, headers: Map<String, String>, referer: String?): Pair<Int, String>? {
+        return try {
+            val b = okhttp3.Request.Builder().url(url)
+            for ((k, v) in headers) b.header(k, v)
+            if (referer != null) b.header("Referer", referer)
+            clientH2.newCall(b.build()).execute().use { resp ->
+                resp.code to (resp.body?.string() ?: "")
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "getText hata ${e.javaClass.simpleName} ${e.message}")
+            null
+        }
+    }
+
     private val clientH2 by lazy {
         app.baseClient.newBuilder()
+            .dns(smartDns)
             .cookieJar(MemCookieJar())
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
@@ -476,6 +554,15 @@ class DiziLife : MainAPI() {
         } catch (e: Exception) {
             rethrow(e)
             d("fetch hata ${e.javaClass.simpleName} $url")
+            if (e is java.io.IOException) {
+                val alt = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    DiziLifeProxy.getText(url, h, referer)
+                }
+                if (alt != null && !isCf(alt.first, alt.second)) {
+                    d("DoH ile alindi $url")
+                    return alt
+                }
+            }
         }
         return try {
             val r2 = app.get(url, headers = h, referer = referer, interceptor = cf)
