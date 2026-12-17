@@ -113,23 +113,63 @@ private object DiziLifeProxy {
         return emptyList()
     }
 
+    @Volatile
+    private var dnsTroubleAt = 0L
+
+    /** Son 10 dakikada sistem DNS'i çözemediyse true (VPN vb.). */
+    fun dnsTrouble(): Boolean = System.currentTimeMillis() - dnsTroubleAt < 10 * 60 * 1000L
+
+    // Sistem DNS'i ve DoH aynı anda yarışır; hangisi önce çözerse o kullanılır.
+    // (Sistem DNS'in hata vermesini beklemek 6-7 sn sürüyordu.)
     private val smartDns = object : okhttp3.Dns {
         override fun lookup(hostname: String): List<InetAddress> {
-            try {
-                val r = okhttp3.Dns.SYSTEM.lookup(hostname)
-                    .filter { !it.isAnyLocalAddress && !it.isLoopbackAddress }
-                if (r.isNotEmpty()) return r
-            } catch (e: java.net.UnknownHostException) {
-            }
-            synchronized(dohCache) {
-                val cached = dohCache[hostname]
-                if (cached != null && cached.first > System.currentTimeMillis()) return cached.second
-                val ips = dohLookup(hostname)
-                if (ips.isNotEmpty()) {
-                    dohCache[hostname] = Pair(System.currentTimeMillis() + 300_000L, ips)
-                    Log.d(TAG, "DoH ile cozuldu $hostname -> ${ips.first().hostAddress}")
-                    return ips
+            val cached = dohCache[hostname]
+            if (cached != null && cached.first > System.currentTimeMillis()) return cached.second
+
+            val sys = java.util.concurrent.FutureTask<List<InetAddress>>(
+                java.util.concurrent.Callable<List<InetAddress>> {
+                    try {
+                        okhttp3.Dns.SYSTEM.lookup(hostname)
+                            .filter { !it.isAnyLocalAddress && !it.isLoopbackAddress }
+                    } catch (e: Exception) {
+                        emptyList<InetAddress>()
+                    }
                 }
+            )
+            val doh = java.util.concurrent.FutureTask<List<InetAddress>>(
+                java.util.concurrent.Callable<List<InetAddress>> {
+                    // Sistem DNS hızlı çalışıyorsa DoH'a gerek yok: kısa bekle
+                    var waited = 0
+                    val maxWait = if (dnsTrouble()) 0 else 250
+                    while (waited < maxWait && !sys.isDone) {
+                        Thread.sleep(25)
+                        waited += 25
+                    }
+                    val sysOk = sys.isDone && (try { sys.get().isNotEmpty() } catch (e: Exception) { false })
+                    if (sysOk) emptyList<InetAddress>() else dohLookup(hostname)
+                }
+            )
+            pool.execute(sys)
+            pool.execute(doh)
+
+            val deadline = System.currentTimeMillis() + 15_000L
+            while (System.currentTimeMillis() < deadline) {
+                if (sys.isDone) {
+                    val r = try { sys.get() } catch (e: Exception) { emptyList<InetAddress>() }
+                    if (r.isNotEmpty()) return r
+                    dnsTroubleAt = System.currentTimeMillis()
+                }
+                if (doh.isDone) {
+                    val r = try { doh.get() } catch (e: Exception) { emptyList<InetAddress>() }
+                    if (r.isNotEmpty()) {
+                        dohCache[hostname] = Pair(System.currentTimeMillis() + 300_000L, r)
+                        dnsTroubleAt = System.currentTimeMillis()
+                        Log.d(TAG, "DoH ile cozuldu $hostname -> ${r.first().hostAddress}")
+                        return r
+                    }
+                }
+                if (sys.isDone && doh.isDone) break
+                Thread.sleep(15)
             }
             throw java.net.UnknownHostException(hostname)
         }
@@ -547,6 +587,12 @@ class DiziLife : MainAPI() {
 
     private suspend fun fetchFull(url: String, referer: String? = null): Pair<Int, String> {
         val h = mapOf("User-Agent" to ua, "Accept-Language" to "tr-TR,tr;q=0.9")
+        if (DiziLifeProxy.dnsTrouble()) {
+            val first = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                DiziLifeProxy.getText(url, h, referer)
+            }
+            if (first != null && !isCf(first.first, first.second)) return first
+        }
         try {
             val r = app.get(url, headers = h, referer = referer)
             if (!isCf(r.code, r.text)) return r.code to r.text
@@ -948,7 +994,18 @@ class DiziLife : MainAPI() {
         callback: (ExtractorLink) -> Unit,
         info: StringBuilder
     ): Boolean {
-        val ph = fetch(iframeUrl, referer)
+        val first = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            DiziLifeProxy.getText(
+                iframeUrl,
+                mapOf("User-Agent" to ua, "Accept-Language" to "tr-TR,tr;q=0.9"),
+                referer
+            )
+        }
+        val ph = if (first != null && first.first == 200 && first.second.isNotBlank() && !isCf(first.first, first.second)) {
+            first.second
+        } else {
+            fetch(iframeUrl, referer)
+        }
         info.append("oynatici len=${ph.length} ")
         if (ph.isBlank()) return false
 
