@@ -41,7 +41,7 @@ private object DiziLifeProxy {
     private const val CACHE_MAX_BYTES = 48L * 1024 * 1024
     private const val ITEM_MAX_BYTES = 16 * 1024 * 1024
 
-    private class Up(val code: Int, val type: String?, val range: String?, val body: ByteArray)
+    private class Up(val code: Int, val type: String?, val range: String?, val body: ByteArray, val loc: String? = null)
 
     private class MemCookieJar : okhttp3.CookieJar {
         private val store = ConcurrentHashMap<String, MutableList<okhttp3.Cookie>>()
@@ -67,6 +67,7 @@ private object DiziLifeProxy {
     private val gate = java.util.concurrent.Semaphore(6)
     private val diag = java.util.concurrent.atomic.AtomicInteger(0)
     private val timeLog = java.util.concurrent.atomic.AtomicInteger(0)
+    private val mirrors = ConcurrentHashMap.newKeySet<String>()
     private val cache = LinkedHashMap<String, Up>(32, 0.75f, true)
     private var cacheBytes = 0L
 
@@ -182,7 +183,7 @@ private object DiziLifeProxy {
             val b = okhttp3.Request.Builder().url(url)
             for ((k, v) in headers) b.header(k, v)
             if (referer != null) b.header("Referer", referer)
-            clientH2.newCall(b.build()).execute().use { resp ->
+            clientFollow.newCall(b.build()).execute().use { resp ->
                 resp.code to (resp.body?.string() ?: "")
             }
         } catch (e: Exception) {
@@ -198,6 +199,14 @@ private object DiziLifeProxy {
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    // Eklentinin kendi sayfa istekleri için: yönlendirmeleri otomatik izler
+    private val clientFollow by lazy {
+        clientH2.newBuilder()
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -324,6 +333,13 @@ private object DiziLifeProxy {
     private fun isOk(code: Int): Boolean =
         code in 200..399 || code == 404 || code == 410 || code == 416
 
+    private fun hostOf(u: String): String =
+        try {
+            URL(u).host
+        } catch (e: Exception) {
+            ""
+        }
+
     /**
      * v=0: verilen başlıklar + tarayıcı başlıkları (HTTP/2)
      * v=1: aynısı, HTTP/1.1
@@ -331,7 +347,7 @@ private object DiziLifeProxy {
      * v=3: Origin ve Referer olmadan
      * v=4: Accept-Encoding: identity ile
      */
-    private fun fetchOnce(url: String, h: Map<String, String>, range: String?, v: Int): Up {
+    private fun execOnce(cl: okhttp3.OkHttpClient, url: String, h: Map<String, String>, range: String?, v: Int): Up {
         val b = okhttp3.Request.Builder().url(url)
         for ((k, value) in h) {
             if (v >= 2 && k.equals("Origin", true)) continue
@@ -348,17 +364,58 @@ private object DiziLifeProxy {
             b.header("Sec-Fetch-Site", "cross-site")
         }
         if (range != null) b.header("Range", range)
+        cl.newCall(b.build()).execute().use { resp ->
+            val isRedirect = resp.code in 301..308 && resp.code != 304
+            val body = if (isRedirect) ByteArray(0) else (resp.body?.bytes() ?: ByteArray(0))
+            if (resp.code >= 400 && diag.incrementAndGet() <= 14) {
+                val snip = String(body, 0, minOf(body.size, 120), Charsets.UTF_8).replace('\n', ' ')
+                Log.d(TAG, "tani v=$v kod=${resp.code} host=${hostOf(url)} server=${resp.header("Server")} govde=$snip")
+            }
+            return Up(resp.code, resp.header("Content-Type"), resp.header("Content-Range"), body, resp.header("Location"))
+        }
+    }
+
+    /**
+     * Yönlendirmeleri elle izler. Yönlendirilen ayna sunucu (delta./gamma. ...) 5xx verirse
+     * daha önce görülen diğer aynalardan aynı yolu dener.
+     */
+    private fun fetchOnce(url: String, h: Map<String, String>, range: String?, v: Int): Up {
         val cl = if (v == 1) clientH1 else clientH2
         gate.acquire()
         try {
-            cl.newCall(b.build()).execute().use { resp ->
-                val body = resp.body?.bytes() ?: ByteArray(0)
-                if (resp.code >= 400 && diag.incrementAndGet() <= 10) {
-                    val snip = String(body, 0, minOf(body.size, 120), Charsets.UTF_8).replace('\n', ' ')
-                    Log.d(TAG, "tani v=$v kod=${resp.code} server=${resp.header("Server")} govde=$snip")
-                }
-                return Up(resp.code, resp.header("Content-Type"), resp.header("Content-Range"), body)
+            var cur = url
+            var viaRedirect = false
+            var res = execOnce(cl, cur, h, range, v)
+            var hops = 0
+            while (res.code in 301..308 && res.code != 304 && hops < 6) {
+                val loc = res.loc ?: break
+                cur = resolve(cur, loc)
+                viaRedirect = true
+                val hh = hostOf(cur)
+                if (hh.isNotEmpty() && mirrors.add(hh)) Log.d(TAG, "ayna kesfedildi $hh")
+                res = execOnce(cl, cur, h, range, v)
+                hops++
             }
+            if (res.code >= 500 && viaRedirect) {
+                val curHost = hostOf(cur)
+                val alts = mirrors.filter { it != curHost }.shuffled().take(3)
+                for (m in alts) {
+                    val alt = cur.replaceFirst("://$curHost", "://$m")
+                    val r2: Up? = try {
+                        execOnce(cl, alt, h, range, v)
+                    } catch (e: InterruptedException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
+                    Log.d(TAG, "ayna yedek $curHost -> $m kod=${r2?.code}")
+                    if (r2 != null && r2.code < 400) {
+                        res = r2
+                        break
+                    }
+                }
+            }
+            return res
         } finally {
             gate.release()
         }
