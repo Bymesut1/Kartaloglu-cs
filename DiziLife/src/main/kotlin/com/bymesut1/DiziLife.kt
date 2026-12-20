@@ -641,8 +641,38 @@ class DiziLife : MainAPI() {
 
     private val cf = CloudflareKiller()
 
-    // Video akış sunucusu (host değişirse sadece burayı güncelle)
+    // Video akış sunucusu: yalnızca son çare. Normalde adres oynatıcı sayfasından otomatik bulunur.
     private val streamHost = "https://one.makesomthingup.click"
+
+    // Son çalışan akış sunucusu (oynatıcı sayfasından okunduğunda güncellenir)
+    @Volatile
+    private var lastStreamHost: String? = null
+
+    /** Oynatıcı sayfasından/şifreli ayardan akış sunucusunu bulur, çalışanı doğrular. */
+    private suspend fun findStreamMaster(id: String, ph: String, dec: String?, iframeUrl: String): String {
+        val playerOrigin = Regex("""^(https?://[^/]+)""").find(iframeUrl)?.groupValues?.get(1) ?: iframeUrl
+        val hdr = mapOf("User-Agent" to ua, "Referer" to iframeUrl, "Origin" to playerOrigin)
+        val candidates = LinkedHashSet<String>()
+        val text = unescape(ph) + "\n" + (dec ?: "")
+        // 1) sayfada / ayarda "<host>/<id>/..." şeklinde geçen adresler
+        Regex("""(https?://[^/"'\s\\<>]+)/""" + id).findAll(text).forEach { candidates.add(it.groupValues[1]) }
+        // 2) daha önce çalışmış sunucu, 3) son çare: sabit adres
+        lastStreamHost?.let { candidates.add(it) }
+        candidates.add(streamHost)
+        for (c in candidates) {
+            val url = "$c/$id/master.m3u8"
+            val r = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                DiziLifeProxy.getText(url, hdr, null)
+            }
+            if (r != null && r.first == 200 && r.second.contains("#EXTM3U")) {
+                d("akis host bulundu $c")
+                lastStreamHost = c
+                return url
+            }
+        }
+        d("akis host dogrulanamadi, ilk aday: ${candidates.first()}")
+        return "${candidates.first()}/$id/master.m3u8"
+    }
 
     override val mainPage = mainPageOf(
         "$mainUrl/" to "Ana Sayfa",
@@ -1089,8 +1119,10 @@ class DiziLife : MainAPI() {
         if (ph.isBlank()) return false
 
         var master: String? = null
+        var decText: String? = null
         try {
             val dec = decryptConfig(ph)
+            decText = dec
             val fileMatch = dec?.let { Regex("""file:\s*["']([^"']+)["']""").find(it) }
             master = fileMatch?.groupValues?.get(1)?.substringBefore("?")
             info.append("sifre=${if (master != null) "ok" else "yok"} ")
@@ -1102,12 +1134,16 @@ class DiziLife : MainAPI() {
         if (master == null) {
             master = Regex("""https?://[^"'\s\\<>]+\.m3u8[^"'\s\\<>]*""").find(unescape(ph))?.value
         }
+        // Sayfadan okunan akış sunucusunu hatırla
+        master?.let { m ->
+            Regex("""^(https?://[^/]+)""").find(m)?.groupValues?.get(1)?.let { lastStreamHost = it }
+        }
         // Şifre çözülemezse: oynatıcı adresindeki kimlik, video adresinin kimliğiyle aynı
-        // (örn. /player/<id>  ->  <akisHost>/<id>/master.m3u8)
+        // (örn. /player/<id>  ->  <akisHost>/<id>/master.m3u8). Sunucu adresi sayfadan bulunur.
         if (master == null) {
             val id = Regex("""/player/([A-Za-z0-9_-]+)""").find(iframeUrl)?.groupValues?.get(1)
             if (id != null) {
-                master = "$streamHost/$id/master.m3u8"
+                master = findStreamMaster(id, ph, decText, iframeUrl)
                 info.append("id-link ")
             }
         }
