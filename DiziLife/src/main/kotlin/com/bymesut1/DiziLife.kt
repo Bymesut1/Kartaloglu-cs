@@ -694,38 +694,93 @@ class DiziLife : MainAPI() {
         code == 403 || code == 503 ||
             (t.length < 30_000 && (t.contains("Just a moment", true) || t.contains("cf-chl", true)))
 
+    private fun pageOk(code: Int, t: String): Boolean = code in 200..399 && !isCf(code, t)
+
+    // 404/410: sayfa gerçekten yok, tekrar denemeye gerek yok
+    private fun pageFinal(code: Int): Boolean = code == 404 || code == 410
+
+    /**
+     * Sayfa çeker. 520/5xx, Cloudflare engeli veya ağ hatasında sırayla farklı yöntemleri dener:
+     * 1) normal istek, 2) tarayıcı başlıklarıyla, 3) Referer olmadan, 4) Cloudflare çözücüyle.
+     * Hepsi olmazsa kısa beklemeyle bir tur daha dener.
+     */
     private suspend fun fetchFull(url: String, referer: String? = null): Pair<Int, String> {
         val h = mapOf("User-Agent" to ua, "Accept-Language" to "tr-TR,tr;q=0.9")
-        if (DiziLifeProxy.dnsTrouble()) {
-            val first = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                DiziLifeProxy.getText(url, h, referer)
+        val hb = h + mapOf(
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Upgrade-Insecure-Requests" to "1",
+            "Sec-Fetch-Dest" to "document",
+            "Sec-Fetch-Mode" to "navigate",
+            "Sec-Fetch-Site" to "same-origin"
+        )
+        var last: Pair<Int, String>? = null
+
+        suspend fun viaOwnClient(hh: Map<String, String>, ref: String?): Pair<Int, String>? =
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                DiziLifeProxy.getText(url, hh, ref)
             }
-            if (first != null && !isCf(first.first, first.second)) return first
-        }
-        try {
-            val r = app.get(url, headers = h, referer = referer)
-            if (!isCf(r.code, r.text)) return r.code to r.text
-            d("cf engeli ${r.code} $url")
-        } catch (e: Exception) {
-            rethrow(e)
-            d("fetch hata ${e.javaClass.simpleName} $url")
-            if (e is java.io.IOException) {
-                val alt = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    DiziLifeProxy.getText(url, h, referer)
-                }
-                if (alt != null && !isCf(alt.first, alt.second)) {
-                    d("DoH ile alindi $url")
-                    return alt
+
+        for (round in 0 until 2) {
+            if (round > 0) kotlinx.coroutines.delay(700)
+
+            // 1) normal istek (DNS sorunu varsa önce DoH'lu istemci)
+            if (DiziLifeProxy.dnsTrouble()) {
+                val r = viaOwnClient(h, referer)
+                if (r != null) {
+                    if (pageOk(r.first, r.second) || pageFinal(r.first)) return r
+                    last = r
                 }
             }
+            try {
+                val r = app.get(url, headers = h, referer = referer)
+                if (pageOk(r.code, r.text) || pageFinal(r.code)) return r.code to r.text
+                last = r.code to r.text
+                d("sayfa kod=${r.code} tur=$round $url")
+            } catch (e: Exception) {
+                rethrow(e)
+                d("fetch hata ${e.javaClass.simpleName} $url")
+                if (e is java.io.IOException) {
+                    val alt = viaOwnClient(h, referer)
+                    if (alt != null) {
+                        if (pageOk(alt.first, alt.second) || pageFinal(alt.first)) {
+                            d("DoH ile alindi $url")
+                            return alt
+                        }
+                        last = alt
+                    }
+                }
+            }
+
+            // 2) tarayıcı başlıklarıyla
+            val b = viaOwnClient(hb, referer)
+            if (b != null) {
+                if (pageOk(b.first, b.second) || pageFinal(b.first)) {
+                    d("tarayici basliklariyla alindi $url")
+                    return b
+                }
+                last = b
+            }
+
+            // 3) Referer olmadan
+            val c = viaOwnClient(hb, null)
+            if (c != null) {
+                if (pageOk(c.first, c.second) || pageFinal(c.first)) {
+                    d("referer'siz alindi $url")
+                    return c
+                }
+                last = c
+            }
+
+            // 4) Cloudflare çözücü
+            try {
+                val r2 = app.get(url, headers = h, referer = referer, interceptor = cf)
+                if (pageOk(r2.code, r2.text) || pageFinal(r2.code)) return r2.code to r2.text
+                last = r2.code to r2.text
+            } catch (e: Exception) {
+                rethrow(e)
+            }
         }
-        return try {
-            val r2 = app.get(url, headers = h, referer = referer, interceptor = cf)
-            r2.code to r2.text
-        } catch (e: Exception) {
-            rethrow(e)
-            0 to ""
-        }
+        return last ?: (0 to "")
     }
 
     private suspend fun fetch(url: String, referer: String? = null): String = fetchFull(url, referer).second
@@ -1185,6 +1240,7 @@ class DiziLife : MainAPI() {
         val page = data.split("|").first().trim()
         val pg = fetchFull(page, "$mainUrl/")
         info.append("sayfa=${pg.first}/${pg.second.length} ")
+        if (pg.first != 200) info.append("govde=${pg.second.take(30).replace('\n', ' ')} url=${page.takeLast(40)} ")
         val html = unescape(pg.second)
 
         val iframes = Regex("""(?i)<iframe[^>]+(?:src|data-src)\s*=\s*["']((?:https?:)?//[^"']+)["']""")
