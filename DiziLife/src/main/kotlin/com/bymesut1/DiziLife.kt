@@ -624,7 +624,7 @@ private object DiziLifeProxy {
 }
 
 class DiziLife : MainAPI() {
-    override var mainUrl = DomainAyar.url("DiziLife", "https://dizi90.life")
+    override var mainUrl = DomainAyar.url("DiziLife", "https://dizi91.life")
     override var name = "DiziLife"
     override var lang = "tr"
     override val hasMainPage = true
@@ -704,7 +704,13 @@ class DiziLife : MainAPI() {
      * 1) normal istek, 2) tarayıcı başlıklarıyla, 3) Referer olmadan, 4) Cloudflare çözücüyle.
      * Hepsi olmazsa kısa beklemeyle bir tur daha dener.
      */
-    private suspend fun fetchFull(url: String, referer: String? = null): Pair<Int, String> {
+    // Eski/başka numaralı alan adlarını (dizi90.life ...) güncel alan adına çevirir
+    private fun rewriteDomain(u: String): String =
+        Regex("""^https?://(?:www\.)?dizi\d+\.life""").replace(u, mainUrl.trimEnd('/'))
+
+    private suspend fun fetchFull(url0: String, referer0: String? = null): Pair<Int, String> {
+        val url = rewriteDomain(url0)
+        val referer = referer0?.let { rewriteDomain(it) }
         val h = mapOf("User-Agent" to ua, "Accept-Language" to "tr-TR,tr;q=0.9")
         val hb = h + mapOf(
             "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -715,9 +721,9 @@ class DiziLife : MainAPI() {
         )
         var last: Pair<Int, String>? = null
 
-        suspend fun viaOwnClient(hh: Map<String, String>, ref: String?): Pair<Int, String>? =
+        suspend fun viaOwnClient(target: String, hh: Map<String, String>, ref: String?): Pair<Int, String>? =
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                DiziLifeProxy.getText(url, hh, ref)
+                DiziLifeProxy.getText(target, hh, ref)
             }
 
         for (round in 0 until 2) {
@@ -725,7 +731,7 @@ class DiziLife : MainAPI() {
 
             // 1) normal istek (DNS sorunu varsa önce DoH'lu istemci)
             if (DiziLifeProxy.dnsTrouble()) {
-                val r = viaOwnClient(h, referer)
+                val r = viaOwnClient(url, h, referer)
                 if (r != null) {
                     if (pageOk(r.first, r.second) || pageFinal(r.first)) return r
                     last = r
@@ -740,7 +746,7 @@ class DiziLife : MainAPI() {
                 rethrow(e)
                 d("fetch hata ${e.javaClass.simpleName} $url")
                 if (e is java.io.IOException) {
-                    val alt = viaOwnClient(h, referer)
+                    val alt = viaOwnClient(url, h, referer)
                     if (alt != null) {
                         if (pageOk(alt.first, alt.second) || pageFinal(alt.first)) {
                             d("DoH ile alindi $url")
@@ -752,7 +758,7 @@ class DiziLife : MainAPI() {
             }
 
             // 2) tarayıcı başlıklarıyla
-            val b = viaOwnClient(hb, referer)
+            val b = viaOwnClient(url, hb, referer)
             if (b != null) {
                 if (pageOk(b.first, b.second) || pageFinal(b.first)) {
                     d("tarayici basliklariyla alindi $url")
@@ -762,7 +768,7 @@ class DiziLife : MainAPI() {
             }
 
             // 3) Referer olmadan
-            val c = viaOwnClient(hb, null)
+            val c = viaOwnClient(url, hb, null)
             if (c != null) {
                 if (pageOk(c.first, c.second) || pageFinal(c.first)) {
                     d("referer'siz alindi $url")
@@ -778,6 +784,26 @@ class DiziLife : MainAPI() {
                 last = r2.code to r2.text
             } catch (e: Exception) {
                 rethrow(e)
+            }
+        }
+
+        // Hepsi başarısızsa: site yeni numaralı alan adına (dizi92.life ...) taşınmış olabilir
+        val lc = last?.first ?: 0
+        val m = Regex("""^(https?://(?:www\.)?dizi)(\d+)(\.life)""").find(url)
+        if (m != null && (lc == 0 || lc >= 500)) {
+            val n = m.groupValues[2].toInt()
+            for (k in listOf(n + 1, n + 2, n + 3, n - 1)) {
+                if (k <= 0) continue
+                val base = m.groupValues[1] + k + m.groupValues[3]
+                val home = viaOwnClient("$base/", hb, null) ?: continue
+                if (home.first == 200 && home.second.length > 3000 && home.second.contains("/dizi/")) {
+                    d("yeni alan adi bulundu $base")
+                    mainUrl = base
+                    val newUrl = url.replaceFirst(m.value, base)
+                    val r = viaOwnClient(newUrl, hb, "$base/")
+                    if (r != null && (pageOk(r.first, r.second) || pageFinal(r.first))) return r
+                    break
+                }
             }
         }
         return last ?: (0 to "")
