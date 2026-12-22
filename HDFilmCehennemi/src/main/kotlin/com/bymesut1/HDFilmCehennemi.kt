@@ -44,7 +44,7 @@ private data class EmbedResult(
 private data class Verified(val ok: Boolean, val headers: Map<String, String>, val text: String = "")
 
 class HDFilmCehennemi : MainAPI() {
-    override var mainUrl = DomainAyar.url("HDFilmCehennemi", "https://hdfilmcehennemi.nl")
+    override var mainUrl = DomainAyar.url("HDFilmCehennemi", "https://hdfilmcehennemi.is")
     override var name = "HDFilmCehennemi"
     override var lang = "tr"
     override val hasMainPage = true
