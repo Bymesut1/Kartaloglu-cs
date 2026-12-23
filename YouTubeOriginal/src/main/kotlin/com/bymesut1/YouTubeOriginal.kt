@@ -18,10 +18,8 @@ import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.StreamType
-import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
 
 /** NewPipeExtractor'ın ağ isteklerini yapan basit indirici (ek kütüphane gerektirmez). */
 class YtDownloader : Downloader() {
@@ -88,10 +86,6 @@ class YouTubeOriginal : MainAPI() {
         private const val ANDROID_UA =
             "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip"
 
-        private const val VR_VERSION = "1.62.27"
-        private const val VR_UA =
-            "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
-
         fun ensureInit() {
             if (!initialized) {
                 synchronized(this) {
@@ -116,7 +110,6 @@ class YouTubeOriginal : MainAPI() {
 
     private fun streamHeaders(url: String): Map<String, String> {
         val ua = when {
-            url.contains("c=ANDROID_VR") -> VR_UA
             url.contains("c=IOS") -> IOS_UA
             url.contains("c=ANDROID") -> ANDROID_UA
             else -> YtDownloader.WEB_UA
@@ -195,13 +188,7 @@ class YouTubeOriginal : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         ensureInit()
-        // YouTube "bot" engeli verirse sayfa (ve ana sayfadaki arama üst alanı) yine açılsın
-        val info = try {
-            StreamInfo.getInfo(url)
-        } catch (e: Exception) {
-            logError(e)
-            return basicLoad(url)
-        }
+        val info = StreamInfo.getInfo(url)
         val id = info.id
         val live = info.streamType == StreamType.LIVE_STREAM ||
                 info.streamType == StreamType.AUDIO_LIVE_STREAM
@@ -224,27 +211,6 @@ class YouTubeOriginal : MainAPI() {
         }
     }
 
-    /** NewPipe bilgi alamazsa YouTube oEmbed ile temel bilgiler. */
-    private suspend fun basicLoad(url: String): LoadResponse? {
-        val id = videoId(url) ?: return null
-        val watchUrl = "https://www.youtube.com/watch?v=$id"
-        val meta = try {
-            val api = "https://www.youtube.com/oembed?format=json&url=" +
-                    URLEncoder.encode(watchUrl, "UTF-8")
-            JSONObject(YtDownloader().execute(Request.newBuilder().get(api).build()).responseBody())
-        } catch (e: Exception) {
-            logError(e)
-            null
-        }
-        val title = meta?.optString("title").orEmpty().ifBlank { "YouTube Video" }
-        val uploader = meta?.optString("author_name").orEmpty()
-
-        return newMovieLoadResponse(title, watchUrl, TvType.Others, watchUrl) {
-            this.posterUrl = thumb(id)
-            this.plot = if (uploader.isBlank()) "" else "📺 $uploader"
-        }
-    }
-
     // ---------------------------------------------------------------- video bağlantıları
 
     override suspend fun loadLinks(
@@ -254,17 +220,7 @@ class YouTubeOriginal : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         ensureInit()
-        // İki kez dene (engel bazen geçici), olmazsa yedek istemciye geç
-        var result: StreamInfo? = null
-        for (attempt in 1..2) {
-            try {
-                result = StreamInfo.getInfo(data)
-                break
-            } catch (e: Exception) {
-                logError(e)
-            }
-        }
-        val info = result ?: return loadFallback(data, callback)
+        val info = StreamInfo.getInfo(data)
         val live = info.streamType == StreamType.LIVE_STREAM ||
                 info.streamType == StreamType.AUDIO_LIVE_STREAM
         var found = false
@@ -305,107 +261,6 @@ class YouTubeOriginal : MainAPI() {
                 }
             }
 
-        return if (found) true else loadFallback(data, callback)
-    }
-
-    /** YouTube'dan anonim ziyaretçi kimliği alır (yoksa engel daha sık gelebiliyor). */
-    private fun visitorData(client: JSONObject): String? = try {
-        val body = JSONObject().put("context", JSONObject().put("client", client)).toString()
-        val request = Request.newBuilder()
-            .post(
-                "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
-                body.toByteArray(Charsets.UTF_8)
-            )
-            .headers(
-                mapOf(
-                    "Content-Type" to listOf("application/json"),
-                    "User-Agent" to listOf(VR_UA)
-                )
-            )
-            .build()
-        JSONObject(YtDownloader().execute(request).responseBody())
-            .optJSONObject("responseContext")
-            ?.optString("visitorData")
-            ?.takeIf { it.isNotBlank() }
-    } catch (e: Exception) {
-        logError(e)
-        null
-    }
-
-    /** Yedek: YouTube'un VR istemcisiyle doğrudan bağlantı al. */
-    private suspend fun loadFallback(data: String, callback: (ExtractorLink) -> Unit): Boolean {
-        val id = videoId(data) ?: return false
-        val streaming = try {
-            val client = JSONObject()
-                .put("clientName", "ANDROID_VR")
-                .put("clientVersion", VR_VERSION)
-                .put("deviceMake", "Oculus")
-                .put("deviceModel", "Quest 3")
-                .put("androidSdkVersion", 32)
-                .put("osName", "Android")
-                .put("osVersion", "12L")
-                .put("hl", "tr")
-                .put("gl", "TR")
-            visitorData(client)?.let { client.put("visitorData", it) }
-            val body = JSONObject()
-                .put("context", JSONObject().put("client", client))
-                .put("videoId", id)
-                .put("contentCheckOk", true)
-                .put("racyCheckOk", true)
-            val request = Request.newBuilder()
-                .post(
-                    "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                    body.toString().toByteArray(Charsets.UTF_8)
-                )
-                .headers(
-                    mapOf(
-                        "Content-Type" to listOf("application/json"),
-                        "User-Agent" to listOf(VR_UA),
-                        "X-Youtube-Client-Name" to listOf("28"),
-                        "X-Youtube-Client-Version" to listOf(VR_VERSION)
-                    )
-                )
-                .build()
-            // İndirici varsayılan User-Agent'i, istekteki başlıkla değiştirir
-            val json = JSONObject(YtDownloader().execute(request).responseBody())
-            val status = json.optJSONObject("playabilityStatus")
-            android.util.Log.d(
-                "YTOriginal",
-                "Yedek: ${status?.optString("status")} - ${status?.optString("reason")}, " +
-                        "streamingData=${json.has("streamingData")}"
-            )
-            json.optJSONObject("streamingData")
-        } catch (e: Exception) {
-            logError(e)
-            null
-        } ?: return false
-
-        var found = false
-        val hls = streaming.optString("hlsManifestUrl")
-        if (hls.isNotBlank()) {
-            callback(
-                newExtractorLink(this.name, "${this.name} Yedek HLS", hls, ExtractorLinkType.M3U8) {
-                    this.quality = Qualities.Unknown.value
-                    this.headers = mapOf("User-Agent" to VR_UA)
-                }
-            )
-            found = true
-        }
-
-        val formats = streaming.optJSONArray("formats")
-        for (i in 0 until (formats?.length() ?: 0)) {
-            val f = formats?.optJSONObject(i) ?: continue
-            val link = f.optString("url")
-            if (link.isBlank()) continue
-            val h = f.optInt("height")
-            callback(
-                newExtractorLink(this.name, "${this.name} Yedek ${h}p", link, ExtractorLinkType.VIDEO) {
-                    this.quality = if (h > 0) h else Qualities.Unknown.value
-                    this.headers = mapOf("User-Agent" to VR_UA)
-                }
-            )
-            found = true
-        }
         return found
     }
 }
