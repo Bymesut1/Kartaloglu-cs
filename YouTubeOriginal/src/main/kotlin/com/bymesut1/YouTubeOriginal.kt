@@ -308,6 +308,30 @@ class YouTubeOriginal : MainAPI() {
         return if (found) true else loadFallback(data, callback)
     }
 
+    /** YouTube'dan anonim ziyaretçi kimliği alır (yoksa engel daha sık gelebiliyor). */
+    private fun visitorData(client: JSONObject): String? = try {
+        val body = JSONObject().put("context", JSONObject().put("client", client)).toString()
+        val request = Request.newBuilder()
+            .post(
+                "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
+                body.toByteArray(Charsets.UTF_8)
+            )
+            .headers(
+                mapOf(
+                    "Content-Type" to listOf("application/json"),
+                    "User-Agent" to listOf(VR_UA)
+                )
+            )
+            .build()
+        JSONObject(YtDownloader().execute(request).responseBody())
+            .optJSONObject("responseContext")
+            ?.optString("visitorData")
+            ?.takeIf { it.isNotBlank() }
+    } catch (e: Exception) {
+        logError(e)
+        null
+    }
+
     /** Yedek: YouTube'un VR istemcisiyle doğrudan bağlantı al. */
     private suspend fun loadFallback(data: String, callback: (ExtractorLink) -> Unit): Boolean {
         val id = videoId(data) ?: return false
@@ -322,6 +346,7 @@ class YouTubeOriginal : MainAPI() {
                 .put("osVersion", "12L")
                 .put("hl", "tr")
                 .put("gl", "TR")
+            visitorData(client)?.let { client.put("visitorData", it) }
             val body = JSONObject()
                 .put("context", JSONObject().put("client", client))
                 .put("videoId", id)
@@ -343,6 +368,12 @@ class YouTubeOriginal : MainAPI() {
                 .build()
             // İndirici varsayılan User-Agent'i, istekteki başlıkla değiştirir
             val json = JSONObject(YtDownloader().execute(request).responseBody())
+            val status = json.optJSONObject("playabilityStatus")
+            android.util.Log.d(
+                "YTOriginal",
+                "Yedek: ${status?.optString("status")} - ${status?.optString("reason")}, " +
+                        "streamingData=${json.has("streamingData")}"
+            )
             json.optJSONObject("streamingData")
         } catch (e: Exception) {
             logError(e)
