@@ -3,23 +3,24 @@
 
 package com.bymesut1
 
+import com.bymesut1.common.DomainAyar
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.cloudstream3.utils.StringUtils.encodeUri
 
 class YouTube : MainAPI() {
-    override var mainUrl              = "https://eu.yt.chocolatemoo53.com"
+    override var mainUrl              = DomainAyar.url("YouTube", "https://eu.yt.chocolatemoo53.com")
     override var name                 = "YouTube"
     override val hasMainPage          = true
     override var lang                 = "tr"
     override val supportedTypes       = setOf(TvType.Others)
 
-    // Tum kaynaklar (API, DASH, HLS canli yayin, MP4, companion/HTML sayfa) tek sunucudan gelir:
-    // eu.yt.chocolatemoo53.com
-    private val instances = listOf(
-        "eu.yt.chocolatemoo53.com",
-    )
+    // Tum kaynaklar (API, DASH, HLS canli yayin, MP4, companion/HTML sayfa) tek sunucudan gelir.
+    // Adres "Alan Adi & Ayarlar" ekranindan degistirilebilir (varsayilan: eu.yt.chocolatemoo53.com).
+    // get() kullanildigi icin degisiklik uygulamayi yeniden baslatmadan gecerli olur.
+    private val instances: List<String>
+        get() = listOf(DomainAyar.host("YouTube", "https://eu.yt.chocolatemoo53.com"))
 
     private fun isJson(body: String) = body.startsWith("[") || body.startsWith("{")
 
