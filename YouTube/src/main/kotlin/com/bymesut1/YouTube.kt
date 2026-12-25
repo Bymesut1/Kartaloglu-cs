@@ -8,9 +8,6 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.cloudstream3.utils.StringUtils.encodeUri
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.InetAddress
@@ -18,6 +15,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
 import java.util.UUID
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
@@ -95,6 +93,24 @@ class YouTube : MainAPI() {
     // Once tarayicinin manifesti, olmazsa sunucunun local=true manifesti
     private suspend fun bestDash(host: String, videoId: String): String? =
         companionDashUrl(host, videoId)?.let { checkDash(host, it) } ?: validDash(host, videoId, null)
+
+    // Ara sunucu icin ayni secimin coroutine kullanmayan (normal thread'de calisan) hali
+    private fun proxyDash(host: String, videoId: String): String? {
+        val headers = playHeaders(host)
+        fun valid(t: String?) = t != null && t.contains("<MPD") && t.contains("<AdaptationSet") && !t.contains("NaN")
+
+        val html = YtProxy.text("https://$host/watch?v=$videoId", headers)
+            ?.replace("&amp;", "&")?.replace("\\u0026", "&")?.replace("\\/", "/")
+        if (html != null) {
+            val m = Regex("""(https?://[A-Za-z0-9.\-]+)?(/companion/api/manifest/dash/id/$videoId\?[^"'<>\s\\]+)""").find(html)
+            if (m != null) {
+                val url = m.groupValues[1].ifBlank { "https://$host" } + m.groupValues[2]
+                if (valid(YtProxy.text(url, headers))) return url
+            }
+        }
+        val plain = dashWithLocal("https://$host/api/manifest/dash/id/$videoId")
+        return if (valid(YtProxy.text(plain, headers))) plain else null
+    }
 
     private val browserUa = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
 
@@ -236,9 +252,7 @@ class YouTube : MainAPI() {
         // Yayinlama (cast) sirasinda TV telefonun 127.0.0.1 adresine erisemez, o yuzden atlanir.
         if (!isCasting) {
             for (host in instances) {
-                val local = withContext(Dispatchers.IO) {
-                    YtProxy.register(playHeaders(host)) { runBlocking { bestDash(host, data) } }
-                } ?: continue
+                val local = YtProxy.register(playHeaders(host)) { proxyDash(host, data) } ?: continue
                 callback(
                     ExtractorLink("YouTube", "YouTube", local, "", Qualities.P1080.value, false, mapOf(), null, true)
                 )
@@ -357,15 +371,23 @@ private object YtProxy {
         return s.localPort
     }
 
+    // Ag istekleri ana thread'e denk gelmesin diye havuzda calistirilir
     fun register(headers: Map<String, String>, source: () -> String?): String? = try {
-        val id = UUID.randomUUID().toString().replace("-", "")
-        val session = Session(headers, source)
-        val p = port()
-        if (load(session, id, p)) {
-            if (sessions.size > 20) sessions.clear()
-            sessions[id] = session
-            "http://127.0.0.1:$p/m/$id.mpd"
-        } else null
+        pool.submit(Callable<String?> {
+            val id = UUID.randomUUID().toString().replace("-", "")
+            val session = Session(headers, source)
+            val p = port()
+            if (load(session, id, p)) {
+                if (sessions.size > 20) sessions.clear()
+                sessions[id] = session
+                "http://127.0.0.1:$p/m/$id.mpd"
+            } else null
+        }).get()
+    } catch (_: Exception) { null }
+
+    fun text(url: String, headers: Map<String, String>): String? = try {
+        val c = open(url, headers, null)
+        if (c.responseCode == 200) c.inputStream.bufferedReader().use { it.readText() } else null
     } catch (_: Exception) { null }
 
     // Ayni kalite/dil parcasini yeni manifestte bulabilmek icin anahtar
