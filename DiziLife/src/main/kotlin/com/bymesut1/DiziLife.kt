@@ -350,7 +350,7 @@ private object DiziLifeProxy {
     private fun execOnce(cl: okhttp3.OkHttpClient, url: String, h: Map<String, String>, range: String?, v: Int): Up {
         val b = okhttp3.Request.Builder().url(url)
         for ((k, value) in h) {
-            if (v >= 2 && k.equals("Origin", true)) continue
+            if (v >= 2 && value != "null" && k.equals("Origin", true)) continue
             if (v == 3 && k.equals("Referer", true)) continue
             b.header(k, value)
         }
@@ -385,15 +385,19 @@ private object DiziLifeProxy {
         try {
             var cur = url
             var viaRedirect = false
-            var res = execOnce(cl, cur, h, range, v)
+            var hh2 = h
+            var res = execOnce(cl, cur, hh2, range, v)
             var hops = 0
             while (res.code in 301..308 && res.code != 304 && hops < 6) {
                 val loc = res.loc ?: break
                 cur = resolve(cur, loc)
                 viaRedirect = true
+                // Tarayıcı gibi: başka alan adına yönlendirilince "Origin: null" gider.
+                // Video sunucusu parçaları yalnızca bu biçimde sorunsuz veriyor.
+                if (hostOf(cur) != hostOf(url)) hh2 = h + ("Origin" to "null")
                 val hh = hostOf(cur)
                 if (hh.isNotEmpty() && mirrors.add(hh)) Log.d(TAG, "ayna kesfedildi $hh")
-                res = execOnce(cl, cur, h, range, v)
+                res = execOnce(cl, cur, hh2, range, v)
                 hops++
             }
             if (res.code >= 500 && viaRedirect) {
@@ -402,7 +406,7 @@ private object DiziLifeProxy {
                 for (m in alts) {
                     val alt = cur.replaceFirst("://$curHost", "://$m")
                     val r2: Up? = try {
-                        execOnce(cl, alt, h, range, v)
+                        execOnce(cl, alt, hh2, range, v)
                     } catch (e: InterruptedException) {
                         throw e
                     } catch (e: Exception) {
