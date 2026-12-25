@@ -1,5 +1,5 @@
 // Sürüm numarasını her güncellemede 1 artır
-version = 51
+version = 52
 
 android {
     namespace = "com.bymesut1"
