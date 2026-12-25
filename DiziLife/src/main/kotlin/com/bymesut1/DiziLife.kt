@@ -398,7 +398,7 @@ private object DiziLifeProxy {
             }
             if (res.code >= 500 && viaRedirect) {
                 val curHost = hostOf(cur)
-                val alts = mirrors.filter { it != curHost }.shuffled().take(3)
+                val alts = mirrors.filter { it != curHost }.shuffled().take(2)
                 for (m in alts) {
                     val alt = cur.replaceFirst("://$curHost", "://$m")
                     val r2: Up? = try {
@@ -425,6 +425,7 @@ private object DiziLifeProxy {
     private fun fetchRetry(sid: String, url: String, h: Map<String, String>, range: String?): Up? {
         var last: Up? = null
         val start = goodVariant[sid] ?: 0
+        var serverErrors = 0
         for (round in 0 until ROUNDS) {
             for (i in 0 until VARIANTS) {
                 val v = (start + i) % VARIANTS
@@ -444,6 +445,18 @@ private object DiziLifeProxy {
                         return r
                     }
                     last = r
+                    // 5xx sunucu arızasıdır: başlık değiştirmek işe yaramaz, kısa arayla en fazla 3 kez dene
+                    if (r.code >= 500) {
+                        if (++serverErrors >= 3) {
+                            Log.d(TAG, "sunucu hatasi ${r.code} ${url.takeLast(40)}")
+                            return r
+                        }
+                        try {
+                            Thread.sleep(700)
+                        } catch (e: InterruptedException) {
+                            return last
+                        }
+                    }
                 }
             }
             if (round < ROUNDS - 1) {
@@ -1234,6 +1247,32 @@ class DiziLife : MainAPI() {
         // Origin = oynatıcı alan adı, Referer = oynatıcı sayfası. Siteyi gönderirsek 502 dönüyor.
         val playerOrigin = Regex("""^(https?://[^/]+)""").find(iframeUrl)?.groupValues?.get(1) ?: iframeUrl
         val hdr = mapOf("User-Agent" to ua, "Referer" to iframeUrl, "Origin" to playerOrigin)
+
+        // Video sunucusu arızalıysa (5xx) bozuk bağlantı yerine açık bir uyarı göster
+        var code = 0
+        for (attempt in 0 until 3) {
+            if (attempt > 0) kotlinx.coroutines.delay(1000)
+            code = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                DiziLifeProxy.getText(master, hdr, null)
+            }?.first ?: 0
+            if (code < 500) break
+        }
+        if (code >= 500) {
+            d("video sunucusu arizali kod=$code $master")
+            callback(
+                newExtractorLink(
+                    name,
+                    "Video sunucusu arızalı ($code), sonra tekrar dene",
+                    "https://debug.invalid/x.m3u8",
+                    ExtractorLinkType.M3U8
+                ) {
+                    this.referer = ""
+                    this.quality = Qualities.Unknown.value
+                }
+            )
+            return true
+        }
+
         // Yerel proxy: 502/kopma olursa kendi içinde yeniden dener (ileri sarmada hata vermez)
         val local = DiziLifeProxy.wrap(master, hdr)
         info.append(if (local != null) "proxy " else "direkt ")
