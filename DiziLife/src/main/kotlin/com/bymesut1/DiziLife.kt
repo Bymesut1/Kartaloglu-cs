@@ -384,14 +384,12 @@ private object DiziLifeProxy {
         gate.acquire()
         try {
             var cur = url
-            var viaRedirect = false
             var hh2 = h
             var res = execOnce(cl, cur, hh2, range, v)
             var hops = 0
             while (res.code in 301..308 && res.code != 304 && hops < 6) {
                 val loc = res.loc ?: break
                 cur = resolve(cur, loc)
-                viaRedirect = true
                 // Tarayıcı gibi: başka alan adına yönlendirilince "Origin: null" gider.
                 // Video sunucusu parçaları yalnızca bu biçimde sorunsuz veriyor.
                 if (hostOf(cur) != hostOf(url)) hh2 = h + ("Origin" to "null")
@@ -399,25 +397,6 @@ private object DiziLifeProxy {
                 if (hh.isNotEmpty() && mirrors.add(hh)) Log.d(TAG, "ayna kesfedildi $hh")
                 res = execOnce(cl, cur, hh2, range, v)
                 hops++
-            }
-            if (res.code >= 500 && viaRedirect) {
-                val curHost = hostOf(cur)
-                val alts = mirrors.filter { it != curHost }.shuffled().take(2)
-                for (m in alts) {
-                    val alt = cur.replaceFirst("://$curHost", "://$m")
-                    val r2: Up? = try {
-                        execOnce(cl, alt, hh2, range, v)
-                    } catch (e: InterruptedException) {
-                        throw e
-                    } catch (e: Exception) {
-                        null
-                    }
-                    Log.d(TAG, "ayna yedek $curHost -> $m kod=${r2?.code}")
-                    if (r2 != null && r2.code < 400) {
-                        res = r2
-                        break
-                    }
-                }
             }
             return res
         } finally {
@@ -449,14 +428,15 @@ private object DiziLifeProxy {
                         return r
                     }
                     last = r
-                    // 5xx sunucu arızasıdır: başlık değiştirmek işe yaramaz, kısa arayla en fazla 3 kez dene
+                    // 5xx: kısa arayla tekrar dene (liste 3, video parçası 10 kez)
                     if (r.code >= 500) {
-                        if (++serverErrors >= 3) {
+                        val limit = if (url.substringBefore("?").endsWith(".m3u8")) 3 else 10
+                        if (++serverErrors >= limit) {
                             Log.d(TAG, "sunucu hatasi ${r.code} ${url.takeLast(40)}")
                             return r
                         }
                         try {
-                            Thread.sleep(700)
+                            Thread.sleep(500)
                         } catch (e: InterruptedException) {
                             return last
                         }
@@ -527,6 +507,30 @@ private object DiziLifeProxy {
                 }
             }
         }
+    }
+
+    /** Sunucuda açılmayan (5xx) ses listesini ana listeden çıkarır; en az bir ses kalır. */
+    private fun dropDeadAudio(sid: String, text: String, base: String, h: Map<String, String>): String {
+        if (!text.contains("#EXT-X-STREAM-INF")) return text
+        val uriRe = Regex("""URI="([^"]+)"""")
+        val audio = text.lines().filter { it.startsWith("#EXT-X-MEDIA") && it.contains("TYPE=AUDIO") }
+        if (audio.size < 2) return text
+        val checks = audio.map { line ->
+            line to pool.submit(java.util.concurrent.Callable<Boolean> {
+                val u = uriRe.find(line)?.groupValues?.get(1)
+                u == null || (fetchRetry(sid, resolve(base, u), h, null)?.code ?: 0) < 500
+            })
+        }
+        val dead = checks.filter { (_, f) ->
+            try {
+                !f.get(15, TimeUnit.SECONDS)
+            } catch (e: Exception) {
+                false
+            }
+        }.map { it.first }.toSet()
+        if (dead.isEmpty() || dead.size == audio.size) return text
+        Log.d(TAG, "acilmayan ses cikarildi: ${dead.size}")
+        return text.lines().filter { it !in dead }.joinToString("\n")
     }
 
     // ---------- Yerel sunucu ----------
@@ -606,7 +610,7 @@ private object DiziLifeProxy {
             val isPlaylist = playlistUrl ||
                 (r.body.size >= 7 && String(r.body, 0, 7, Charsets.ISO_8859_1) == "#EXTM3U")
             if (r.code == 200 && isPlaylist) {
-                val txt = rewrite(String(r.body, Charsets.UTF_8), up, port(), sid)
+                val txt = rewrite(dropDeadAudio(sid, String(r.body, Charsets.UTF_8), up, headers), up, port(), sid)
                 send(out, 200, "application/vnd.apple.mpegurl", txt.toByteArray(Charsets.UTF_8), null, headOnly)
                 return
             }
