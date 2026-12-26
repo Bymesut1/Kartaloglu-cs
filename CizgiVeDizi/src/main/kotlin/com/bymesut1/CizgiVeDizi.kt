@@ -100,8 +100,21 @@ class CizgiVeDizi : MainAPI() {
         return items
     }
 
+    // Ana sayfa HTML'i 4 bölüm için ayrı ayrı indirilmesin: 10 dakika saklanır
+    @Volatile private var homeCache: Pair<Long, String>? = null
+
+    private suspend fun homeDoc(): Document {
+        val cached = homeCache
+        if (cached != null && System.currentTimeMillis() - cached.first < 10 * 60_000L) {
+            return org.jsoup.Jsoup.parse(cached.second, "$mainUrl/")
+        }
+        val html = siteGet("$mainUrl/")
+        homeCache = System.currentTimeMillis() to html
+        return org.jsoup.Jsoup.parse(html, "$mainUrl/")
+    }
+
     private suspend fun homeSection(heading: String): List<Item> {
-        val h2 = siteDoc("$mainUrl/").select("h2").firstOrNull { it.text().trim() == heading } ?: return emptyList()
+        val h2 = homeDoc().select("h2").firstOrNull { it.text().trim() == heading } ?: return emptyList()
         var box = h2.parent()
         while (box != null && box.select("h2").size == 1) {
             val items = parseItems(box)
@@ -126,9 +139,17 @@ class CizgiVeDizi : MainAPI() {
     // Sitenin AVIF posterlerinin bir kısmını telefon çözemiyor; TMDB'den JPG al
     private val tmdbPosters = ConcurrentHashMap<String, String>()
 
+    private fun posterPrefs() = com.lagradost.cloudstream3.CommonActivity.activity
+        ?.getSharedPreferences("cizgivedizi_posters", android.content.Context.MODE_PRIVATE)
+
     private suspend fun readablePoster(item: Item, original: String?): String? {
         if (original != null && !original.substringBefore("?").endsWith(".avif", true)) return original
         tmdbPosters[item.url]?.let { return it.ifBlank { original } }
+        val saved = posterPrefs()?.getString(item.url, null)
+        if (saved != null) {
+            tmdbPosters[item.url] = saved
+            return saved.ifBlank { original }
+        }
         val type = if (item.url.contains("/film/")) "movie" else "tv"
         val query = java.net.URLEncoder.encode(item.title, "UTF-8")
         val results = tmdbGet("/search/$type", "&query=$query")?.optJSONArray("results") ?: return original
@@ -140,11 +161,12 @@ class CizgiVeDizi : MainAPI() {
         } ?: found.firstOrNull()
         val url = best?.img("poster_path", "w500")
         tmdbPosters[item.url] = url.orEmpty()
+        posterPrefs()?.edit()?.putString(item.url, url.orEmpty())?.apply()
         return url ?: original
     }
 
     private suspend fun toSearch(items: List<Item>): List<SearchResponse> =
-        items.chunked(6).flatMap { chunk ->
+        items.chunked(24).flatMap { chunk ->
             chunk.amap { item ->
                 val image = readablePoster(item, poster(item))
                 if (item.url.contains("/film/")) {
@@ -162,10 +184,14 @@ class CizgiVeDizi : MainAPI() {
         }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val started = System.currentTimeMillis()
         val (type, key) = request.data.split("|", limit = 2)
         val all = if (type == "home") homeSection(key) else categoryList(key)
+        val afterList = System.currentTimeMillis()
         val slice = all.drop((page - 1) * pageSize).take(pageSize)
-        return newHomePageResponse(request.name, toSearch(slice), hasNext = page * pageSize < all.size)
+        val cards = toSearch(slice)
+        Log.d("CVD", "ana sayfa ${request.name}: liste ${afterList - started} ms, posterler ${System.currentTimeMillis() - afterList} ms")
+        return newHomePageResponse(request.name, cards, hasNext = page * pageSize < all.size)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -460,15 +486,31 @@ class CizgiVeDizi : MainAPI() {
         val counted: (ExtractorLink) -> Unit = { count++; callback(it) }
         Log.d("CVD", "loadLinks s=$siteId b=$b sayfa=$pageUrl")
 
-        // 1) Standart kaynak listesi
-        val kind = if (isFilm) "film" else "dizi"
-        val referer = pageUrl ?: "$mainUrl/$kind/${enc(siteId)}/"
-        trySources(
-            "$mainUrl/diziyeni/video_sources.php?s=${enc(siteId)}&b=$b",
-            referer, subtitleCallback, counted, seen
-        )
+        // 0) Aynı bölüm daha önce açıldıysa aynı yerel linki ver (izin bitmişse aracı yeniler)
+        if (pageUrl != null) {
+            val old = pageSessions[pageUrl]
+            if (old != null && sessions.containsKey(old)) {
+                counted(
+                    newExtractorLink(name, name, "http://127.0.0.1:${proxyPort()}/v/$old", ExtractorLinkType.VIDEO) {
+                        quality = Qualities.P1080.value
+                    }
+                )
+                return true
+            }
+        }
 
-        // 2) Olmazsa bölüm / film sayfasının kendisini tara
+        // 1) Gizli WebView: sitenin kendi oynatıcısı gibi, saniyeler içinde video adresini yakalar
+        if (pageUrl != null) webViewFallback(pageUrl, emptyList(), counted)
+
+        // 2) WebView başarısızsa eski yöntemler
+        if (count == 0) {
+            val kind = if (isFilm) "film" else "dizi"
+            val referer = pageUrl ?: "$mainUrl/$kind/${enc(siteId)}/"
+            trySources(
+                "$mainUrl/diziyeni/video_sources.php?s=${enc(siteId)}&b=$b",
+                referer, subtitleCallback, counted, seen
+            )
+        }
         if (count == 0 && pageUrl != null) {
             val html = try {
                 siteGet(pageUrl)
@@ -485,8 +527,6 @@ class CizgiVeDizi : MainAPI() {
                 scanPage(html, pageUrl, "Kaynak", subtitleCallback, counted, seen, 0)
             }
         }
-        // 3) Son çare: sayfayı gizli WebView'da aç, video isteğini yakala
-        if (count == 0 && pageUrl != null) webViewFallback(pageUrl, playerUrls(siteId, b, pageUrl), counted)
         Log.d("CVD", "bulunan link: $count")
         return count > 0
     }
@@ -558,6 +598,7 @@ class CizgiVeDizi : MainAPI() {
     )
 
     private val sessions = ConcurrentHashMap<String, Session>()
+    private val pageSessions = ConcurrentHashMap<String, String>()
     private var server: java.net.ServerSocket? = null
 
     private fun videoHeaders(request: okhttp3.Request): Map<String, String> {
@@ -692,7 +733,7 @@ class CizgiVeDizi : MainAPI() {
             }
             // 2) olmazsa bölüm sayfasının kendisi
             if (request == null) {
-                request = captureVideo(pageUrl, "$mainUrl/", clickGate = adultConfirmed, timeoutMs = if (adultConfirmed) 45_000L else 15_000L)
+                request = captureVideo(pageUrl, "$mainUrl/", clickGate = adultConfirmed, timeoutMs = if (adultConfirmed) 45_000L else 12_000L)
                 loaded = pageUrl
             }
             // +18 onay ekranı: onayı kullanıcıya sor, kabul ederse sitedeki düğmeye bas
@@ -722,6 +763,7 @@ class CizgiVeDizi : MainAPI() {
             if (code == 200 || code == 206) {
                 val id = java.util.UUID.randomUUID().toString().replace("-", "")
                 sessions[id] = session
+                pageSessions[pageUrl] = id
                 val local = "http://127.0.0.1:${proxyPort()}/v/$id"
                 callback(
                     newExtractorLink(name, name, local, type) {
