@@ -21,7 +21,7 @@ import kotlin.coroutines.startCoroutine
 import kotlin.coroutines.suspendCoroutine
 
 class CizgiVeDizi : MainAPI() {
-    override var mainUrl = DomainAyar.url("CizgiVeDizi", "https://cizgivedizi.net")
+    override var mainUrl = DomainAyar.url("CizgiVeDizi", "https://cizgivedizi.org")
     override var name = "ÇizgiVeDizi"
     override var lang = "tr"
     override val hasMainPage = true
