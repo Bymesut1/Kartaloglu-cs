@@ -70,6 +70,8 @@ private object DiziLifeProxy {
     private val mirrors = ConcurrentHashMap.newKeySet<String>()
     // Kalite yedeği: ana listedeki video kaliteleri ve her parçanın hangi listede kaçıncı olduğu
     private val videoLists = ConcurrentHashMap<String, List<String>>()
+    private val audioLists = ConcurrentHashMap<String, List<String>>()
+    private val deadCount = ConcurrentHashMap<String, Int>()
     private val segList = ConcurrentHashMap<String, List<String>>()
     private val segPos = ConcurrentHashMap<String, Pair<String, Int>>()
     private val cache = LinkedHashMap<String, Up>(32, 0.75f, true)
@@ -292,6 +294,10 @@ private object DiziLifeProxy {
             videoLists[sid] = l.indices
                 .filter { it + 1 < l.size && l[it].startsWith("#EXT-X-STREAM-INF") }
                 .map { resolve(base, l[it + 1]) }
+            val audioUri = Regex("""URI="([^"]+)"""")
+            audioLists[sid] = l.filter { it.startsWith("#EXT-X-MEDIA") && it.contains("TYPE=AUDIO") }
+                .mapNotNull { audioUri.find(it)?.groupValues?.get(1) }
+                .map { resolve(base, it) }
         }
         val segs = ArrayList<String>()
         val out = text.lines().joinToString("\n") { line ->
@@ -442,7 +448,8 @@ private object DiziLifeProxy {
                     last = r
                     // 5xx: kısa arayla tekrar dene (liste 3, video parçası 10 kez)
                     if (r.code >= 500) {
-                        val limit = if (url.substringBefore("?").endsWith(".m3u8")) 3 else 10
+                        val bad = (segPos[url]?.first?.let { deadCount[it] } ?: 0) >= 2
+                        val limit = if (url.substringBefore("?").endsWith(".m3u8")) 3 else if (bad) 2 else 10
                         if (++serverErrors >= limit) {
                             Log.d(TAG, "sunucu hatasi ${r.code} ${url.takeLast(40)}")
                             return r
@@ -548,12 +555,13 @@ private object DiziLifeProxy {
         return text.lines().filter { it !in dead }.joinToString("\n")
     }
 
-    /** Parça bir kalitede 5xx veriyorsa aynı sıradaki parçayı diğer kaliteden alır. */
+    /** Parça 5xx veriyorsa aynı sıradaki parçayı diğer kaliteden ya da diğer ses dilinden alır. */
     private fun otherQuality(sid: String, url: String, h: Map<String, String>, range: String?): Up? {
         if (range != null) return null
         val (list, index) = segPos[url] ?: return null
-        val all = videoLists[sid] ?: return null
-        if (list !in all) return null // yalnızca görüntü parçaları
+        // görüntü parçası diğer kaliteden, ses parçası diğer dilden alınır
+        val all = listOfNotNull(videoLists[sid], audioLists[sid]).firstOrNull { list in it } ?: return null
+        deadCount[list] = (deadCount[list] ?: 0) + 1
         val count = segList[list]?.size ?: return null
         for (other in all) {
             if (other == list) continue
@@ -566,7 +574,7 @@ private object DiziLifeProxy {
             if (segs.size != count) continue
             val r = fetchRetry(sid, segs[index], h, null) ?: continue
             if (r.code == 200) {
-                Log.d(TAG, "kalite yedegi kullanildi, parca $index")
+                Log.d(TAG, "yedek parca kullanildi (kalite/ses), parca $index")
                 return r
             }
         }
