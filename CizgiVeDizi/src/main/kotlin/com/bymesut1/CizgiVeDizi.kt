@@ -1,7 +1,5 @@
 package com.bymesut1
 
-import com.bymesut1.common.DomainAyar
-
 import com.lagradost.api.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
@@ -21,13 +19,13 @@ import kotlin.coroutines.startCoroutine
 import kotlin.coroutines.suspendCoroutine
 
 class CizgiVeDizi : MainAPI() {
-    override var mainUrl = DomainAyar.url("CizgiVeDizi", "https://cizgivedizi.org")
+    override var mainUrl = "https://cizgivedizi.org"
     override var name = "ÇizgiVeDizi"
     override var lang = "tr"
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Cartoon, TvType.Anime, TvType.TvSeries, TvType.Movie)
 
-    private val videoUrl = "https://video.${DomainAyar.host("CizgiVeDizi", "https://cizgivedizi.net")}"
+    private val videoUrl get() = "https://video." + mainUrl.removePrefix("https://")
     private val tmdbKey = "000316508321ce461cf81e7c6815eec7"
     private val tmdbApi = "https://api.themoviedb.org/3"
     private val tmdbImg = "https://image.tmdb.org/t/p/"
@@ -488,7 +486,7 @@ class CizgiVeDizi : MainAPI() {
             }
         }
         // 3) Son çare: sayfayı gizli WebView'da aç, video isteğini yakala
-        if (count == 0 && pageUrl != null) webViewFallback(pageUrl, counted)
+        if (count == 0 && pageUrl != null) webViewFallback(pageUrl, playerUrls(siteId, b, pageUrl), counted)
         Log.d("CVD", "bulunan link: $count")
         return count > 0
     }
@@ -532,25 +530,29 @@ class CizgiVeDizi : MainAPI() {
         }
     }
 
-    private suspend fun captureVideo(pageUrl: String, clickGate: Boolean, timeoutMs: Long): okhttp3.Request? {
+    private suspend fun captureVideo(pageUrl: String, referer: String, clickGate: Boolean, timeoutMs: Long): okhttp3.Request? {
         // Onay düğmesine yalnızca kullanıcı onay verdiyse basılır
         val gate = if (clickGate) "document.querySelectorAll('button,a').forEach(function(b){if((b.textContent||'').indexOf('büyüğüm')>-1)b.click()});" else ""
         val resolver = WebViewResolver(
             // izin, önizleme (preview_resolve.php, /preview/), resim ve altyazı istekleri video değil
-            interceptUrl = Regex("""^https://video\.cizgivedizi\.net/(?!yetki\.php|preview)(?![^?]*/preview/)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)"""),
+            interceptUrl = Regex("""^https://video\.[a-z0-9.-]+/(?!yetki\.php|preview)(?![^?]*/preview/)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)"""),
             userAgent = null,
             useOkhttp = false,
             // script her istekte çalışır; zamanlayıcıyı bir kez kurup videoyu başlatır
-            script = "if(!window.cvdT){window.cvdT=setInterval(function(){${gate}document.querySelectorAll('iframe').forEach(function(f){try{var v=f.contentDocument.querySelector('video');v.muted=true;v.play()}catch(e){}})},1000)}",
+            script = "if(!window.cvdT){window.cvdT=setInterval(function(){" + gate +
+                "function go(d){try{var t=d.querySelector('.cvd-tanit-tamam');if(t)t.click();" +
+                "var v=d.querySelector('video');if(v&&v.paused){var c=d.getElementById('centerPlay');v.muted=true;if(c)c.click();else v.play()}}catch(e){}}" +
+                "go(document);document.querySelectorAll('iframe').forEach(function(f){try{go(f.contentDocument)}catch(e){}})},1000)}",
             timeout = timeoutMs
         )
-        return resolver.resolveUsingWebView(url = pageUrl, referer = "$mainUrl/").first
+        return resolver.resolveUsingWebView(url = pageUrl, referer = referer).first
     }
 
     // ---------------- Yerel aracı sunucu ----------------
 
     private class Session(
         val pageUrl: String,
+        val referer: String,
         @Volatile var url: String,
         @Volatile var headers: Map<String, String>,
     )
@@ -648,7 +650,7 @@ class CizgiVeDizi : MainAPI() {
             val latch = java.util.concurrent.CountDownLatch(1)
             var request: okhttp3.Request? = null
             val job: suspend () -> okhttp3.Request? = {
-                captureVideo(session.pageUrl, clickGate = adultConfirmed, timeoutMs = 20_000L)
+                captureVideo(session.pageUrl, session.referer, clickGate = adultConfirmed, timeoutMs = 20_000L)
             }
             job.startCoroutine(Continuation(EmptyCoroutineContext) { result ->
                 request = result.getOrNull()
@@ -661,20 +663,51 @@ class CizgiVeDizi : MainAPI() {
         }
     }
 
-    private suspend fun webViewFallback(pageUrl: String, callback: (ExtractorLink) -> Unit) {
+    // video_sources.php cevabından oynatıcı sayfası adresleri (sitenin iframe'e eklediği parametrelerle)
+    private suspend fun playerUrls(siteId: String, b: String, pageUrl: String): List<String> = try {
+        val body = siteGet("$mainUrl/diziyeni/video_sources.php?s=${enc(siteId)}&b=$b")
+        val arr = JSONObject(body.trim()).optJSONArray("sources") ?: JSONArray()
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val embed = o.str("embed") ?: return@mapNotNull null
+            val v = o.str("v").orEmpty()
+            fixUrl(embed) + "&sw=${System.currentTimeMillis()}&cvdsrc=${enc(v)}&cvdsrcidx=$i"
+        }
+    } catch (e: Exception) {
+        Log.d("CVD", "oynatıcı adresleri: ${e.message}")
+        emptyList()
+    }
+
+    private suspend fun webViewFallback(pageUrl: String, players: List<String>, callback: (ExtractorLink) -> Unit) {
         try {
-            var request = captureVideo(pageUrl, clickGate = adultConfirmed, timeoutMs = if (adultConfirmed) 45_000L else 15_000L)
+            var loaded = pageUrl
+            var request: okhttp3.Request? = null
+            // 1) oynatıcı sayfasını doğrudan aç: bölüm sayfasının JS'ine bağlı değil
+            for (player in players) {
+                request = captureVideo(player, pageUrl, clickGate = false, timeoutMs = 20_000L)
+                if (request != null) {
+                    loaded = player
+                    break
+                }
+            }
+            // 2) olmazsa bölüm sayfasının kendisi
+            if (request == null) {
+                request = captureVideo(pageUrl, "$mainUrl/", clickGate = adultConfirmed, timeoutMs = if (adultConfirmed) 45_000L else 15_000L)
+                loaded = pageUrl
+            }
             // +18 onay ekranı: onayı kullanıcıya sor, kabul ederse sitedeki düğmeye bas
             if (request == null && !adultConfirmed && hasAgeGate(pageUrl) && askAdult()) {
                 adultConfirmed = true
-                request = captureVideo(pageUrl, clickGate = true, timeoutMs = 45_000L)
+                request = captureVideo(pageUrl, "$mainUrl/", clickGate = true, timeoutMs = 45_000L)
+                loaded = pageUrl
             }
             if (request == null) {
                 Log.d("CVD", "webview: video isteği yakalanamadı")
                 return
             }
+            val referer = if (loaded == pageUrl) "$mainUrl/" else pageUrl
             val found = request.url.toString()
-            val session = Session(pageUrl, found, videoHeaders(request))
+            val session = Session(loaded, referer, found, videoHeaders(request))
             val type = if (found.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
 
             // Aracı sunucu videoyu alabiliyorsa onu kullan: izin bitince kendisi yeniliyor
