@@ -705,9 +705,9 @@ class CizgiVeDizi : MainAPI() {
                 Log.d("CVD", "webview: video isteği yakalanamadı")
                 return
             }
-            val referer = if (loaded == pageUrl) "$mainUrl/" else pageUrl
+            val playerReferer = if (loaded == pageUrl) "$mainUrl/" else pageUrl
             val found = request.url.toString()
-            val session = Session(loaded, referer, found, videoHeaders(request))
+            val session = Session(loaded, playerReferer, found, videoHeaders(request))
             val type = if (found.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
 
             // Aracı sunucu videoyu alabiliyorsa onu kullan: izin bitince kendisi yeniliyor
