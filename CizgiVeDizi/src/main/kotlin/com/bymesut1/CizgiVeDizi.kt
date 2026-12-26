@@ -93,11 +93,62 @@ class CizgiVeDizi : MainAPI() {
         return found.values.toList()
     }
 
-    private suspend fun categoryList(slug: String): List<Item> {
-        listCache[slug]?.let { return it }
-        val items = parseItems(siteDoc("$mainUrl/$slug"))
-        if (items.isNotEmpty()) listCache[slug] = items
+    private suspend fun categoryList(slug: String): List<Item> =
+        cachedItems("list|$slug") { parseItems(siteDoc("$mainUrl/$slug")) }
+
+    private fun background(block: suspend () -> Unit) {
+        kotlin.concurrent.thread(isDaemon = true) {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            block.startCoroutine(Continuation(EmptyCoroutineContext) { latch.countDown() })
+            latch.await()
+        }
+    }
+
+    private fun listPrefs() = com.lagradost.cloudstream3.CommonActivity.activity
+        ?.getSharedPreferences("cizgivedizi_lists", android.content.Context.MODE_PRIVATE)
+
+    private fun saveItems(key: String, items: List<Item>) {
+        val arr = JSONArray()
+        items.forEach { arr.put(JSONObject().put("t", it.title).put("u", it.url).put("p", it.poster ?: "")) }
+        listPrefs()?.edit()?.putString(key, arr.toString())?.putLong("$key#time", System.currentTimeMillis())?.apply()
+    }
+
+    private fun loadItems(key: String): Pair<Long, List<Item>>? {
+        val prefs = listPrefs() ?: return null
+        val raw = prefs.getString(key, null) ?: return null
+        return try {
+            val arr = JSONArray(raw)
+            val items = (0 until arr.length()).map {
+                val o = arr.getJSONObject(it)
+                Item(o.getString("t"), o.getString("u"), o.optString("p").ifBlank { null })
+            }
+            prefs.getLong("$key#time", 0L) to items
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private suspend fun refreshItems(key: String, fetch: suspend () -> List<Item>): List<Item> {
+        val items = fetch()
+        if (items.isNotEmpty()) {
+            listCache[key] = items
+            saveItems(key, items)
+        }
         return items
+    }
+
+    // Kayıtlı liste varsa hemen verilir; 30 dakikadan eskiyse arkada yenilenir
+    private suspend fun cachedItems(key: String, fetch: suspend () -> List<Item>): List<Item> {
+        listCache[key]?.let { return it }
+        val saved = loadItems(key)
+        if (saved != null && saved.second.isNotEmpty()) {
+            listCache[key] = saved.second
+            if (System.currentTimeMillis() - saved.first > 30 * 60_000L) {
+                background { try { refreshItems(key, fetch) } catch (e: Exception) { Log.d("CVD", "liste yenileme: ${e.message}") } }
+            }
+            return saved.second
+        }
+        return refreshItems(key, fetch)
     }
 
     // Ana sayfa HTML'i 4 bölüm için ayrı ayrı indirilmesin: 10 dakika saklanır
@@ -113,7 +164,10 @@ class CizgiVeDizi : MainAPI() {
         return org.jsoup.Jsoup.parse(html, "$mainUrl/")
     }
 
-    private suspend fun homeSection(heading: String): List<Item> {
+    private suspend fun homeSection(heading: String): List<Item> =
+        cachedItems("home|$heading") { homeSectionFetch(heading) }
+
+    private suspend fun homeSectionFetch(heading: String): List<Item> {
         val h2 = homeDoc().select("h2").firstOrNull { it.text().trim() == heading } ?: return emptyList()
         var box = h2.parent()
         while (box != null && box.select("h2").size == 1) {
@@ -165,23 +219,52 @@ class CizgiVeDizi : MainAPI() {
         return url ?: original
     }
 
-    private suspend fun toSearch(items: List<Item>): List<SearchResponse> =
-        items.chunked(24).flatMap { chunk ->
-            chunk.amap { item ->
-                val image = readablePoster(item, poster(item))
-                if (item.url.contains("/film/")) {
-                    newMovieSearchResponse(item.title, item.url, TvType.Movie) {
-                        posterUrl = image
-                        posterHeaders = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/")
+    private fun isAvif(url: String?) = url != null && url.substringBefore("?").endsWith(".avif", true)
+
+    private fun knownPoster(item: Item): String? {
+        val saved = tmdbPosters[item.url]
+            ?: posterPrefs()?.getString(item.url, null)?.also { tmdbPosters[item.url] = it }
+        return if (!saved.isNullOrBlank()) saved else item.poster
+    }
+
+    private suspend fun toSearch(items: List<Item>): List<SearchResponse> {
+        // Telefonun açamadığı (AVIF) ya da hiç olmayan posterler için TMDB'ye sor
+        val pending = items.filter {
+            (it.poster == null || isAvif(it.poster)) &&
+                tmdbPosters[it.url] == null && posterPrefs()?.getString(it.url, null) == null
+        }
+        if (pending.isNotEmpty()) {
+            val latch = java.util.concurrent.CountDownLatch(pending.size)
+            pending.forEach { item ->
+                val job: suspend () -> Unit = {
+                    try {
+                        readablePoster(item, item.poster)
+                    } catch (e: Exception) {
+                        Log.d("CVD", "poster: ${e.message}")
+                    } finally {
+                        latch.countDown()
                     }
-                } else {
-                    newTvSeriesSearchResponse(item.title, item.url, TvType.Cartoon) {
-                        posterUrl = image
-                        posterHeaders = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/")
-                    }
+                }
+                job.startCoroutine(Continuation(EmptyCoroutineContext) { })
+            }
+            // En fazla 1,5 sn beklenir; yetişmeyenler arkada bulunur ve bir sonraki açılışta hazır olur
+            latch.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+        return items.map { item ->
+            val image = knownPoster(item)
+            if (item.url.contains("/film/")) {
+                newMovieSearchResponse(item.title, item.url, TvType.Movie) {
+                    posterUrl = image
+                    posterHeaders = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/")
+                }
+            } else {
+                newTvSeriesSearchResponse(item.title, item.url, TvType.Cartoon) {
+                    posterUrl = image
+                    posterHeaders = mapOf("User-Agent" to ua, "Referer" to "$mainUrl/")
                 }
             }
         }
+    }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val started = System.currentTimeMillis()
