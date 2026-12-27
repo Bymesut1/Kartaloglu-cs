@@ -7,11 +7,6 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
@@ -1198,7 +1193,10 @@ class Webteizle : MainAPI() {
     // CloudStream'in WebViewResolver'ı .css dosyalarını engellediği için Byse sayfası açılmıyor.
     // Bu yüzden kendi görünmez WebView'imiz kullanılır: embed, sitedeki gibi iframe içinde açılır,
     // ortasındaki oynat düğmesine gerçek dokunuş gönderilir ve istenen m3u8 adresi yakalanır.
-    private suspend fun sniffByse(embed: String): Pair<String, Map<String, String>>? = withContext(Dispatchers.Main) {
+    // Not: eklenti derlemesinde kotlinx.coroutines yok; bu yüzden Handler + bekleme döngüsü kullanılır
+    private fun sniffByse(embed: String): Pair<String, Map<String, String>>? {
+        // Ana iş parçacığında beklenirse uygulama donar
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return null
         val ctx = try {
             Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null) as? android.content.Context
         } catch (e: Throwable) {
@@ -1210,81 +1208,103 @@ class Webteizle : MainAPI() {
         } catch (e: Throwable) {
             null
         }
-        val context: android.content.Context = act ?: ctx ?: return@withContext null
+        val context: android.content.Context = act ?: ctx ?: return null
 
-        val found = CompletableDeferred<Pair<String, Map<String, String>>>()
-        val web = android.webkit.WebView(context)
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val found = java.util.concurrent.atomic.AtomicReference<Pair<String, Map<String, String>>?>(null)
+        val holder = java.util.concurrent.atomic.AtomicReference<android.webkit.WebView?>(null)
         val w = 1000
         val h = 600
-        try {
-            web.settings.javaScriptEnabled = true
-            web.settings.domStorageEnabled = true
-            web.settings.mediaPlaybackRequiresUserGesture = false
-            android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
-            val agent = web.settings.userAgentString
 
-            web.webViewClient = object : android.webkit.WebViewClient() {
-                override fun shouldInterceptRequest(
-                    view: android.webkit.WebView?,
-                    request: android.webkit.WebResourceRequest?
-                ): android.webkit.WebResourceResponse? {
-                    val u = request?.url?.toString() ?: return null
-                    if (u.contains("/api/videos/")) d("byse api: ${u.substringAfter("/api/videos/").take(60)}")
-                    if (u.contains(".m3u8")) {
-                        val hd = HashMap<String, String>(request.requestHeaders)
-                        hd["User-Agent"] = agent
-                        found.complete(u to hd)
+        main.post {
+            try {
+                val web = android.webkit.WebView(context)
+                holder.set(web)
+                web.settings.javaScriptEnabled = true
+                web.settings.domStorageEnabled = true
+                web.settings.mediaPlaybackRequiresUserGesture = false
+                android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+                val agent = web.settings.userAgentString
+
+                web.webViewClient = object : android.webkit.WebViewClient() {
+                    override fun shouldInterceptRequest(
+                        view: android.webkit.WebView?,
+                        request: android.webkit.WebResourceRequest?
+                    ): android.webkit.WebResourceResponse? {
+                        val u = request?.url?.toString() ?: return null
+                        if (u.contains("/api/videos/")) d("byse api: ${u.substringAfter("/api/videos/").take(60)}")
+                        if (u.contains(".m3u8")) {
+                            val hd = HashMap<String, String>(request.requestHeaders)
+                            hd["User-Agent"] = agent
+                            found.compareAndSet(null, u to hd)
+                        }
+                        return null
                     }
-                    return null
+
+                    // Reklamlar sayfayı başka yere götüremesin
+                    override fun shouldOverrideUrlLoading(
+                        view: android.webkit.WebView?,
+                        request: android.webkit.WebResourceRequest?
+                    ): Boolean = request?.isForMainFrame == true
                 }
 
-                // Reklamlar sayfayı başka yere götüremesin
-                override fun shouldOverrideUrlLoading(
-                    view: android.webkit.WebView?,
-                    request: android.webkit.WebResourceRequest?
-                ): Boolean = request?.isForMainFrame == true
+                // Uygulama ekranının arkasına eklenir (görünmez ama sayfa gerçekten çizilir)
+                val root = act?.window?.decorView as? android.view.ViewGroup
+                root?.addView(web, 0, android.widget.FrameLayout.LayoutParams(w, h))
+                web.measure(
+                    android.view.View.MeasureSpec.makeMeasureSpec(w, android.view.View.MeasureSpec.EXACTLY),
+                    android.view.View.MeasureSpec.makeMeasureSpec(h, android.view.View.MeasureSpec.EXACTLY)
+                )
+                web.layout(0, 0, w, h)
+
+                val html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>" +
+                    "<body style='margin:0'><iframe src='$embed' allow='autoplay; encrypted-media; fullscreen' " +
+                    "style='position:fixed;top:0;left:0;width:100%;height:100%;border:0' allowfullscreen></iframe></body></html>"
+                web.loadDataWithBaseURL("$mainUrl/", html, "text/html", "utf-8", null)
+            } catch (e: Throwable) {
+                d("byse webview hata ${e.javaClass.simpleName}: ${e.message}")
             }
-
-            // Uygulama ekranının arkasına eklenir (görünmez ama sayfa gerçekten çizilir)
-            val root = act?.window?.decorView as? android.view.ViewGroup
-            root?.addView(web, 0, android.widget.FrameLayout.LayoutParams(w, h))
-            web.measure(
-                android.view.View.MeasureSpec.makeMeasureSpec(w, android.view.View.MeasureSpec.EXACTLY),
-                android.view.View.MeasureSpec.makeMeasureSpec(h, android.view.View.MeasureSpec.EXACTLY)
-            )
-            web.layout(0, 0, w, h)
-
-            val html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>" +
-                "<body style='margin:0'><iframe src='$embed' allow='autoplay; encrypted-media; fullscreen' " +
-                "style='position:fixed;top:0;left:0;width:100%;height:100%;border:0' allowfullscreen></iframe></body></html>"
-            web.loadDataWithBaseURL("$mainUrl/", html, "text/html", "utf-8", null)
-
-            withTimeoutOrNull(40_000L) {
-                delay(4000)
-                while (!found.isCompleted) {
-                    val t = android.os.SystemClock.uptimeMillis()
-                    val x = web.width / 2f
-                    val y = web.height / 2f
-                    val down = android.view.MotionEvent.obtain(t, t, android.view.MotionEvent.ACTION_DOWN, x, y, 0)
-                    web.dispatchTouchEvent(down)
-                    down.recycle()
-                    delay(80)
-                    val up = android.view.MotionEvent.obtain(t, t + 80, android.view.MotionEvent.ACTION_UP, x, y, 0)
-                    web.dispatchTouchEvent(up)
-                    up.recycle()
-                    delay(3000)
-                }
-                found.await()
-            }
-        } catch (e: Exception) {
-            if (e is java.util.concurrent.CancellationException) throw e
-            d("byse webview hata ${e.javaClass.simpleName}: ${e.message}")
-            null
-        } finally {
-            (web.parent as? android.view.ViewGroup)?.removeView(web)
-            web.stopLoading()
-            web.destroy()
         }
+
+        // Sayfanın ortasına (oynat düğmesi) gerçek dokunuş
+        fun tap() {
+            main.post {
+                val web = holder.get() ?: return@post
+                val t = android.os.SystemClock.uptimeMillis()
+                val x = web.width / 2f
+                val y = web.height / 2f
+                val down = android.view.MotionEvent.obtain(t, t, android.view.MotionEvent.ACTION_DOWN, x, y, 0)
+                web.dispatchTouchEvent(down)
+                down.recycle()
+                main.postDelayed({
+                    if (holder.get() === web) {
+                        val up = android.view.MotionEvent.obtain(t, t + 80, android.view.MotionEvent.ACTION_UP, x, y, 0)
+                        web.dispatchTouchEvent(up)
+                        up.recycle()
+                    }
+                }, 80L)
+            }
+        }
+
+        try {
+            val start = System.currentTimeMillis()
+            var nextTap = start + 4000L
+            while (found.get() == null && System.currentTimeMillis() - start < 40_000L) {
+                Thread.sleep(200L)
+                if (found.get() == null && System.currentTimeMillis() >= nextTap) {
+                    tap()
+                    nextTap += 3000L
+                }
+            }
+        } finally {
+            main.post {
+                val web = holder.getAndSet(null) ?: return@post
+                (web.parent as? android.view.ViewGroup)?.removeView(web)
+                web.stopLoading()
+                web.destroy()
+            }
+        }
+        return found.get()
     }
 
     private suspend fun extractByseWeb(embed: String, label: String, callback: (ExtractorLink) -> Unit): Boolean {
