@@ -30,7 +30,7 @@ class Webteizle : MainAPI() {
 
     // Hata ayıklama: true iken liste/arama boş döner ya da kaynak bulunamazsa sebep ekranda görünür.
     // Normal kullanımda false kalmalı.
-    private val debug = true
+    private val debug = false
     private val dbg = java.util.Collections.synchronizedList(ArrayList<String>())
     // Tanı kayıtları hem ekran hata ayıklamasına (debug=true) hem de logcat'e ("WebteizleDbg" etiketi) yazılır
     private fun d(m: String) {
