@@ -63,6 +63,7 @@ jobs:
           cp Filmmodu/build/*.cs3 out/
           cp SinemaIzle/build/*.cs3 out/
           cp HDFilmCehennemiland/build/*.cs3 out/
+          cp IzleAbi/build/*.cs3 out/
           cp HDFilmKedisi/build/*.cs3 out/
           cp Dizci/build/*.cs3 out/
           cp SinemaCC/build/*.cs3 out/
