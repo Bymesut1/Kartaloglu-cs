@@ -1166,6 +1166,7 @@ class Filmmakinesi : MainAPI() {
             "var st=0,out='';" +
             "try{var x=new XMLHttpRequest();x.open('POST'," + JSONObject.quote(path) + ",false);" +
             "x.setRequestHeader('X-Requested-With','XMLHttpRequest');" +
+            "x.setRequestHeader('X-Fm-App','2');" +
             "x.setRequestHeader('Content-Type','application/x-www-form-urlencoded; charset=UTF-8');" +
             "x.setRequestHeader('Accept','*/*');" +
             "x.send(" + JSONObject.quote(form) + ");st=x.status;out=x.responseText||'';}catch(e){}" +
@@ -1265,7 +1266,18 @@ class Filmmakinesi : MainAPI() {
         }
         val bolum = if (btn != null && btn.hasAttr("data-bolum_id")) btn.attr("data-bolum_id").trim() else ""
         // Tarayıcıdaki istek (film): post_id, watchingtimetotal, bs  -> bolum_id yalnızca bölüm sayfalarında gider
-        val form = "post_id=$postId" + (if (bolum.isNotEmpty()) "&bolum_id=$bolum" else "") + "&watchingtimetotal=0&bs=1"
+        // Site (app.js) artık X-Fm-App: 2 başlığını ve kart/kartd/gk/adr alanlarını da gönderiyor; bunlar olmadan kaynaklar boş dönüyor
+        val kartIds = ArrayList<String>()
+        val kartdIds = ArrayList<String>()
+        for (c in doc.select(".item-relative.kl[data-kid]:not(.klx)")) {
+            val kid = c.attr("data-kid")
+            if (!Regex("^\\d+$").matches(kid) || kid in kartIds || kid in kartdIds) continue
+            if (kartIds.size + kartdIds.size >= 100) break
+            if (c.attr("data-ktip") == "2") kartdIds.add(kid) else kartIds.add(kid)
+        }
+        val form = "post_id=$postId" + (if (bolum.isNotEmpty()) "&bolum_id=$bolum" else "") +
+            "&watchingtimetotal=0&bs=1&kart=" + kartIds.joinToString("%2C") +
+            "&kartd=" + kartdIds.joinToString("%2C") + "&gk=&adr="
         log("UYE istek $form")
         val host = good?.first ?: mainUrl
         val body = try {
