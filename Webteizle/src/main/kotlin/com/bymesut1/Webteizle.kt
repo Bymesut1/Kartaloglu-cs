@@ -7,6 +7,11 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
@@ -1190,58 +1195,109 @@ class Webteizle : MainAPI() {
     }
 
     // ---- Filemoon (yeni Byse): video adresi tarayıcı doğrulamasından sonra veriliyor ----
-    // Sayfa görünmez WebView'de açılır, oynat düğmesine basılır ve istenen m3u8 adresi yakalanır
-    private suspend fun extractByseWeb(embed: String, label: String, callback: (ExtractorLink) -> Unit): Boolean {
-        val origin = originOf(embed)
-        val id = Regex("""/(?:e|d|v)/([A-Za-z0-9_-]+)""").find(embed)?.groupValues?.get(1) ?: return false
-        val frame = try {
-            val h = mapOf(
-                "User-Agent" to ua,
-                "Referer" to embed,
-                "x-embed-origin" to mainUrl.substringAfter("://"),
-                "x-embed-referer" to "$mainUrl/",
-                "x-embed-parent" to embed
+    // CloudStream'in WebViewResolver'ı .css dosyalarını engellediği için Byse sayfası açılmıyor.
+    // Bu yüzden kendi görünmez WebView'imiz kullanılır: embed, sitedeki gibi iframe içinde açılır,
+    // ortasındaki oynat düğmesine gerçek dokunuş gönderilir ve istenen m3u8 adresi yakalanır.
+    private suspend fun sniffByse(embed: String): Pair<String, Map<String, String>>? = withContext(Dispatchers.Main) {
+        val ctx = try {
+            Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null) as? android.content.Context
+        } catch (e: Throwable) {
+            null
+        }
+        val act = try {
+            val c = Class.forName("com.lagradost.cloudstream3.CommonActivity")
+            c.getMethod("getActivity").invoke(c.getField("INSTANCE").get(null)) as? android.app.Activity
+        } catch (e: Throwable) {
+            null
+        }
+        val context: android.content.Context = act ?: ctx ?: return@withContext null
+
+        val found = CompletableDeferred<Pair<String, Map<String, String>>>()
+        val web = android.webkit.WebView(context)
+        val w = 1000
+        val h = 600
+        try {
+            web.settings.javaScriptEnabled = true
+            web.settings.domStorageEnabled = true
+            web.settings.mediaPlaybackRequiresUserGesture = false
+            android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+            val agent = web.settings.userAgentString
+
+            web.webViewClient = object : android.webkit.WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: android.webkit.WebView?,
+                    request: android.webkit.WebResourceRequest?
+                ): android.webkit.WebResourceResponse? {
+                    val u = request?.url?.toString() ?: return null
+                    if (u.contains("/api/videos/")) d("byse api: ${u.substringAfter("/api/videos/").take(60)}")
+                    if (u.contains(".m3u8")) {
+                        val hd = HashMap<String, String>(request.requestHeaders)
+                        hd["User-Agent"] = agent
+                        found.complete(u to hd)
+                    }
+                    return null
+                }
+
+                // Reklamlar sayfayı başka yere götüremesin
+                override fun shouldOverrideUrlLoading(
+                    view: android.webkit.WebView?,
+                    request: android.webkit.WebResourceRequest?
+                ): Boolean = request?.isForMainFrame == true
+            }
+
+            // Uygulama ekranının arkasına eklenir (görünmez ama sayfa gerçekten çizilir)
+            val root = act?.window?.decorView as? android.view.ViewGroup
+            root?.addView(web, 0, android.widget.FrameLayout.LayoutParams(w, h))
+            web.measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(w, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(h, android.view.View.MeasureSpec.EXACTLY)
             )
-            JSONObject(app.get("$origin/api/videos/$id/embed/details", headers = h, timeout = 10L).text).optString("embed_frame_url")
+            web.layout(0, 0, w, h)
+
+            val html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>" +
+                "<body style='margin:0'><iframe src='$embed' allow='autoplay; encrypted-media; fullscreen' " +
+                "style='position:fixed;top:0;left:0;width:100%;height:100%;border:0' allowfullscreen></iframe></body></html>"
+            web.loadDataWithBaseURL("$mainUrl/", html, "text/html", "utf-8", null)
+
+            withTimeoutOrNull(40_000L) {
+                delay(4000)
+                while (!found.isCompleted) {
+                    val t = android.os.SystemClock.uptimeMillis()
+                    val x = web.width / 2f
+                    val y = web.height / 2f
+                    val down = android.view.MotionEvent.obtain(t, t, android.view.MotionEvent.ACTION_DOWN, x, y, 0)
+                    web.dispatchTouchEvent(down)
+                    down.recycle()
+                    delay(80)
+                    val up = android.view.MotionEvent.obtain(t, t + 80, android.view.MotionEvent.ACTION_UP, x, y, 0)
+                    web.dispatchTouchEvent(up)
+                    up.recycle()
+                    delay(3000)
+                }
+                found.await()
+            }
         } catch (e: Exception) {
             if (e is java.util.concurrent.CancellationException) throw e
-            d("byse details hata ${e.javaClass.simpleName}")
-            ""
+            d("byse webview hata ${e.javaClass.simpleName}: ${e.message}")
+            null
+        } finally {
+            (web.parent as? android.view.ViewGroup)?.removeView(web)
+            web.stopLoading()
+            web.destroy()
         }
-        val click = "(function(){if(window.__wt)return;window.__wt=1;setInterval(function(){" +
-            "var b=document.querySelector('.captcha-gate__play');if(b)b.click();" +
-            "var v=document.querySelector('video');if(v&&v.paused){v.muted=true;v.play();}},900);})();"
+    }
 
-        // Önce asıl oynatıcı çerçevesi, olmazsa dış sayfa
-        for ((page, ref) in listOf(frame to embed, embed to "$mainUrl/")) {
-            if (!page.startsWith("http")) continue
-            val res = try {
-                app.get(
-                    page,
-                    referer = ref,
-                    interceptor = WebViewResolver(
-                        Regex(""".*\.m3u8.*"""),
-                        userAgent = null,
-                        useOkhttp = false,
-                        script = click,
-                        timeout = 22_000L
-                    ),
-                    timeout = 35L
-                )
-            } catch (e: Exception) {
-                if (e is java.util.concurrent.CancellationException) throw e
-                d("byse webview ${e.javaClass.simpleName}")
-                continue
-            }
-            val m3u8 = res.url
-            if (!m3u8.contains(".m3u8")) {
-                d("byse webview m3u8 yakalanamadı: ${page.take(60)}")
-                continue
-            }
-            val webUa = res.okhttpResponse.request.header("User-Agent") ?: ua
-            if (emitHls(m3u8, label, "Filemoon", originOf(page), callback, webUa)) return true
+    private suspend fun extractByseWeb(embed: String, label: String, callback: (ExtractorLink) -> Unit): Boolean {
+        val hit = sniffByse(embed)
+        if (hit == null) {
+            d("byse m3u8 yakalanamadı: ${embed.take(70)}")
+            return false
         }
-        return false
+        val (m3u8, hd) = hit
+        val origin = hd["Origin"]?.takeIf { it.startsWith("http") }
+            ?: hd["Referer"]?.takeIf { it.startsWith("http") }?.let { originOf(it) }
+            ?: originOf(embed)
+        return emitHls(m3u8, label, "Filemoon", origin, callback, hd["User-Agent"] ?: ua)
     }
 
     // Hazır CloudStream çözücüleri (diğer kaynaklar için yedek)
@@ -1334,7 +1390,7 @@ class Webteizle : MainAPI() {
                 u.contains("dzen.", true) -> extractDzen(u, label, callback)
                 // Filemoon/Byse: hazır CloudStream çözücüsü eski kaldığı için açılmayan, kalitesiz bir
                 // "Filemoon" bağlantısı üretiyordu; sadece kendi çözücümüz kullanılır
-                moonHint -> extractByseWeb(u, label, callback) || extractMoon(u, label, callback)
+                moonHint -> if (u.contains("byse", true)) extractByseWeb(u, label, callback) else extractMoon(u, label, callback)
                 else -> viaExtractor(u, label, subtitleCallback, callback) || extractMoon(u, label, callback)
             }
         } catch (e: Exception) {
