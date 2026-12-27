@@ -1,5 +1,5 @@
 // Sürüm numarası: her güncellemede 1 artır (artmazsa güncelleme sayılmaz)
-version = 14
+version = 15
 
 android {
     namespace = "com.bymesut1"
