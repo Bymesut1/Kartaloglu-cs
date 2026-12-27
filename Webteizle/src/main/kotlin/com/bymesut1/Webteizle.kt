@@ -602,11 +602,16 @@ class Webteizle : MainAPI() {
 
     // vidmoly('58b4n33oez93','rv1') gibi satırdan oynatıcı adresi üretir
     private fun embedFromFn(kind: String, id: String): String? {
+        // Pixel: doğrudan Pixeldrain dosyası
+        if (kind.contains("pixel")) return "https://pixeldrain.com/u/${id.substringBefore('|')}"
+        // Filemoon: alan adı sık değişir, güncel olanı sitenin player.js dosyasından alınır
+        if (kind.contains("moon") || kind.contains("byse")) {
+            val pre = playerMap?.get(kind)?.takeIf { it.startsWith("http") } ?: "https://byseraguci.com/e/"
+            return pre + id
+        }
         val direct = when {
             kind.contains("vidmoly") -> "https://vidmoly.biz/embed-$id.html"
             kind.startsWith("ok") -> "https://ok.ru/videoembed/$id"
-            kind.contains("pixel") -> "https://pixeldrain.com/u/$id"
-            kind.contains("moon") || kind.contains("byse") -> "https://bysezoxexe.com/e/$id"
             else -> null
         }
         val proxy = playerMap?.get(kind)?.let { abs(it + id) }
@@ -719,9 +724,10 @@ class Webteizle : MainAPI() {
         label: String,
         src: String,
         origin: String,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        agent: String = ua
     ): Boolean {
-        val headers = mapOf("User-Agent" to ua, "Referer" to "$origin/", "Origin" to origin)
+        val headers = mapOf("User-Agent" to agent, "Referer" to "$origin/", "Origin" to origin)
         val (alive, q) = probeHls(m3u8, headers)
         if (!alive) {
             d("$src ölü bağlantı atlandı: ${m3u8.take(100)}")
@@ -1080,6 +1086,164 @@ class Webteizle : MainAPI() {
         return ok
     }
 
+    // ---- Pixeldrain: dosya doğrudan /api/file/<ID> adresinden oynar ----
+    // Referer pixeldrain olmalı; başka siteden gelen istekler engelleniyor
+    private suspend fun extractPixeldrain(u: String, label: String, callback: (ExtractorLink) -> Unit): Boolean {
+        val id = Regex("""(?:pixeldrain\.[a-z]+/(?:u|api/file)/|pixel\.asp\?v=)([A-Za-z0-9_-]+)""")
+            .find(u)?.groupValues?.get(1) ?: return false
+        val page = "https://pixeldrain.com/u/$id"
+        var q: Int? = null
+        try {
+            val info = JSONObject(
+                app.get("https://pixeldrain.com/api/file/$id/info", headers = mapOf("User-Agent" to ua), referer = page, timeout = 8L).text
+            )
+            if (info.has("success") && !info.optBoolean("success")) {
+                d("pixel dosya yok: ${info.optString("value")}")
+                return false
+            }
+            q = Regex("""(2160|1440|1080|720|480)p""").find(info.optString("name"))?.groupValues?.get(1)?.toIntOrNull()
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
+            d("pixel info hata ${e.javaClass.simpleName}")
+        }
+        val h = mapOf("User-Agent" to ua, "Referer" to page)
+        callback(
+            newExtractorLink(name, "$label - Pixeldrain${if (q != null) " (${q}p)" else ""}", "https://pixeldrain.com/api/file/$id", ExtractorLinkType.VIDEO) {
+                this.referer = page
+                this.quality = q ?: Qualities.Unknown.value
+                this.headers = h
+            }
+        )
+        return true
+    }
+
+    // ---- FHD (fhdplay): <imdb>.json içinde oynatma listeleri ve altyazılar base64 olarak gelir ----
+    // Gerçek bir m3u8 adresi olmadığı için listeler telefon içindeki küçük sunucudan (127.0.0.1) verilir
+    private suspend fun extractFhd(
+        u: String,
+        label: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val imdb = Regex("""imdbid=(tt\d+)""").find(u)?.groupValues?.get(1) ?: return false
+        val origin = originOf(u)
+        val json = try {
+            JSONObject(app.get("$origin/$imdb.json", headers = mapOf("User-Agent" to ua, "Accept" to "application/json"), referer = u, timeout = 20L).text)
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
+            d("fhd json hata ${e.javaClass.simpleName}")
+            return false
+        }
+        val sources = json.optJSONArray("sources") ?: return false
+        var ok = false
+        for (i in 0 until sources.length()) {
+            val src = sources.optJSONObject(i) ?: continue
+            val files = src.optJSONObject("files") ?: continue
+            val master = src.optString("master").ifBlank { "master.m3u8" }
+            if (!files.has(master)) continue
+            val dir = "$imdb/$i"
+            var masterUrl: String? = null
+            val keys = files.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                var bytes = try {
+                    android.util.Base64.decode(files.getString(key), android.util.Base64.DEFAULT)
+                } catch (e: Exception) {
+                    continue
+                }
+                if (key == master) {
+                    // 1080p için yazılan uçuk BANDWIDTH değeri oynatıcıyı düşük kaliteye zorlar
+                    val fixed = Regex("""BANDWIDTH=(\d+)""").replace(String(bytes, Charsets.UTF_8)) {
+                        val v = it.groupValues[1].toLongOrNull() ?: 0L
+                        if (v > 20_000_000L) "BANDWIDTH=5000000" else it.value
+                    }
+                    bytes = fixed.toByteArray(Charsets.UTF_8)
+                }
+                val url = WebteizleLocal.put("$dir/$key", bytes, "application/vnd.apple.mpegurl")
+                if (key == master) masterUrl = url
+            }
+            val subs = src.optJSONArray("subtitles") ?: json.optJSONArray("subtitles")
+            if (subs != null) {
+                for (j in 0 until subs.length()) {
+                    val o = subs.optJSONObject(j) ?: continue
+                    val bytes = try {
+                        android.util.Base64.decode(o.getString("b64"), android.util.Base64.DEFAULT)
+                    } catch (e: Exception) {
+                        continue
+                    }
+                    val url = WebteizleLocal.put("$dir/sub$j.vtt", bytes, "text/vtt; charset=utf-8")
+                    subtitleCallback(newSubtitleFile(o.optString("label").ifBlank { o.optString("srclang") }, url))
+                }
+            }
+            val link = masterUrl ?: continue
+            val h = mapOf("User-Agent" to ua, "Origin" to origin)
+            callback(
+                newExtractorLink(name, "$label - FHD", link, ExtractorLinkType.M3U8) {
+                    this.referer = ""
+                    this.quality = 1080
+                    this.headers = h
+                }
+            )
+            ok = true
+        }
+        return ok
+    }
+
+    // ---- Filemoon (yeni Byse): video adresi tarayıcı doğrulamasından sonra veriliyor ----
+    // Sayfa görünmez WebView'de açılır, oynat düğmesine basılır ve istenen m3u8 adresi yakalanır
+    private suspend fun extractByseWeb(embed: String, label: String, callback: (ExtractorLink) -> Unit): Boolean {
+        val origin = originOf(embed)
+        val id = Regex("""/(?:e|d|v)/([A-Za-z0-9_-]+)""").find(embed)?.groupValues?.get(1) ?: return false
+        val frame = try {
+            val h = mapOf(
+                "User-Agent" to ua,
+                "Referer" to embed,
+                "x-embed-origin" to mainUrl.substringAfter("://"),
+                "x-embed-referer" to "$mainUrl/",
+                "x-embed-parent" to embed
+            )
+            JSONObject(app.get("$origin/api/videos/$id/embed/details", headers = h, timeout = 10L).text).optString("embed_frame_url")
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
+            d("byse details hata ${e.javaClass.simpleName}")
+            ""
+        }
+        val click = "(function(){if(window.__wt)return;window.__wt=1;setInterval(function(){" +
+            "var b=document.querySelector('.captcha-gate__play');if(b)b.click();" +
+            "var v=document.querySelector('video');if(v&&v.paused){v.muted=true;v.play();}},900);})();"
+
+        // Önce asıl oynatıcı çerçevesi, olmazsa dış sayfa
+        for ((page, ref) in listOf(frame to embed, embed to "$mainUrl/")) {
+            if (!page.startsWith("http")) continue
+            val res = try {
+                app.get(
+                    page,
+                    referer = ref,
+                    interceptor = WebViewResolver(
+                        Regex(""".*\.m3u8.*"""),
+                        userAgent = null,
+                        useOkhttp = false,
+                        script = click,
+                        timeout = 22_000L
+                    ),
+                    timeout = 35L
+                )
+            } catch (e: Exception) {
+                if (e is java.util.concurrent.CancellationException) throw e
+                d("byse webview ${e.javaClass.simpleName}")
+                continue
+            }
+            val m3u8 = res.url
+            if (!m3u8.contains(".m3u8")) {
+                d("byse webview m3u8 yakalanamadı: ${page.take(60)}")
+                continue
+            }
+            val webUa = res.okhttpResponse.request.header("User-Agent") ?: ua
+            if (emitHls(m3u8, label, "Filemoon", originOf(page), callback, webUa)) return true
+        }
+        return false
+    }
+
     // Hazır CloudStream çözücüleri (diğer kaynaklar için yedek)
     private suspend fun viaExtractor(
         u: String,
@@ -1161,13 +1325,16 @@ class Webteizle : MainAPI() {
         return try {
             when {
                 u.contains("vidmoly", true) -> extractVidmoly(u, label, callback)
+                u.contains("fhdplay", true) || u.contains("player?imdbid=", true) ->
+                    extractFhd(u, label, subtitleCallback, callback)
+                u.contains("pixeldrain", true) || u.contains("pixel.asp", true) -> extractPixeldrain(u, label, callback)
                 // Netu (hqq) oynatıcısı çözülemiyor
                 u.contains("hqq.", true) || u.contains("netu.", true) -> false
                 u.contains("ok.ru", true) -> extractOkRu(u, label, callback) || viaExtractor(u, label, subtitleCallback, callback)
                 u.contains("dzen.", true) -> extractDzen(u, label, callback)
                 // Filemoon/Byse: hazır CloudStream çözücüsü eski kaldığı için açılmayan, kalitesiz bir
                 // "Filemoon" bağlantısı üretiyordu; sadece kendi çözücümüz kullanılır
-                moonHint -> extractMoon(u, label, callback)
+                moonHint -> extractByseWeb(u, label, callback) || extractMoon(u, label, callback)
                 else -> viaExtractor(u, label, subtitleCallback, callback) || extractMoon(u, label, callback)
             }
         } catch (e: Exception) {
@@ -1391,5 +1558,58 @@ class Webteizle : MainAPI() {
             return false
         }
         return true
+    }
+}
+
+// FHD kaynağının oynatma listelerini ve altyazılarını telefon içinden sunan küçük sunucu
+private object WebteizleLocal {
+    private val data = ConcurrentHashMap<String, Pair<ByteArray, String>>()
+    private var server: java.net.ServerSocket? = null
+
+    @Synchronized
+    private fun port(): Int {
+        server?.let { if (!it.isClosed) return it.localPort }
+        val s = java.net.ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
+        server = s
+        kotlin.concurrent.thread(isDaemon = true) {
+            while (!s.isClosed) {
+                try {
+                    val c = s.accept()
+                    kotlin.concurrent.thread(isDaemon = true) { serve(c) }
+                } catch (e: Exception) {
+                }
+            }
+        }
+        return s.localPort
+    }
+
+    fun put(path: String, bytes: ByteArray, type: String): String {
+        if (data.size > 200) data.clear()
+        data["/$path"] = bytes to type
+        return "http://127.0.0.1:${port()}/$path"
+    }
+
+    private fun serve(c: java.net.Socket) {
+        try {
+            c.use { sock ->
+                sock.soTimeout = 10_000
+                val reader = sock.getInputStream().bufferedReader()
+                val first = reader.readLine() ?: return
+                while (!reader.readLine().isNullOrEmpty()) {
+                }
+                val method = first.substringBefore(' ')
+                val raw = first.substringAfter(' ').substringBefore(' ').substringBefore('?')
+                val item = data[raw] ?: data[java.net.URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8")]
+                val body = item?.first ?: ByteArray(0)
+                val head = "HTTP/1.1 ${if (item != null) "200 OK" else "404 Not Found"}\r\n" +
+                    "Content-Type: ${item?.second ?: "text/plain"}\r\n" +
+                    "Content-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                val out = sock.getOutputStream()
+                out.write(head.toByteArray())
+                if (method != "HEAD") out.write(body)
+                out.flush()
+            }
+        } catch (e: Exception) {
+        }
     }
 }
