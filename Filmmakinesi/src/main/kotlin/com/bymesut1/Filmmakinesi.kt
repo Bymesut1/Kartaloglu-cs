@@ -1037,7 +1037,7 @@ class Filmmakinesi : MainAPI() {
         // yalnızca bu istek hiç kaynak getirmezse kullanılır; eski WebView yolu (DUAL Close) son yedektir.
         var fromApi = false
         val api = try {
-            uyeKontrolParts(res.text)
+            uyeKontrolParts(res.text, try { pathOf(data) } catch (e: Exception) { null })
         } catch (e: java.util.concurrent.CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1155,21 +1155,27 @@ class Filmmakinesi : MainAPI() {
     //   POST /ajax/uyekontrol/  post_id=<film id>&watchingtimetotal=0&bs=1   (X-Requested-With: XMLHttpRequest)
     // Yanıt JSON'unda oynatici_link (iframe) ve oynatici_sekmeler (Close / Rapid düğmeleri, data-video_url dolu)
     // geliyor. WebView'de jQuery çalışmadığı için düğmeler hep boş kalıyordu; isteği biz doğrudan yapıyoruz.
-    private suspend fun wvPost(host: String, path: String, form: String): String? {
-        val ckey = "POST|$host$path|$form"
+    private suspend fun wvPost(host: String, path: String, form: String, referer: String? = null): String? {
+        val ckey = "POST|$host$path|$form|${referer.orEmpty()}"
         wvCache[ckey]?.let { if (System.currentTimeMillis() - it.first < 60_000L) return it.second.text }
         val script = "(function(){try{" +
             "if(window.__fmPOk){return window.__fmPOk;}" +
             "var now=Date.now();" +
             "if(window.__fmPT&&now-window.__fmPT<1500){return window.__fmPLast||'0||';}" +
             "window.__fmPT=now;" +
+            // Site artık Referer'ın izlenen film/bölüm sayfası olmasını istiyor (tarayıcıda öyle); çapa sayfası robots.txt olduğundan
+            // belge adresini history.replaceState ile film sayfasına çeviriyoruz (aynı origin) -> XHR Referer'ı doğru gider.
+            (if (referer != null) "try{history.replaceState(null,''," + JSONObject.quote(referer) + ");}catch(e){}" else "") +
             "var st=0,out='';" +
-            "try{var x=new XMLHttpRequest();x.open('POST'," + JSONObject.quote(path) + ",false);" +
+            "function go(){try{var x=new XMLHttpRequest();x.open('POST'," + JSONObject.quote(path) + ",false);" +
             "x.setRequestHeader('X-Requested-With','XMLHttpRequest');" +
             "x.setRequestHeader('X-Fm-App','2');" +
             "x.setRequestHeader('Content-Type','application/x-www-form-urlencoded; charset=UTF-8');" +
             "x.setRequestHeader('Accept','*/*');" +
-            "x.send(" + JSONObject.quote(form) + ");st=x.status;out=x.responseText||'';}catch(e){}" +
+            "x.send(" + JSONObject.quote(form) + ");st=x.status;out=x.responseText||'';}catch(e){}}" +
+            "go();" +
+            // İlk yanıt kaynaksızsa (oturum belirteci henüz '.k' değil) bir kez daha dene
+            (if (referer != null) "if(st>=200&&st<300&&out.indexOf('\"oynatici_durum\":\"0\"')>=0){go();}" else "") +
             "var res=st+'|'+(navigator.userAgent||'')+'|'+out;window.__fmPLast=res;" +
             "if(st>=200&&st<300&&out.indexOf('result_code')>=0){window.__fmPOk=res;" +
             "setTimeout(function(){try{new Image().src='/__fm_done__?'+Date.now();}catch(e){}},50);}" +
@@ -1232,7 +1238,10 @@ class Filmmakinesi : MainAPI() {
                 log("POST WV kod=$code len=${body.length} anchor=$anchor $path")
                 if (code in 200..299 && body.contains("result_code")) {
                     wvCleared = true
-                    wvCache[ckey] = Pair(System.currentTimeMillis(), SiteResp(code, body))
+                    // Kaynaksız (oynatici_durum=0) yanıt önbelleğe alınmaz: tekrar denenebilsin
+                    if (referer == null || !body.contains("\"oynatici_durum\":\"0\"")) {
+                        wvCache[ckey] = Pair(System.currentTimeMillis(), SiteResp(code, body))
+                    }
                     return body
                 }
                 log("POST WV gövde: " + body.take(160).replace(Regex("\\s+"), " "))
@@ -1248,7 +1257,7 @@ class Filmmakinesi : MainAPI() {
     }
 
     // Film / bölüm sayfasından post_id (ve varsa bolum_id) alıp uyekontrol isteğini yapar; (etiket, embed adresi) listesi döner
-    private suspend fun uyeKontrolParts(html: String): List<Pair<String, String>> {
+    private suspend fun uyeKontrolParts(html: String, pagePath: String? = null): List<Pair<String, String>> {
         val doc = Jsoup.parse(html)
         val btn = doc.selectFirst(".uye-liste-button .btn-dahasonra")
         var postId = btn?.attr("data-post_id")?.trim().orEmpty()
@@ -1281,7 +1290,7 @@ class Filmmakinesi : MainAPI() {
         log("UYE istek $form")
         val host = good?.first ?: mainUrl
         val body = try {
-            wvPost(host, "/ajax/uyekontrol/", form)
+            wvPost(host, "/ajax/uyekontrol/", form, pagePath)
         } catch (e: java.util.concurrent.CancellationException) {
             throw e
         } catch (e: Exception) {
