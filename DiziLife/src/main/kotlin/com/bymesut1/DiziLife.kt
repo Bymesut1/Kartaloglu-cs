@@ -449,7 +449,7 @@ private object DiziLifeProxy {
                     // 5xx: kısa arayla tekrar dene (liste 3, video parçası 10 kez)
                     if (r.code >= 500) {
                         val bad = (segPos[url]?.first?.let { deadCount[it] } ?: 0) >= 2
-                        val limit = if (url.substringBefore("?").endsWith(".m3u8")) 3 else if (bad) 2 else 10
+                        val limit = if (url.substringBefore("?").endsWith(".m3u8")) 3 else if (bad) 2 else 5
                         if (++serverErrors >= limit) {
                             Log.d(TAG, "sunucu hatasi ${r.code} ${url.takeLast(40)}")
                             return r
@@ -483,7 +483,9 @@ private object DiziLifeProxy {
             mine = true
             java.util.concurrent.FutureTask<Up?>(java.util.concurrent.Callable<Up?> {
                 val first = fetchRetry(sid, url, h, range)
-                if (first != null && first.code >= 500) otherQuality(sid, url, h, range) ?: first else first
+                if (first != null && first.code >= 500)
+                    otherQuality(sid, url, h, range) ?: neighbor(sid, url, h, range) ?: first
+                else first
             })
         }
         if (mine) {
@@ -575,6 +577,25 @@ private object DiziLifeProxy {
             val r = fetchRetry(sid, segs[index], h, null) ?: continue
             if (r.code == 200) {
                 Log.d(TAG, "yedek parca kullanildi (kalite/ses), parca $index")
+                return r
+            }
+        }
+        return null
+    }
+
+    /**
+     * Parça hiçbir kalite/dilde gelmiyorsa komşu parçayı verir: video durmaz,
+     * yaklaşık 10 saniyelik bir atlama ya da tekrar olur.
+     */
+    private fun neighbor(sid: String, url: String, h: Map<String, String>, range: String?): Up? {
+        if (range != null) return null
+        val (list, index) = segPos[url] ?: return null
+        val segs = segList[list] ?: return null
+        for (i in intArrayOf(index + 1, index + 2, index - 1)) {
+            val next = segs.getOrNull(i) ?: continue
+            val r = fetchRetry(sid, next, h, null) ?: continue
+            if (r.code == 200) {
+                Log.d(TAG, "bozuk parca atlandi: $index yerine $i")
                 return r
             }
         }
