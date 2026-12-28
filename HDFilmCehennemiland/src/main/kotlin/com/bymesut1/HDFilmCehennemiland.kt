@@ -227,8 +227,9 @@ private class HdSp(val sp: String, val spT: Long) {
     }
 }
 
-// Oynatma sırasında her manifest isteğine taze X-Sp basmak için: master adresi -> üretici
-private val hdSpByMaster = java.util.concurrent.ConcurrentHashMap<String, HdSp>()
+// Oynatma sırasında interceptor'ın kullanacağı bilgiler: master adresi -> oturum
+private class HdPlay(val gen: HdSp?, val referer: String, val cookie: String?)
+private val hdPlayByMaster = java.util.concurrent.ConcurrentHashMap<String, HdPlay>()
 
 // base64(a) XOR base64(k) -> metin  (SPG.cerceve / SPG.isin bu biçimi kullanıyor)
 private fun hdXor(a: String, k: String): String? = try {
@@ -330,12 +331,15 @@ private suspend fun hdEmitProtected(
     if (HD_DEBUG) hdLogBody("MANIFESTGOVDE", body, 4000)
 
     val height = Regex("""RESOLUTION=\d+x(\d+)""").findAll(body).mapNotNull { it.groupValues[1].toIntOrNull() }.maxOrNull()
-    val finalHdr = mk(usedRef, usedSp)
-    if (usedSp) spGen?.let { hdSpByMaster[master] = it }
+    // Sabit başlıklar video parçalarının sunucusuna da gider. Tarayıcı oraya yalnızca kök adresi
+    // Referer olarak yollar, çerez yollamaz; tam sayfa adresi ve çerez interceptor'da eklenir.
+    val playRef = "$origin/"
+    val finalHdr = LinkedHashMap(mk(playRef, usedSp)).apply { remove("Cookie") }
+    hdPlayByMaster[master] = HdPlay(if (usedSp) spGen else null, usedRef, cookie)
     hdLog("MANIFEST emit $master başlıklar=${finalHdr.keys.joinToString(",")}")
     callback(
         newExtractorLink(name, name, master, ExtractorLinkType.M3U8) {
-            this.referer = usedRef
+            this.referer = playRef
             this.headers = finalHdr
             this.quality = height ?: Qualities.Unknown.value
         }
@@ -1116,18 +1120,34 @@ class HDFilmCehennemiland : MainAPI() {
         return false
     }
 
-    // setplay/fastplay manifest istekleri (master, görüntü, ses, altyazı listeleri) taze X-Sp ister.
-    // Video parçaları başka sunucudadır, onlara dokunulmaz.
+    // Manifest sunucusu (setplay/fastplay): taze X-Sp, sayfa Referer'ı ve çerez.
+    // Video parçalarının sunucusu: yalnızca tarayıcının yolladığı sade başlıklar.
     override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor? {
-        val gen = hdSpByMaster[extractorLink.url] ?: return null
+        val play = hdPlayByMaster[extractorLink.url] ?: return null
         val host = runCatching { URI(extractorLink.url).host }.getOrNull() ?: return null
+        val origin = hdOrigin(extractorLink.url)
+        hdLog("interceptor kuruldu: $host")
         return Interceptor { chain ->
             val req = chain.request()
-            if (req.url.host == host) {
-                chain.proceed(req.newBuilder().header("X-Sp", gen.header()).build())
+            val own = req.url.host == host
+            val b = req.newBuilder().header("User-Agent", HD_UA)
+            if (own) {
+                b.header("Referer", play.referer)
+                play.gen?.let { b.header("X-Sp", it.header()) }
+                if (!play.cookie.isNullOrBlank()) b.header("Cookie", play.cookie)
             } else {
-                chain.proceed(req)
+                b.header("Referer", "$origin/").header("Origin", origin)
+                b.removeHeader("X-Sp").removeHeader("Cookie")
             }
+            var res = chain.proceed(b.build())
+            hdLog("OYNATMA ${res.code} ${req.url.host} ${req.url.encodedPath}")
+            // Parça sunucusu reddederse Referer/Origin olmadan bir kez daha dene
+            if (!own && res.code == 403) {
+                res.close()
+                res = chain.proceed(b.removeHeader("Referer").removeHeader("Origin").build())
+                hdLog("OYNATMA (refererssız) ${res.code} ${req.url.host} ${req.url.encodedPath}")
+            }
+            res
         }
     }
 
