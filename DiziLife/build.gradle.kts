@@ -1,5 +1,5 @@
 // Sürüm numarası: her güncellemede 1 artır
-version = 23
+version = 24
 
 cloudstream {
     description = "DiziLife - film ve dizi (Türkçe dublaj / altyazı)"
