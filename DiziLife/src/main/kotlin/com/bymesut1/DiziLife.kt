@@ -693,7 +693,7 @@ private object DiziLifeProxy {
 }
 
 class DiziLife : MainAPI() {
-    override var mainUrl = DomainAyar.url("DiziLife", "https://dizi91.life")
+    override var mainUrl = DomainAyar.url("DiziLife", "https://dizi92.life")
     override var name = "DiziLife"
     override var lang = "tr"
     override val hasMainPage = true
