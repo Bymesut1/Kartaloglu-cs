@@ -15,6 +15,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import com.lagradost.nicehttp.NiceResponse
+import okhttp3.Interceptor
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicInteger
 import org.jsoup.nodes.Document
@@ -226,6 +227,9 @@ private class HdSp(val sp: String, val spT: Long) {
     }
 }
 
+// Oynatma sırasında her manifest isteğine taze X-Sp basmak için: master adresi -> üretici
+private val hdSpByMaster = java.util.concurrent.ConcurrentHashMap<String, HdSp>()
+
 // base64(a) XOR base64(k) -> metin  (SPG.cerceve / SPG.isin bu biçimi kullanıyor)
 private fun hdXor(a: String, k: String): String? = try {
     val x = android.util.Base64.decode(a.replace("\\/", "/"), android.util.Base64.DEFAULT)
@@ -282,7 +286,8 @@ private suspend fun hdEmitProtected(
     referers: List<String>,
     spGen: HdSp?,
     callback: (ExtractorLink) -> Unit,
-    note: (String) -> Unit
+    note: (String) -> Unit,
+    cookie: String? = null
 ): Boolean {
     val origin = hdOrigin(pageUrl)
     fun mk(ref: String, withSp: Boolean): Map<String, String> {
@@ -292,6 +297,7 @@ private suspend fun hdEmitProtected(
         m["Origin"] = origin
         m["Accept"] = "*/*"
         m["Accept-Language"] = "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7"
+        if (!cookie.isNullOrBlank()) m["Cookie"] = cookie
         if (withSp) spGen?.let { m["X-Sp"] = it.header() }
         return m
     }
@@ -325,6 +331,7 @@ private suspend fun hdEmitProtected(
 
     val height = Regex("""RESOLUTION=\d+x(\d+)""").findAll(body).mapNotNull { it.groupValues[1].toIntOrNull() }.maxOrNull()
     val finalHdr = mk(usedRef, usedSp)
+    if (usedSp) spGen?.let { hdSpByMaster[master] = it }
     hdLog("MANIFEST emit $master başlıklar=${finalHdr.keys.joinToString(",")}")
     callback(
         newExtractorLink(name, name, master, ExtractorLinkType.M3U8) {
@@ -452,6 +459,20 @@ private suspend fun hdResolveSetPlay(
     }
     val t2 = hdExpand(r2.text) + hdXorAll(r2.text)
     hdSubs(t2, subtitleCallback)
+
+    // FastPlay açılmayınca (520) sitenin geçtiği yedek oynatıcı: window.STP.stream = "manifest.php?t=..."
+    val stream2 = Regex("""\bstream\s*:\s*"([^"]+)"""").find(r2.text)?.groupValues?.get(1)?.replace("\\/", "/")
+    if (stream2 != null) {
+        val abs = runCatching { URI(u2).resolve(stream2).toString() }.getOrNull()
+        hdLog("SETPLAY nb2 STP.stream -> $abs")
+        if (abs != null) {
+            val ck = r2.cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            val ok = hdEmitProtected(
+                name, abs, u2, listOf(u2, "${hdOrigin(url)}/"), hdParseSp(r2.text), callback, note, ck
+            )
+            if (ok) return true
+        }
+    }
     val media = hdPickMedia(t2)
     hdLog("SETPLAY nb2 kod=${r2.code} uzunluk=${r2.text.length} medya=$media")
     if (media != null) {
@@ -1093,6 +1114,21 @@ class HDFilmCehennemiland : MainAPI() {
             return viaWebView(name, url, referer, callback)
         }
         return false
+    }
+
+    // setplay/fastplay manifest istekleri (master, görüntü, ses, altyazı listeleri) taze X-Sp ister.
+    // Video parçaları başka sunucudadır, onlara dokunulmaz.
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor? {
+        val gen = hdSpByMaster[extractorLink.url] ?: return null
+        val host = runCatching { URI(extractorLink.url).host }.getOrNull() ?: return null
+        return Interceptor { chain ->
+            val req = chain.request()
+            if (req.url.host == host) {
+                chain.proceed(req.newBuilder().header("X-Sp", gen.header()).build())
+            } else {
+                chain.proceed(req)
+            }
+        }
     }
 
     override suspend fun loadLinks(
