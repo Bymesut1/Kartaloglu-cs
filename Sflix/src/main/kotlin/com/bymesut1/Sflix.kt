@@ -1,30 +1,110 @@
 package com.bymesut1
 
+import android.annotation.SuppressLint
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import com.bymesut1.common.DomainAyar
-import com.lagradost.nicehttp.NiceResponse
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
 import com.lagradost.cloudstream3.mvvm.logError
-import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import org.jsoup.Jsoup
+import java.net.URL
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
+
+// Gizli tek bir WebView siteyi açık tutar; istekler sayfanın içinden fetch() ile yapılır
+object SflixBrowser {
+    var context: Context? = null
+
+    private val main = Handler(Looper.getMainLooper())
+    private var web: WebView? = null
+    private var origin = ""
+    private var counter = 0
+
+    /** (HTTP kodu, gövde). Kod 0 ise istek hiç tamamlanmadı. */
+    suspend fun get(url: String): Pair<Int, String> = suspendCoroutine { cont ->
+        main.post {
+            try {
+                start(url, cont)
+            } catch (e: Exception) {
+                cont.resume(0 to e.toString())
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun start(url: String, cont: Continuation<Pair<Int, String>>) {
+        val ctx = context ?: return cont.resume(0 to "context yok")
+        val parsed = URL(url)
+        val target = "${parsed.protocol}://${parsed.authority}"
+        val view = web ?: WebView(ctx).also {
+            it.settings.javaScriptEnabled = true
+            it.settings.domStorageEnabled = true
+            it.webViewClient = WebViewClient()
+            web = it
+        }
+        if (origin != target) {
+            origin = target
+            view.loadUrl("$target/tr")
+        }
+
+        val id = JSONObject.quote("r${counter++}")
+        val path = JSONObject.quote(parsed.file)
+        val script = """(function(){
+            if (location.protocol !== 'https:' || document.readyState === 'loading'
+                || document.title.indexOf('Just a moment') >= 0) return '';
+            window.__sf = window.__sf || {};
+            if (!($id in window.__sf)) {
+                window.__sf[$id] = '';
+                fetch($path, {credentials: 'include'}).then(function(r) {
+                    return r.text().then(function(t) { window.__sf[$id] = r.status + '\n' + t; });
+                }).catch(function(e) { window.__sf[$id] = '0\n' + e; });
+            }
+            var v = window.__sf[$id];
+            if (v) delete window.__sf[$id];
+            return v;
+        })()"""
+
+        fun poll(tries: Int) {
+            view.evaluateJavascript(script) { raw ->
+                val value = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull()
+                when {
+                    !value.isNullOrEmpty() -> cont.resume(
+                        (value.substringBefore("\n").toIntOrNull() ?: 0) to value.substringAfter("\n")
+                    )
+                    tries >= 150 -> {
+                        origin = "" // sonraki istekte sayfayı yeniden aç
+                        cont.resume(0 to "zaman aşımı")
+                    }
+                    else -> main.postDelayed({ poll(tries + 1) }, 300)
+                }
+            }
+        }
+        poll(0)
+    }
+}
 
 class Sflix : MainAPI() {
     override var mainUrl = DomainAyar.url("Sflix", "https://sflix.rocks")
     override var name = "Sflix"
     override var lang = "tr"
     override val hasMainPage = true
-    override var sequentialMainPage = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     private val tmdbKey = "000316508321ce461cf81e7c6815eec7"
@@ -33,7 +113,6 @@ class Sflix : MainAPI() {
     private val adultCache = ConcurrentHashMap<String, Boolean>()
     private val cardCache = ConcurrentHashMap<String, SearchResponse>()
     private val firstPages = ConcurrentHashMap<String, Set<Triple<String, String, String>>>()
-    private val cfKiller by lazy { CloudflareKiller() }
     private val adultWords = setOf(
         "softcore", "erotic movie", "erotica", "pornography", "porn",
         "pink film", "hentai", "sexploitation", "adult animation porn"
@@ -79,8 +158,15 @@ class Sflix : MainAPI() {
     private fun JSONArray?.objects(): List<JSONObject> =
         if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }
 
-    private suspend fun getJson(url: String, referer: String? = null): JSONObject? = try {
-        JSONObject(app.get(url, referer = referer).text)
+    private suspend fun getJson(url: String): JSONObject? = try {
+        JSONObject(app.get(url).text)
+    } catch (e: Exception) {
+        null
+    }
+
+    // Siteye giden istekler Cloudflare yüzünden WebView içinden yapılır
+    private suspend fun siteJson(url: String): JSONObject? = try {
+        JSONObject(SflixBrowser.get(url).second)
     } catch (e: Exception) {
         null
     }
@@ -125,16 +211,16 @@ class Sflix : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val sep = if (request.data.contains("?")) "&" else "?"
         val url = mainUrl + request.data + if (page > 1) "${sep}page=$page" else ""
-        val res = sitePage(url)
+        val (code, html) = SflixBrowser.get(url)
         val defaultKind = if (request.data.startsWith("/tr/tv")) "tv" else "movie"
-        var refs = findTitles(res.text, defaultKind)
+        var refs = findTitles(html, defaultKind)
 
         if (page == 1) {
             firstPages[request.data] = refs.toSet()
             if (refs.isEmpty()) {
-                Log.d("Sflix", "BOS $url kod=${res.code} ${res.text.take(1500)}")
+                Log.d("Sflix", "BOS $url kod=$code ${html.take(1500)}")
                 throw ErrorLoadingException(
-                    "Sflix: sayfada içerik yok (HTTP ${res.code}, ${res.text.length} karakter)"
+                    "Sflix: sayfada içerik yok (HTTP $code, ${html.length} karakter)"
                 )
             }
         } else {
@@ -148,14 +234,6 @@ class Sflix : MainAPI() {
             throw ErrorLoadingException("Sflix: ${refs.size} içerik bulundu ama TMDB bilgisi alınamadı")
         }
         return newHomePageResponse(request.name, items, hasNext = items.isNotEmpty() && page < 50)
-    }
-
-    private suspend fun sitePage(url: String): NiceResponse {
-        val headers = mapOf("User-Agent" to USER_AGENT, "Accept-Language" to "tr-TR,tr;q=0.9")
-        val res = app.get(url, headers = headers)
-        return if (res.code == 403 || res.code == 503) {
-            app.get(url, headers = headers, interceptor = cfKiller)
-        } else res
     }
 
     // Hem HTML bağlantılarından hem de sayfaya gömülü veriden (tür, slug, TMDB id) çıkarır
@@ -197,9 +275,8 @@ class Sflix : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val results = listOf("movie", "tv").amap { kind ->
-            val json = getJson(
-                "$mainUrl/v2/search/q?q=${enc(query)}&kinds=$kind&page=1&hits_per_page=30&locale=tr",
-                "$mainUrl/"
+            val json = siteJson(
+                "$mainUrl/v2/search/q?q=${enc(query)}&kinds=$kind&page=1&hits_per_page=30&locale=tr"
             )
             val key = if (kind == "movie") "movies" else "tv"
             json?.optJSONObject(key)?.optJSONArray("items").objects().mapNotNull { o ->
@@ -278,7 +355,7 @@ class Sflix : MainAPI() {
     // Sezon/bölüm sayısı önce site sayfasından okunur; okunamazsa yayınlanmış TMDB bölümleri
     private suspend fun siteEpisodes(url: String, id: String, detail: JSONObject): List<Episode> {
         val html = try {
-            app.get("$url?s=1&e=1").text.replace("\\\"", "\"").replace("&amp;", "&")
+            SflixBrowser.get("$url?s=1&e=1").second.replace("\\\"", "\"").replace("&amp;", "&")
         } catch (e: Exception) {
             ""
         }
@@ -399,7 +476,7 @@ class Sflix : MainAPI() {
 
         // 3) Sitedeki sunucular: WebView ile m3u8 yakala
         val query = if (isTv) "kind=tv&id=$id&s=$season&e=$episode" else "kind=movie&id=$id"
-        val sources = getJson("$mainUrl/api/sources?$query", "$mainUrl/")
+        val sources = siteJson("$mainUrl/api/sources?$query")
             ?.optJSONArray("sources").objects()
         val order = listOf("vidsrc-pm", "vidapi", "111movies", "vidrock", "atlantic", "vidfast-pro", "vidrift", "vidly")
         val ordered = order.mapNotNull { slug -> sources.firstOrNull { it.optString("slug") == slug } }
