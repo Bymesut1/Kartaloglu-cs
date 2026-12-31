@@ -26,7 +26,7 @@ private class TmdbSeason(
 )
 
 class Dizibal : MainAPI() {
-    override var mainUrl = DomainAyar.url("Dizibal", "https://dizibal.org")
+    override var mainUrl = DomainAyar.url("Dizibal", "https://dizibal.icu")
     override var name = "Dizibal"
     override val hasMainPage = true
     override var lang = "tr"
