@@ -653,21 +653,23 @@ class CizgiVeDizi : MainAPI() {
         }
     }
 
-    // Sayfaya enjekte edilen script: reklam popup'larını engeller, oynatıcıyı sessiz başlatır
+    // Sayfaya enjekte edilen script. Reklam katmanı tıklamalara tepki verip popup açtığı için
+    // sayfadaki düğmelere tıklamak yerine oynatıcıyı ve onay fonksiyonunu doğrudan çağırır.
     private fun playerScript(gate: String): String =
         "if(!window.cvdT){window.cvdT=setInterval(function(){" +
             "function guard(w){try{w.open=function(){return null}}catch(e){}}" +
             "guard(window);" + gate +
-            "function go(d){try{guard(d.defaultView);var t=d.querySelector('.cvd-tanit-tamam');if(t)t.click();" +
+            "function go(d){try{var w=d.defaultView;guard(w);var t=d.querySelector('.cvd-tanit-tamam');if(t)t.click();" +
             "var v=d.querySelector('video');" +
+            "if(w.videojs&&w.videojs.getPlayers){var ps=w.videojs.getPlayers();for(var k in ps){var pl=ps[k];" +
+            "if(pl&&pl.paused&&pl.paused()){pl.muted(true);var r=pl.play();if(r&&r.catch)r.catch(function(){})}}}" +
             "if(v&&v.paused){v.muted=true;var p=v.play();if(p&&p.catch)p.catch(function(){});" +
-            "var c=d.getElementById('centerPlay');if(c&&v.paused)c.click();" +
-            "var q=d.querySelector('.vjs-big-play-button');if(q&&v.paused)q.click()}}catch(e){}}" +
+            "var c=d.getElementById('centerPlay');if(c&&v.paused)c.click()}}catch(e){}}" +
             "go(document);document.querySelectorAll('iframe').forEach(function(f){try{go(f.contentDocument)}catch(e){}})},1000)}"
 
     private suspend fun captureVideo(pageUrl: String, referer: String, clickGate: Boolean, timeoutMs: Long): okhttp3.Request? {
         // Onay düğmesine yalnızca kullanıcı onay verdiyse basılır
-        val gate = if (clickGate) "document.querySelectorAll('button,a').forEach(function(b){if((b.textContent||'').indexOf('büyüğüm')>-1)b.click()});" else ""
+        val gate = if (clickGate) "if(!window.cvdG){window.cvdG=1;if(typeof acceptAdultContent==='function'){try{acceptAdultContent()}catch(e){}}else{document.querySelectorAll('button').forEach(function(b){if((b.textContent||'').indexOf('büyüğüm')>-1)b.click()})}}" else ""
         val resolver = WebViewResolver(
             // video isteği ya da harici Abyss oynatıcısının sayfası (izin, önizleme, resim, altyazı değil)
             interceptUrl = Regex("""^https://player\.abyssplayer\.com/[A-Za-z0-9_-]+|^https://video\.[a-z0-9.-]+/(?!yetki\.php|preview)(?![^?]*/preview/)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)"""),
