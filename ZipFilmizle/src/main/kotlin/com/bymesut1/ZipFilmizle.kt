@@ -248,8 +248,8 @@ class ZipFilmizle : MainAPI() {
         return when {
             "matrudas" in u || "vidmoly" in u -> "Vidmoly"
             "drewimplemnt" in u || "hexload" in u || "/bronze/" in u -> "Bronz"
-            "loadvid" in u -> "LoadVid"
-            "97bf1" in u || "isthefull" in u -> "FASTM"
+            "loadvid" in u -> "Fast"
+            "97bf1" in u || "isthefull" in u || "random.php" in u || "/okru/" in u -> "Fast"
             else -> runCatching { URI(url).host.removePrefix("www.") }.getOrDefault("ZipFilmizle")
         }
     }
@@ -519,43 +519,28 @@ class ZipFilmizle : MainAPI() {
         return s.substring(0, idx + 1) + enc
     }
 
-    // FirePlayer: sayfa videoyu "?do=getVideo" POST isteğiyle veriyor.
-    // Cevap {"videoSrc":"https://..."} (bazı oynatıcılarda videoSource / securedLink) döner.
-    // Buradan sadece gerçek kaynağın ADRESİ alınır; adresin çözümü handleEmbed'de yapılır.
+    // FirePlayer: oynatıcı videoyu "?do=getVideo" POST isteğiyle veriyor.
+    // Sayfayı önceden indirmeye gerek yok (telefonda takılıp zamanı yiyordu); tarayıcı gibi doğrudan POST atılır.
+    // Cevap {"videoSrc":"https://..."} veya {"securedLink":"..."} döner.
+    // Bazı filmlerde istek hexload / random.php / okru adresine yönlenir (302); o zaman son adres alınır.
     private suspend fun fireGetVideo(url: String, referer: String): String? {
         val clean = url.substringBefore("?").substringBefore("#")
         val id = clean.trimEnd('/').substringAfterLast("/")
         val origin = originOf(clean) // sonunda "/" var
 
-        var cookies: Map<String, String> = emptyMap()
-        val apis = LinkedHashSet<String>()
-        try {
-            val page = app.get(clean, referer = referer, headers = mapOf("Sec-Fetch-Dest" to "iframe", "User-Agent" to UA_FLOW), timeout = 15L)
-            cookies = page.cookies
-            // Bazı filmlerde sayfa doğrudan BRONZ/hexload adresine yönleniyor (302)
-            if (page.url.contains("hexload")) return page.url
-            val html = page.text.replace("\\/", "/")
-            log("fireplayer sayfa kod=${page.code} uzunluk=${html.length}")
-            Regex("""["']([^"'\s]*do=getVideo[^"'\s]*)["']""").findAll(html).forEach { m ->
-                val g = m.groupValues[1]
-                if (!g.contains("+") && !g.startsWith("&")) {
-                    runCatching { URI(clean).resolve(g).toString() }.getOrNull()?.let { apis.add(it) }
-                }
-            }
-        } catch (e: Exception) {
-            dbg("fireplayer sayfa hatası: ${e.message}")
+        val apis = if (clean.contains("/fireplayer/")) {
+            listOf("$clean?do=getVideo")
+        } else {
+            listOf("${origin}player/index.php?data=$id&do=getVideo", "$clean?do=getVideo")
         }
-        apis.add("$clean?do=getVideo")
-        apis.add("${origin}player/index.php?data=$id&do=getVideo")
+        val refs = listOf(originOf(referer), "").distinct()
 
-        val refs = listOf(referer, "").distinct()
         for (api in apis) {
             for (r in refs) {
-                var postCk: Map<String, String> = emptyMap()
-                val body = try {
-                    val pr = app.post(
+                try {
+                    val res = app.post(
                         api,
-                        data = mapOf("hash" to id, "r" to r),
+                        data = mapOf("hash" to id, "r" to r, "s" to ""),
                         headers = mapOf(
                             "X-Requested-With" to "XMLHttpRequest",
                             "Accept" to "*/*",
@@ -563,55 +548,33 @@ class ZipFilmizle : MainAPI() {
                             "Origin" to origin.trimEnd('/')
                         ),
                         referer = clean,
-                        cookies = cookies,
                         timeout = 15L
                     )
-                    postCk = pr.cookies
-                    pr.text
+                    val last = res.url
+                    if (listOf("hexload", "/bronze/", "random.php", "/okru/").any { last.contains(it) }) return last
+
+                    val txt = res.text.replace("\\/", "/").replace("\\u0026", "&")
+                    log("fireplayer $api r=$r kod=${res.code} -> ${txt.take(400).replace("\n", " ")}")
+                    // Öncelik: imzalı securedLink -> videoSrc -> videoSource (imzasız master.txt 404 veriyor)
+                    val src = listOf("securedLink", "videoSrc", "videoSource").firstNotNullOfOrNull { k ->
+                        Regex("\"$k\"\\s*:\\s*\"(https?:[^\"]+)\"").find(txt)?.groupValues?.get(1)
+                    }
+                    if (src != null) {
+                        fireCookies[src] = res.cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+                        return src
+                    }
                 } catch (e: Exception) {
                     dbg("fireplayer istek hatası: ${e.message}")
-                    ""
                 }
-                log("fireplayer $api r=$r -> ${body.take(400).replace("\n", " ")}")
-                val txt = body.replace("\\/", "/").replace("\\u0026", "&")
-                val cands = LinkedHashSet<String>()
-                listOf("securedLink", "videoSrc", "videoSource").forEach { k ->
-                    Regex("\"$k\"\\s*:\\s*\"(https?:[^\"]+)\"").find(txt)?.groupValues?.get(1)
-                        ?.takeIf { it.isNotBlank() }?.let { cands.add(it) }
-                }
-                mediaRegex.findAll(txt).forEach { cands.add(it.value) }
-                Regex("""https?://[^\s"'<>\\]*isthefull\.workers\.dev/[^\s"'<>\\]+""").findAll(txt).forEach { cands.add(it.value) }
-                // Öncelik: imzalı (md5/expires) -> /hls/ -> imzasız (master.txt)
-                val ordered = cands.sortedBy { u ->
-                    when {
-                        u.contains("md5=") || u.contains("expires=") -> 0
-                        hlsPathRegex.containsMatchIn(u) -> 1
-                        else -> 2
-                    }
-                }
-                val ckStr = (cookies + postCk).entries.joinToString("; ") { "${it.key}=${it.value}" }
-                var src: String? = null
-                val probeLog = StringBuilder()
-                for (c in ordered) {
-                    val h = LinkedHashMap<String, String>()
-                    h["User-Agent"] = UA_FLOW
-                    if (ckStr.isNotBlank()) h["Cookie"] = ckStr
-                    val okc = try {
-                        app.get(c, referer = clean, headers = h, timeout = 10L).text.take(300).contains("#EXTM3U")
-                    } catch (e: Exception) {
-                        false
-                    }
-                    probeLog.append(if (okc) "OK:" else "X:").append(c.substringAfter("//").take(40)).append(" ")
-                    if (okc) { src = c; break }
-                }
-                dbg("fireplayer aday sırası/sonuç: $probeLog")
-                if (src == null) src = ordered.firstOrNull()
-                if (src != null) {
-                    fireCookies[src] = (cookies + postCk).entries.joinToString("; ") { "${it.key}=${it.value}" }
-                    return src
-                }
-                dbg("fireplayer boş: ${body.take(120).replace("\n", " ")}")
             }
+        }
+
+        // Son çare: POST yönlendirmeyi vermediyse sayfayı aç ve nereye gittiğine bak
+        try {
+            val page = app.get(clean, referer = referer, headers = mapOf("User-Agent" to UA_FLOW), timeout = 15L)
+            if (page.url != clean) return page.url
+        } catch (e: Exception) {
+            dbg("fireplayer sayfa hatası: ${e.message}")
         }
         dbg("fireplayer cevap vermedi: $clean")
         return null
@@ -635,9 +598,6 @@ class ZipFilmizle : MainAPI() {
             cookies = page.cookies
             log("hexload sayfa kod=${page.code} uzunluk=${page.text.length}")
             dumpBody("hexload", page.text, 8000)
-            val txt = expand(page.text)
-            val m = mediaRegex.find(txt)?.value
-            if (m != null) return emitMedia(name, fixUtf8Url(m), "$origin/", callback)
         } catch (e: Exception) {
             dbg("hexload sayfa hatası: ${e.message}")
         }
@@ -661,9 +621,9 @@ class ZipFilmizle : MainAPI() {
                 timeout = 15L
             ).text
             log("hexload download -> ${body.take(500).replace("\n", " ")}")
-            val txt = body.replace("\\/", "/").replace("\\u0026", "&")
-            val src = Regex("\"url\"\\s*:\\s*\"(https?:[^\"]+)\"").find(txt)?.groupValues?.get(1)
-                ?: mediaRegex.find(txt)?.value
+            // JSONObject \/ ve \uXXXX kaçışlarını (Türkçe dosya adı) kendisi çözer
+            val src = runCatching { JSONObject(body).getJSONObject("result").getString("url") }
+                .getOrNull()?.takeIf { it.startsWith("http") }
             if (src != null) return emitMedia(name, fixUtf8Url(src), "$origin/", callback)
         } catch (e: Exception) {
             dbg("hexload istek hatası: ${e.message}")
@@ -696,7 +656,7 @@ class ZipFilmizle : MainAPI() {
                     dbg("loadvid: videoToken bulunamadı kod=${page.code}")
                     return false
                 }
-                return emitM3u8("LoadVid", direct, "$origin/", callback, headers, single = true)
+                return emitM3u8("Fast", direct, "$origin/", callback, headers, single = true)
             }
 
             val csrf = page.document.selectFirst("meta[name=csrf-token]")?.attr("content").orEmpty()
@@ -737,7 +697,7 @@ class ZipFilmizle : MainAPI() {
             val local = LocalHls.playlist(m3u8, url, headers)
             log("loadvid hazır: $local")
             callback(
-                newExtractorLink("LoadVid", "LoadVid", local, ExtractorLinkType.M3U8) {
+                newExtractorLink("Fast", "Fast", local, ExtractorLinkType.M3U8) {
                     this.referer = "$origin/"
                     this.quality = Qualities.Unknown.value
                 }
@@ -890,6 +850,36 @@ class ZipFilmizle : MainAPI() {
         }
     }
 
+    // FASTM (random.php): cevap JSON, "hls" alanı m3u8 adresi
+    private suspend fun randomPhp(url: String, callback: (ExtractorLink) -> Unit): Boolean {
+        return try {
+            val ref = originOf(url)
+            val body = app.get(url, referer = ref, headers = mapOf("User-Agent" to UA_FLOW), timeout = 20L).text
+            val start = body.indexOf('{')
+            val hls = JSONObject(body.substring(start)).getString("hls").replace("&amp;", "&")
+            emitM3u8("Fast", hls, ref, callback, mapOf("User-Agent" to UA_FLOW, "Origin" to ref.trimEnd('/')))
+        } catch (e: Exception) {
+            dbg("random.php hatası: ${e.message}")
+            false
+        }
+    }
+
+    // FASTM (okru/player.php): sayfadaki SOURCES listesinde worker m3u8 adresi var
+    private suspend fun okruPlayer(url: String, referer: String, callback: (ExtractorLink) -> Unit): Boolean {
+        return try {
+            val ref = originOf(url)
+            val html = app.get(url, referer = referer, headers = mapOf("User-Agent" to UA_FLOW), timeout = 20L)
+                .text.replace("\\/", "/")
+            val id = url.substringAfter("id=").substringBefore("&")
+            val hls = Regex("""https://[^\s"'<>]+/hls/\d+\.m3u8[^\s"'<>]*""").find(html)?.value
+                ?: "https://okru-jwplayer-worker.fullfilmhdizle35.workers.dev/hls/$id.m3u8?v=2"
+            emitM3u8("Fast", hls, ref, callback, mapOf("User-Agent" to UA_FLOW, "Origin" to ref.trimEnd('/')))
+        } catch (e: Exception) {
+            dbg("okru hatası: ${e.message}")
+            false
+        }
+    }
+
     private suspend fun handleEmbed(
         url: String,
         label: String,
@@ -906,8 +896,11 @@ class ZipFilmizle : MainAPI() {
             return loadvid(url, referer, subtitleCallback, callback)
         }
 
+        if (lower.contains("random.php?id=")) return randomPhp(url, callback)
+        if (lower.contains("/okru/player.php")) return okruPlayer(url, referer, callback)
+
         if (lower.contains("isthefull.workers.dev")) {
-            return fastm("FASTM", url, referer, callback)
+            return fastm("Fast", url, referer, callback)
         }
 
         if (mediaRegex.containsMatchIn(lower) && !lower.contains("/bronze/")) {
@@ -997,7 +990,7 @@ class ZipFilmizle : MainAPI() {
                 val lbl = m.groupValues[2]
                 val q = Regex("""\d+""").find(lbl)?.value?.toIntOrNull() ?: Qualities.Unknown.value
                 callback(
-                    newExtractorLink("FASTM", "FASTM $lbl", file, ExtractorLinkType.VIDEO) {
+                    newExtractorLink("Fast", "Fast $lbl", file, ExtractorLinkType.VIDEO) {
                         this.referer = jwRef
                         this.headers = mapOf("User-Agent" to UA_FLOW)
                         this.quality = q
@@ -1117,7 +1110,7 @@ class ZipFilmizle : MainAPI() {
         vidmolyTried = false
         vidmolyOk = false
 
-        // Sıra: 1 = Vidmoly, 2 ve 3 = diğer kaynaklar (adı linkten anlaşılır)
+        // Kaynakların adı linkten anlaşılır (Fast / Vidmoly / Bronz)
         val base = data.trimEnd('/').removeSuffix("/1")
         val firstDoc = try {
             app.get("$base/", referer = "$mainUrl/").document
@@ -1146,7 +1139,7 @@ class ZipFilmizle : MainAPI() {
         val hasLinks = buckets.map { it.isNotEmpty() }
         val found = hasLinks.any { it }
 
-        // Sıra: Vidmoly, FASTM, BRONZ. Aynı link iki kez, BRONZ birden fazla gösterilmez.
+        // Sıra sitedeki gibi: Fast, Vidmoly, Bronz. Aynı link iki kez, BRONZ birden fazla gösterilmez.
         val emitted = HashSet<String>()
         var bronzDone = false
         buckets.forEach { b ->
