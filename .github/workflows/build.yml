@@ -72,6 +72,7 @@ jobs:
           cp Dizibol/build/*.cs3 out/
           cp Dizifilmi/build/*.cs3 out/
           cp FilmIzleyim/build/*.cs3 out/
+          cp Sflix/build/*.cs3 out/
           cp TvDizilerTv/build/*.cs3 out/
           cp HDFilmizleBest/build/*.cs3 out/
           cp HdUltraIzle/build/*.cs3 out/
