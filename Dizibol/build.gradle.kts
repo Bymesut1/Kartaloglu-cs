@@ -1,4 +1,4 @@
-version = 3
+version = 4
 
 cloudstream {
     description = "Dizibol - Dizi, Film ve Anime (TMDB bilgili)"
