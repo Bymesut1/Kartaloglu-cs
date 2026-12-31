@@ -6,7 +6,6 @@ import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
-import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
@@ -1135,9 +1134,7 @@ class ZipFilmizle : MainAPI() {
             val label = entry.value
             val links = java.util.Collections.synchronizedList(mutableListOf<ExtractorLink>())
             try {
-                withTimeoutOrNull(25_000L) {
-                    processPage(entry.key, label, firstDoc, base, seen, subtitleCallback) { links.add(it) }
-                }
+                processPage(entry.key, label, firstDoc, base, seen, subtitleCallback) { links.add(it) }
             } catch (e: Exception) {
                 dbg("kaynak hatası ($label): ${e.message}")
             }
