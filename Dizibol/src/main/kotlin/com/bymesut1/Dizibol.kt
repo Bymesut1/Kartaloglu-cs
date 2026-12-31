@@ -14,7 +14,7 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 
 class Dizibol : MainAPI() {
-    override var mainUrl = DomainAyar.url("Dizibol", "https://dizibol.org")
+    override var mainUrl = DomainAyar.url("Dizibol", "https://dizibol.live")
     override var name = "Dizibol"
     override val hasMainPage = true
     override var lang = "tr"
