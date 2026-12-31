@@ -1,10 +1,13 @@
 package com.bymesut1
 
+import android.util.Log
 import com.bymesut1.common.DomainAyar
+import com.lagradost.nicehttp.NiceResponse
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
 import com.lagradost.cloudstream3.mvvm.logError
+import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import org.json.JSONArray
@@ -21,12 +24,16 @@ class Sflix : MainAPI() {
     override var name = "Sflix"
     override var lang = "tr"
     override val hasMainPage = true
+    override var sequentialMainPage = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     private val tmdbKey = "000316508321ce461cf81e7c6815eec7"
     private val tmdb = "https://api.themoviedb.org/3"
     private val img = "https://image.tmdb.org/t/p"
     private val adultCache = ConcurrentHashMap<String, Boolean>()
+    private val cardCache = ConcurrentHashMap<String, SearchResponse>()
+    private val firstPages = ConcurrentHashMap<String, Set<Triple<String, String, String>>>()
+    private val cfKiller by lazy { CloudflareKiller() }
     private val adultWords = setOf(
         "softcore", "erotic movie", "erotica", "pornography", "porn",
         "pink film", "hentai", "sexploitation", "adult animation porn"
@@ -118,20 +125,74 @@ class Sflix : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val sep = if (request.data.contains("?")) "&" else "?"
         val url = mainUrl + request.data + if (page > 1) "${sep}page=$page" else ""
-        val doc = app.get(url).document
-        val items = doc.select("a[href*=/movie/watch-], a[href*=/tv/watch-]").mapNotNull { a ->
-            val link = fixUrl(a.attr("href").substringBefore("?"))
-            val label = a.attr("aria-label")
-            val image = a.selectFirst("img")
-            val title = image?.attr("alt")?.takeIf { it.isNotBlank() }
-                ?: label.substringBeforeLast(" (").takeIf { it.isNotBlank() }
+        val res = sitePage(url)
+        val defaultKind = if (request.data.startsWith("/tr/tv")) "tv" else "movie"
+        var refs = findTitles(res.text, defaultKind)
+
+        if (page == 1) {
+            firstPages[request.data] = refs.toSet()
+            if (refs.isEmpty()) {
+                Log.d("Sflix", "BOS $url kod=${res.code} ${res.text.take(1500)}")
+                throw ErrorLoadingException(
+                    "Sflix: sayfada içerik yok (HTTP ${res.code}, ${res.text.length} karakter)"
+                )
+            }
+        } else {
+            // Site sayfa numarasını yok sayarsa aynı listeyi tekrar ekleme
+            val first = firstPages[request.data].orEmpty()
+            refs = refs.filterNot { it in first }
+        }
+
+        val items = refs.take(24).amap { tmdbCard(it) }.filterNotNull()
+        if (page == 1 && items.isEmpty()) {
+            throw ErrorLoadingException("Sflix: ${refs.size} içerik bulundu ama TMDB bilgisi alınamadı")
+        }
+        return newHomePageResponse(request.name, items, hasNext = items.isNotEmpty() && page < 50)
+    }
+
+    private suspend fun sitePage(url: String): NiceResponse {
+        val headers = mapOf("User-Agent" to USER_AGENT, "Accept-Language" to "tr-TR,tr;q=0.9")
+        val res = app.get(url, headers = headers)
+        return if (res.code == 403 || res.code == 503) {
+            app.get(url, headers = headers, interceptor = cfKiller)
+        } else res
+    }
+
+    // Hem HTML bağlantılarından hem de sayfaya gömülü veriden (tür, slug, TMDB id) çıkarır
+    private fun findTitles(html: String, defaultKind: String): List<Triple<String, String, String>> {
+        val text = html.replace("\\\"", "\"").replace("\\/", "/")
+        val links = Regex("""/(movie|tv)/watch-([^"'?#\s\\<>/]+)-(\d+)(?=["'?#\\<\s])""")
+            .findAll(text)
+            .map { Triple(it.groupValues[1], it.groupValues[2], it.groupValues[3]) }
+            .toList()
+
+        val embedded = Regex("""\{[^{}]*"tmdb_id":\s*\d+[^{}]*\}""").findAll(text).mapNotNull { m ->
+            val slug = Regex(""""slug":"([^"]+)"""").find(m.value)?.groupValues?.get(1)
                 ?: return@mapNotNull null
-            val poster = image?.attr("src")?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
-            val year = Regex("""\((\d{4})\)\s*$""").find(label)?.groupValues?.get(1)?.toIntOrNull()
-            card(link, title, poster, year)
-        }.distinctBy { it.url }
-        val safe = safeOnly(items)
-        return newHomePageResponse(request.name, safe, hasNext = safe.isNotEmpty() && page < 50)
+            val id = Regex(""""tmdb_id":\s*(\d+)""").find(m.value)?.groupValues?.get(1)
+                ?: return@mapNotNull null
+            val kind = Regex(""""kind":"(movie|tv)"""").find(m.value)?.groupValues?.get(1) ?: defaultKind
+            Triple(kind, slug, id)
+        }.toList()
+
+        return (links + embedded).distinctBy { it.first + it.third }
+    }
+
+    private suspend fun tmdbCard(ref: Triple<String, String, String>): SearchResponse? {
+        val (kind, slug, id) = ref
+        val key = "$kind$id"
+        cardCache[key]?.let { return it }
+        val o = tmdbJson("$kind/$id", extra = "&append_to_response=keywords") ?: return null
+        if (adultByDetail(o)) return null
+        val title = o.str(if (kind == "tv") "name" else "title") ?: return null
+        val year = o.str(if (kind == "tv") "first_air_date" else "release_date")
+            ?.take(4)?.toIntOrNull()
+        return card(
+            "$mainUrl/tr/$kind/watch-$slug-$id",
+            title,
+            o.str("poster_path")?.let { "$img/w500$it" },
+            year
+        ).also { cardCache[key] = it }
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
