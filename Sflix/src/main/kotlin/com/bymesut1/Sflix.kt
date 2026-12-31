@@ -1,0 +1,439 @@
+package com.bymesut1
+
+import com.bymesut1.common.DomainAyar
+import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
+import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
+import com.lagradost.cloudstream3.mvvm.logError
+import com.lagradost.cloudstream3.network.WebViewResolver
+import com.lagradost.cloudstream3.utils.*
+import org.json.JSONArray
+import org.json.JSONObject
+import org.jsoup.Jsoup
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+class Sflix : MainAPI() {
+    override var mainUrl = DomainAyar.url("Sflix", "https://sflix.rocks")
+    override var name = "Sflix"
+    override var lang = "tr"
+    override val hasMainPage = true
+    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
+
+    private val tmdbKey = "000316508321ce461cf81e7c6815eec7"
+    private val tmdb = "https://api.themoviedb.org/3"
+    private val img = "https://image.tmdb.org/t/p"
+    private val adultCache = ConcurrentHashMap<String, Boolean>()
+    private val adultWords = setOf(
+        "softcore", "erotic movie", "erotica", "pornography", "porn",
+        "pink film", "hentai", "sexploitation", "adult animation porn"
+    )
+
+    override val mainPage = mainPageOf(
+        "/tr/movies?sort=trending" to "Trend Filmler",
+        "/tr/movies?sort=newest" to "Yeni Filmler",
+        "/tr/movies?sort=top_rated" to "En Yüksek Puanlı Filmler",
+        "/tr/tv" to "TV Dizileri",
+        "/tr/top-imdb" to "Top IMDb",
+        "/tr/genre/action" to "Aksiyon Filmleri",
+        "/tr/genre/adventure" to "Macera Filmleri",
+        "/tr/genre/animation" to "Animasyon Filmleri",
+        "/tr/genre/comedy" to "Komedi Filmleri",
+        "/tr/genre/crime" to "Suç Filmleri",
+        "/tr/genre/documentary" to "Belgeseller",
+        "/tr/genre/drama" to "Dram Filmleri",
+        "/tr/genre/family" to "Aile Filmleri",
+        "/tr/genre/fantasy" to "Fantastik Filmler",
+        "/tr/genre/history" to "Tarih Filmleri",
+        "/tr/genre/horror" to "Korku Filmleri",
+        "/tr/genre/mystery" to "Gizem Filmleri",
+        "/tr/genre/romance" to "Romantik Filmler",
+        "/tr/genre/science-fiction" to "Bilim Kurgu Filmleri",
+        "/tr/genre/thriller" to "Gerilim Filmleri",
+        "/tr/genre/war" to "Savaş Filmleri",
+        "/tr/genre/western" to "Western Filmleri",
+        "/tr/tv/genre/action-adventure" to "Aksiyon ve Macera Dizileri",
+        "/tr/tv/genre/animation" to "Animasyon Dizileri",
+        "/tr/tv/genre/comedy" to "Komedi Dizileri",
+        "/tr/tv/genre/crime" to "Suç Dizileri",
+        "/tr/tv/genre/documentary" to "Belgesel Dizileri"
+    )
+
+    // ---------------- Yardımcılar ----------------
+
+    private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+
+    private fun JSONObject.str(key: String): String? =
+        if (isNull(key)) null else optString(key).takeIf { it.isNotBlank() }
+
+    private fun JSONArray?.objects(): List<JSONObject> =
+        if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }
+
+    private suspend fun getJson(url: String, referer: String? = null): JSONObject? = try {
+        JSONObject(app.get(url, referer = referer).text)
+    } catch (e: Exception) {
+        null
+    }
+
+    private suspend fun tmdbJson(path: String, language: String = "tr-TR", extra: String = "") =
+        getJson("$tmdb/$path?api_key=$tmdbKey&language=$language$extra")
+
+    private fun adultByDetail(o: JSONObject): Boolean {
+        if (o.optBoolean("adult") || o.optBoolean("softcore")) return true
+        val kw = o.optJSONObject("keywords")
+        val list = (kw?.optJSONArray("keywords") ?: kw?.optJSONArray("results")).objects()
+        return list.any { it.optString("name").lowercase(Locale.US) in adultWords }
+    }
+
+    private suspend fun isAdult(kind: String, id: String): Boolean {
+        adultCache["$kind$id"]?.let { return it }
+        val o = tmdbJson("$kind/$id", extra = "&append_to_response=keywords") ?: return false
+        return adultByDetail(o).also { adultCache["$kind$id"] = it }
+    }
+
+    private fun card(url: String, title: String, poster: String?, year: Int?): SearchResponse =
+        if (url.contains("/tv/watch-")) {
+            newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
+                this.posterUrl = poster
+                this.year = year
+            }
+        } else {
+            newMovieSearchResponse(title, url, TvType.Movie) {
+                this.posterUrl = poster
+                this.year = year
+            }
+        }
+
+    private suspend fun safeOnly(list: List<SearchResponse>): List<SearchResponse> =
+        list.amap { item ->
+            val kind = if (item.url.contains("/tv/watch-")) "tv" else "movie"
+            if (isAdult(kind, item.url.substringAfterLast("-"))) null else item
+        }.filterNotNull()
+
+    // ---------------- Ana sayfa ve arama ----------------
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val sep = if (request.data.contains("?")) "&" else "?"
+        val url = mainUrl + request.data + if (page > 1) "${sep}page=$page" else ""
+        val doc = app.get(url).document
+        val items = doc.select("a[href*=/movie/watch-], a[href*=/tv/watch-]").mapNotNull { a ->
+            val link = fixUrl(a.attr("href").substringBefore("?"))
+            val label = a.attr("aria-label")
+            val image = a.selectFirst("img")
+            val title = image?.attr("alt")?.takeIf { it.isNotBlank() }
+                ?: label.substringBeforeLast(" (").takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            val poster = image?.attr("src")?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
+            val year = Regex("""\((\d{4})\)\s*$""").find(label)?.groupValues?.get(1)?.toIntOrNull()
+            card(link, title, poster, year)
+        }.distinctBy { it.url }
+        val safe = safeOnly(items)
+        return newHomePageResponse(request.name, safe, hasNext = safe.isNotEmpty() && page < 50)
+    }
+
+    override suspend fun search(query: String): List<SearchResponse> {
+        val results = listOf("movie", "tv").amap { kind ->
+            val json = getJson(
+                "$mainUrl/v2/search/q?q=${enc(query)}&kinds=$kind&page=1&hits_per_page=30&locale=tr",
+                "$mainUrl/"
+            )
+            val key = if (kind == "movie") "movies" else "tv"
+            json?.optJSONObject(key)?.optJSONArray("items").objects().mapNotNull { o ->
+                if (o.optBoolean("is_nsfw")) return@mapNotNull null
+                val id = o.optInt("tmdb_id")
+                val slug = o.str("slug") ?: return@mapNotNull null
+                val title = o.str("title") ?: return@mapNotNull null
+                if (id == 0) return@mapNotNull null
+                card(
+                    "$mainUrl/tr/$kind/watch-$slug-$id",
+                    title,
+                    o.str("poster_path")?.let { "$img/w500$it" },
+                    o.optInt("year").takeIf { it > 0 }
+                )
+            }
+        }.flatten()
+        return safeOnly(results)
+    }
+
+    // ---------------- Detay ----------------
+
+    override suspend fun load(url: String): LoadResponse? {
+        val clean = url.substringBefore("?")
+        val kind = if (clean.contains("/tv/watch-")) "tv" else "movie"
+        val id = clean.substringAfterLast("-")
+        val extra = "&append_to_response=keywords,external_ids," +
+            if (kind == "tv") "aggregate_credits" else "credits"
+        val d = tmdbJson("$kind/$id", extra = extra) ?: return null
+        if (adultByDetail(d)) return null
+
+        val title = d.str(if (kind == "tv") "name" else "title") ?: return null
+        val overview = d.str("overview") ?: tmdbJson("$kind/$id", "en-US")?.str("overview")
+        val poster = d.str("poster_path")?.let { "$img/w500$it" }
+        val backdrop = d.str("backdrop_path")?.let { "$img/w1280$it" }
+        val year = d.str(if (kind == "tv") "first_air_date" else "release_date")
+            ?.take(4)?.toIntOrNull()
+        val genres = d.optJSONArray("genres").objects().mapNotNull { it.str("name") }
+        val rating = d.optDouble("vote_average", 0.0).takeIf { it > 0 }
+        val imdb = d.optJSONObject("external_ids")?.str("imdb_id")
+
+        val credits = d.optJSONObject(if (kind == "tv") "aggregate_credits" else "credits")
+        val actors = credits?.optJSONArray("cast").objects().take(25).mapNotNull { c ->
+            val actorName = c.str("name") ?: return@mapNotNull null
+            val role = c.str("character")
+                ?: c.optJSONArray("roles").objects().firstOrNull()?.str("character")
+            Actor(actorName, c.str("profile_path")?.let { "$img/w185$it" }) to role
+        }
+
+        if (kind == "movie") {
+            return newMovieLoadResponse(title, clean, TvType.Movie, clean) {
+                this.posterUrl = poster
+                this.backgroundPosterUrl = backdrop
+                this.plot = overview
+                this.year = year
+                this.tags = genres
+                this.duration = d.optInt("runtime").takeIf { it > 0 }
+                this.score = Score.from10(rating)
+                addActors(actors)
+                addImdbId(imdb)
+            }
+        }
+
+        val episodes = siteEpisodes(clean, id, d)
+        return newTvSeriesLoadResponse(title, clean, TvType.TvSeries, episodes) {
+            this.posterUrl = poster
+            this.backgroundPosterUrl = backdrop
+            this.plot = overview
+            this.year = year
+            this.tags = genres
+            this.score = Score.from10(rating)
+            addActors(actors)
+            addImdbId(imdb)
+        }
+    }
+
+    // Sezon/bölüm sayısı önce site sayfasından okunur; okunamazsa yayınlanmış TMDB bölümleri
+    private suspend fun siteEpisodes(url: String, id: String, detail: JSONObject): List<Episode> {
+        val html = try {
+            app.get("$url?s=1&e=1").text.replace("\\\"", "\"").replace("&amp;", "&")
+        } catch (e: Exception) {
+            ""
+        }
+
+        val counts = mutableMapOf<Int, Int>()
+        Regex("""\{[^{}]*"season_number":\s*\d+[^{}]*\}""").findAll(html).forEach { m ->
+            val s = Regex(""""season_number":\s*(\d+)""").find(m.value)?.groupValues?.get(1)?.toIntOrNull()
+            val c = Regex(""""episode_count":\s*(\d+)""").find(m.value)?.groupValues?.get(1)?.toIntOrNull()
+            if (s != null && c != null && s > 0 && c > 0) counts[s] = c
+        }
+
+        val path = url.substringAfter("/tr/")
+        val links = Regex(Regex.escape(path) + """\?s=(\d+)&e=(\d+)""").findAll(html)
+            .map { it.groupValues[1].toInt() to it.groupValues[2].toInt() }
+            .toSet()
+        // Sayfada yalnızca ?s=1&e=1 düğmesi varsa bunu bölüm listesi sayma
+        val useLinks = counts.isEmpty() && links.size > 1
+
+        val tmdbSeasons = detail.optJSONArray("seasons").objects()
+            .map { it.optInt("season_number") }.filter { it > 0 }
+        val seasons = when {
+            counts.isNotEmpty() -> counts.keys.sorted()
+            useLinks -> links.map { it.first }.distinct().sorted()
+            else -> tmdbSeasons
+        }
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+        return seasons.amap { s ->
+            val list = tmdbJson("tv/$id/season/$s")?.optJSONArray("episodes").objects()
+            list.mapNotNull { ep ->
+                val e = ep.optInt("episode_number")
+                val air = ep.str("air_date")
+                val onSite = when {
+                    counts.isNotEmpty() -> e <= (counts[s] ?: 0)
+                    useLinks -> (s to e) in links
+                    else -> air != null && air <= today
+                }
+                if (!onSite) return@mapNotNull null
+                newEpisode("$url?s=$s&e=$e") {
+                    this.name = ep.str("name")
+                    this.season = s
+                    this.episode = e
+                    this.description = ep.str("overview")
+                    this.posterUrl = ep.str("still_path")?.let { "$img/w500$it" }
+                    this.score = Score.from10(ep.optDouble("vote_average", 0.0).takeIf { it > 0 })
+                    this.runTime = ep.optInt("runtime").takeIf { it > 0 }
+                    addDate(air)
+                }
+            }
+        }.flatten()
+    }
+
+    // ---------------- Bağlantılar ----------------
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val clean = data.substringBefore("?")
+        val isTv = clean.contains("/tv/watch-")
+        val id = clean.substringAfterLast("-")
+        val season = if (isTv) Regex("""[?&]s=(\d+)""").find(data)?.groupValues?.get(1)?.toIntOrNull() ?: 1 else null
+        val episode = if (isTv) Regex("""[?&]e=(\d+)""").find(data)?.groupValues?.get(1)?.toIntOrNull() ?: 1 else null
+
+        val meta = tmdbJson("${if (isTv) "tv" else "movie"}/$id", "en-US", "&append_to_response=external_ids")
+        val imdb = meta?.optJSONObject("external_ids")?.str("imdb_id")
+        val title = meta?.str(if (isTv) "name" else "title")
+        val year = meta?.str(if (isTv) "first_air_date" else "release_date")?.take(4)
+
+        listOf("opensubtitles", "subtitlecat").amap { source ->
+            try {
+                if (source == "opensubtitles") openSubtitles(imdb, season, episode, subtitleCallback)
+                else subtitleCat(title, year, season, episode, subtitleCallback)
+            } catch (e: Exception) {
+                logError(e)
+            }
+        }
+
+        var found = 0
+
+        if (!isTv) {
+            // 1) Doğrudan HLS
+            if (imdb != null) {
+                try {
+                    val hls = "https://vedge.cursed.st/movie/$imdb/master.m3u8"
+                    if (app.get(hls, referer = "https://vidrock.net/").text.startsWith("#EXTM3U")) {
+                        callback(
+                            newExtractorLink(name, "$name HLS", hls, ExtractorLinkType.M3U8) {
+                                this.referer = "https://vidrock.net/"
+                                this.quality = Qualities.P1080.value
+                            }
+                        )
+                        found++
+                    }
+                } catch (e: Exception) {
+                    logError(e)
+                }
+            }
+            // 2) MP4 kaynağı
+            try {
+                val src = getJson("https://proxy.yenime.net/movie?id=$id&mode=json&sources=zendaya&hevc=1")
+                    ?.optJSONObject("source")
+                val file = src?.str("url")
+                if (file != null) {
+                    callback(
+                        newExtractorLink(name, "$name MP4", file, ExtractorLinkType.VIDEO) {
+                            this.referer = "https://player.vidcine.net/"
+                        }
+                    )
+                    found++
+                }
+            } catch (e: Exception) {
+                logError(e)
+            }
+        }
+
+        // 3) Sitedeki sunucular: WebView ile m3u8 yakala
+        val query = if (isTv) "kind=tv&id=$id&s=$season&e=$episode" else "kind=movie&id=$id"
+        val sources = getJson("$mainUrl/api/sources?$query", "$mainUrl/")
+            ?.optJSONArray("sources").objects()
+        val order = listOf("vidsrc-pm", "vidapi", "111movies", "vidrock", "atlantic", "vidfast-pro", "vidrift", "vidly")
+        val ordered = order.mapNotNull { slug -> sources.firstOrNull { it.optString("slug") == slug } }
+
+        var webFound = 0
+        for (source in ordered) {
+            if (webFound >= 2) break
+            val embed = source.str("url") ?: continue
+            try {
+                val stream = app.get(
+                    embed,
+                    referer = "$mainUrl/",
+                    interceptor = WebViewResolver(
+                        interceptUrl = Regex("""\.m3u8"""),
+                        useOkhttp = false,
+                        timeout = 15000L
+                    )
+                ).url
+                if (!stream.contains(".m3u8")) continue
+                val origin = Regex("""^https?://[^/]+""").find(embed)?.value ?: continue
+                callback(
+                    newExtractorLink(
+                        name,
+                        "$name ${source.optString("name")}",
+                        stream,
+                        ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = "$origin/"
+                        this.headers = mapOf("Origin" to origin)
+                    }
+                )
+                webFound++
+                found++
+            } catch (e: Exception) {
+                logError(e)
+            }
+        }
+        return found > 0
+    }
+
+    // ---------------- Türkçe altyazı ----------------
+
+    // OpenSubtitles verisi (Stremio OpenSubtitles v3 servisi üzerinden, düz SRT)
+    private suspend fun openSubtitles(
+        imdb: String?,
+        season: Int?,
+        episode: Int?,
+        callback: (SubtitleFile) -> Unit
+    ) {
+        if (imdb == null) return
+        val path = if (season != null) "series/$imdb:$season:$episode" else "movie/$imdb"
+        val json = getJson("https://opensubtitles-v3.strem.io/subtitles/$path.json") ?: return
+        json.optJSONArray("subtitles").objects()
+            .filter { it.optString("lang") == "tur" }
+            .take(6)
+            .forEachIndexed { i, s ->
+                val file = s.str("url") ?: return@forEachIndexed
+                callback(newSubtitleFile("Türkçe OpenSubtitles ${i + 1}", file))
+            }
+    }
+
+    private fun normalize(s: String) =
+        s.lowercase(Locale.US).replace(Regex("""[^\p{L}\p{N}]+"""), " ").trim()
+
+    private fun catUrl(href: String): String {
+        val full = if (href.startsWith("http")) href
+        else "https://www.subtitlecat.com/" + href.trimStart('/')
+        return full.replace(" ", "%20").replace("[", "%5B").replace("]", "%5D")
+    }
+
+    private suspend fun subtitleCat(
+        title: String?,
+        year: String?,
+        season: Int?,
+        episode: Int?,
+        callback: (SubtitleFile) -> Unit
+    ) {
+        if (title == null) return
+        val tag = if (season != null) String.format(Locale.US, "S%02dE%02d", season, episode) else year.orEmpty()
+        val words = normalize(title).split(" ")
+        val search = app.get("https://www.subtitlecat.com/index.php?search=${enc("$title $tag".trim())}").text
+        val pages = Jsoup.parse(search).select("a[href*=subs/]").toList().filter { a ->
+            val text = " " + normalize(a.text()) + " "
+            words.all { text.contains(" $it ") } && text.contains(" ${tag.lowercase(Locale.US)}")
+        }.map { catUrl(it.attr("href")) }.distinct().take(8)
+
+        pages.amap { page ->
+            try {
+                Jsoup.parse(app.get(page).text)
+                    .selectFirst("a[href$=-tr.srt]")?.attr("href")?.let { catUrl(it) }
+            } catch (e: Exception) {
+                null
+            }
+        }.filterNotNull().distinct().take(5).forEachIndexed { i, file ->
+            callback(newSubtitleFile("Türkçe SubtitleCat ${i + 1}", file))
+        }
+    }
+}
