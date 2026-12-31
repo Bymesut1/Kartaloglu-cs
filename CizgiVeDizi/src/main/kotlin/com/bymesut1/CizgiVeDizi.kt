@@ -661,10 +661,13 @@ class CizgiVeDizi : MainAPI() {
             "guard(window);" + gate +
             "function go(d){try{var w=d.defaultView;guard(w);var t=d.querySelector('.cvd-tanit-tamam');if(t)t.click();" +
             "var v=d.querySelector('video');" +
+            "if(v){if(v.currentSrc&&v.currentSrc.indexOf('http')==0&&!w.cvdS){w.cvdS=1;console.log('cvd:src='+v.currentSrc)}" +
+            "if((w.cvdN=(w.cvdN||0)+1)<=6)console.log('cvd:dbg paused='+v.paused+' ready='+v.readyState+' net='+v.networkState+' err='+(v.error?v.error.code:0)+' src='+(v.currentSrc||v.src||'').slice(0,120))}" +
             "if(w.videojs&&w.videojs.getPlayers){var ps=w.videojs.getPlayers();for(var k in ps){var pl=ps[k];" +
             "if(pl&&pl.paused&&pl.paused()){pl.muted(true);var r=pl.play();if(r&&r.catch)r.catch(function(){})}}}" +
             "if(v&&v.paused){v.muted=true;var p=v.play();if(p&&p.catch)p.catch(function(){});" +
             "var c=d.getElementById('centerPlay');if(c&&v.paused)c.click()}}catch(e){}}" +
+            "if(!document.querySelector('video')&&(window.cvdM=(window.cvdM||0)+1)<=4)console.log('cvd:dbg video yok iframe='+document.querySelectorAll('iframe').length+' '+document.title);" +
             "go(document);document.querySelectorAll('iframe').forEach(function(f){try{go(f.contentDocument)}catch(e){}})},1000)}"
 
     private val videoRegex = Regex("""^https://player\.abyssplayer\.com/[A-Za-z0-9_-]+|^https://video\.[a-z0-9.-]+/(?!yetki\.php|preview)(?![^?]*/preview/)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)""")
@@ -698,6 +701,8 @@ class CizgiVeDizi : MainAPI() {
                 val decor = activity.window.decorView as android.view.ViewGroup
                 var finished = false
                 var view: CaptureView? = null
+                val rangeReqs = java.util.Collections.synchronizedList(mutableListOf<okhttp3.Request>())
+                var rangeTimer = false
                 try {
                     val web = CaptureView(activity)
                     view = web
@@ -746,6 +751,22 @@ class CizgiVeDizi : MainAPI() {
 
                     // Reklamların açmaya çalıştığı yeni pencereler iptal edilir
                     web.webChromeClient = object : android.webkit.WebChromeClient() {
+                        // Sayfadaki script videonun adresini bildirirse onu kullan
+                        override fun onConsoleMessage(m: android.webkit.ConsoleMessage): Boolean {
+                            val text = m.message().orEmpty()
+                            if (text.startsWith("cvd:")) {
+                                Log.d("CVD", "js $text")
+                                if (text.startsWith("cvd:src=") && mainRef.get() == null) {
+                                    val src = text.removePrefix("cvd:src=").trim()
+                                    if (src.startsWith("http") && !src.contains("/preview")) {
+                                        val req = okhttp3.Request.Builder().url(src).header("Referer", referer).build()
+                                        if (mainRef.compareAndSet(null, req)) handler.post { finish() }
+                                    }
+                                }
+                            }
+                            return true
+                        }
+
                         override fun onCreateWindow(
                             view: android.webkit.WebView,
                             isDialog: Boolean,
@@ -761,6 +782,30 @@ class CizgiVeDizi : MainAPI() {
                             request: android.webkit.WebResourceRequest
                         ): android.webkit.WebResourceResponse? {
                             val u = request.url.toString()
+                            val range = request.requestHeaders.entries.firstOrNull { it.key.equals("Range", true) }?.value
+                            val noise = listOf("google", "yandex", "doubleclick", "cloudflare", "gstatic", "tailwind", "luugy", "bvtpk", "media-analytic", "inkvm", "youtube")
+                            val isStatic = Regex("""\.(?:js|css|png|jpe?g|webp|avif|gif|svg|ico|woff2?|ttf|json|vtt|srt)(?:\?|$)""").containsMatchIn(u)
+                            if (!isStatic && noise.none { u.contains(it) }) {
+                                Log.d("CVD", "istek ${request.method} ${u.take(150)}${if (range != null) " range=$range" else ""}")
+                                if (range != null && !request.url.host.orEmpty().endsWith(ourHost)) {
+                                    rangeReqs.add(toRequest(request))
+                                    handler.post {
+                                        // Adres düzeniyle eşleşmese de Range'li medya isteği geldiyse 6 sn içinde karar ver
+                                        if (!rangeTimer && !finished) {
+                                            rangeTimer = true
+                                            handler.postDelayed({
+                                                if (mainRef.get() == null && rangeReqs.isNotEmpty()) {
+                                                    val pick = rangeReqs.lastOrNull { soraRegex.containsMatchIn(it.url.toString()) }
+                                                        ?: rangeReqs.firstOrNull()
+                                                    Log.d("CVD", "range tahmini: ${pick?.url}")
+                                                    mainRef.compareAndSet(null, pick)
+                                                    finish()
+                                                }
+                                            }, 6000)
+                                        }
+                                    }
+                                }
+                            }
                             if (intercept.containsMatchIn(u)) {
                                 if (mainRef.compareAndSet(null, toRequest(request))) handler.post { finish() }
                             } else if (extra != null && extra.containsMatchIn(u)) {
