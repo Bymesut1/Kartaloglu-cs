@@ -6,6 +6,7 @@ import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
@@ -413,29 +414,17 @@ class ZipFilmizle : MainAPI() {
         url: String,
         referer: String,
         callback: (ExtractorLink) -> Unit,
-        headers: Map<String, String> = emptyMap(),
-        single: Boolean = false
+        headers: Map<String, String> = emptyMap()
     ): Boolean {
-        val links = if (single) null else try {
-            M3u8Helper.generateM3u8(source = name, streamUrl = url, referer = referer, headers = headers)
-        } catch (e: Exception) {
-            log("generateM3u8 hata: ${e.message} url=$url")
-            null
-        }
-
-        if (!links.isNullOrEmpty()) {
-            log("m3u8 ($name) ${links.size} kalite")
-            links.forEach(callback)
-        } else {
-            log("m3u8 ($name) tek link olarak veriliyor: $url")
-            callback(
-                newExtractorLink(name, name, url, ExtractorLinkType.M3U8) {
-                    this.referer = referer
-                    this.headers = headers
-                    this.quality = Qualities.Unknown.value
-                }
-            )
-        }
+        // Her kaynak TEK link: master liste olduğu gibi verilir, kaliteyi oynatıcı seçer (ek istek yok, hızlı)
+        log("m3u8 ($name): $url")
+        callback(
+            newExtractorLink(name, name, url, ExtractorLinkType.M3U8) {
+                this.referer = referer
+                this.headers = headers
+                this.quality = Qualities.Unknown.value
+            }
+        )
         return true
     }
 
@@ -468,6 +457,13 @@ class ZipFilmizle : MainAPI() {
             vidmolyTried = true
             val ck = fireCookies[url]?.takeIf { it.isNotBlank() }
                 ?: runCatching { android.webkit.CookieManager.getInstance().getCookie(url) }.getOrNull().orEmpty()
+            if (url.contains("md5=")) {
+                val h = LinkedHashMap<String, String>()
+                h["User-Agent"] = UA_FLOW
+                if (ck.isNotBlank()) h["Cookie"] = ck
+                vidmolyOk = true
+                return emitM3u8(name, url, referer, callback, h)
+            }
             val refs = listOf(referer, originOf(url), "https://vidmoly.to/").distinct()
             fun mk(r: String, withOrigin: Boolean): Map<String, String> {
                 val h = LinkedHashMap<String, String>()
@@ -497,9 +493,9 @@ class ZipFilmizle : MainAPI() {
             }
             vidmolyOk = verified
             dbg("vidmoly medya=$url verified=$verified")
-            return emitM3u8(name, url, goodRef, callback, goodHdr, single = true)
+            return emitM3u8(name, url, goodRef, callback, goodHdr)
         }
-        return if (hls) emitM3u8(name, url, referer, callback, emptyMap(), name.contains("bronz", true)) // m3u8 / master.txt / playlist.txt
+        return if (hls) emitM3u8(name, url, referer, callback, emptyMap()) // m3u8 / master.txt / playlist.txt
         else emitVideo(name, url, referer, callback)
     }
 
@@ -656,7 +652,7 @@ class ZipFilmizle : MainAPI() {
                     dbg("loadvid: videoToken bulunamadı kod=${page.code}")
                     return false
                 }
-                return emitM3u8("Fast", direct, "$origin/", callback, headers, single = true)
+                return emitM3u8("Fast", direct, "$origin/", callback, headers)
             }
 
             val csrf = page.document.selectFirst("meta[name=csrf-token]")?.attr("content").orEmpty()
@@ -765,7 +761,7 @@ class ZipFilmizle : MainAPI() {
             vidmolyTried = true
             vidmolyOk = ok
             // Doğrulansa da doğrulanmasa da aynı başlıklarla ver (ExoPlayer bazen farklı davranır)
-            emitM3u8(name, media, ref, callback, hdr, single = true)
+            emitM3u8(name, media, ref, callback, hdr)
             true
         } catch (e: Exception) {
             dbg("Vidmoly yakalama hatası: ${e.message}")
@@ -1079,23 +1075,34 @@ class ZipFilmizle : MainAPI() {
         return ok
     }
 
-    // Film sayfasındaki kaynak (part) bağlantılarını bulur; bulunamazsa 2 ve 3 numaralı part sayfaları denenir
+    // Sitedeki sekmeler: <div class="keremiya_part"> <a ..><span>FASTM</span></a> <span>VIDMOLY</span> </div>
+    // Açık olan sekme düz <span>, diğerleri <a>. Kaynak adı buradan alınır (FASTM, VIDMOLY, BRONZ).
     private fun partPages(doc: Document, base: String): LinkedHashMap<String, String> {
         val map = LinkedHashMap<String, String>()
-        map["$base/"] = "Kaynak 1"
-        val defaults = mapOf(2 to "Kaynak 2", 3 to "Kaynak 3")
-        val basePath = runCatching { URI(base).path.trimEnd('/') }.getOrDefault("")
-        if (basePath.isNotBlank()) {
-            val rx = Regex("^" + Regex.escape(basePath) + "/(\\d{1,2})/?$")
-            doc.select("a[href]").forEach { a ->
-                val abs = fixUrlNull(a.attr("href").trim().substringBefore("#")) ?: return@forEach
-                val path = runCatching { URI(abs).path }.getOrNull() ?: return@forEach
-                val n = rx.find(path)?.groupValues?.get(1)?.toIntOrNull() ?: return@forEach
-                if (n < 2) return@forEach
-                map.putIfAbsent("$base/$n/", "Kaynak $n")
+        doc.selectFirst("div.keremiya_part")?.children()?.forEach { el ->
+            // "( HD )" yazısı style'lı span; sekme değil
+            if (el.tagName() == "span" && el.hasAttr("style")) return@forEach
+            val label = el.text().trim()
+            if (label.isBlank()) return@forEach
+            val href = when (el.tagName()) {
+                "a" -> fixUrlNull(el.attr("href").trim()) ?: return@forEach
+                "span" -> "$base/"
+                else -> return@forEach
+            }
+            val u = label.uppercase(java.util.Locale.ROOT)
+            map[href.trimEnd('/') + "/"] = when {
+                "FAST" in u -> "Fast"
+                "MOLY" in u -> "Vidmoly"
+                "BRON" in u -> "Bronz"
+                else -> label
             }
         }
-        defaults.forEach { (n, l) -> map.putIfAbsent("$base/$n/", l) }
+        // Sekme bulunamazsa eski yöntem: sayfa, /2/ ve /3/
+        if (map.isEmpty()) {
+            map["$base/"] = "Kaynak 1"
+            map["$base/2/"] = "Kaynak 2"
+            map["$base/3/"] = "Kaynak 3"
+        }
         return map
     }
 
@@ -1110,7 +1117,6 @@ class ZipFilmizle : MainAPI() {
         vidmolyTried = false
         vidmolyOk = false
 
-        // Kaynakların adı linkten anlaşılır (Fast / Vidmoly / Bronz)
         val base = data.trimEnd('/').removeSuffix("/1")
         val firstDoc = try {
             app.get("$base/", referer = "$mainUrl/").document
@@ -1124,35 +1130,37 @@ class ZipFilmizle : MainAPI() {
 
         val seen: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
-        // Üç kaynak AYNI ANDA denenir; linkler kovalarda toplanır, sonra sırayla verilir
-        val entries = pages.entries.toList()
-        val buckets = entries.map { java.util.Collections.synchronizedList(mutableListOf<ExtractorLink>()) }
-        val results = entries.indices.toList().amap { i ->
+        // Kaynaklar aynı anda çözülür; hazır olan beklemeden listeye düşer. Sekme başına TEK link.
+        val results = pages.entries.toList().amap { entry ->
+            val label = entry.value
+            val links = java.util.Collections.synchronizedList(mutableListOf<ExtractorLink>())
             try {
-                processPage(entries[i].key, entries[i].value, firstDoc, base, seen, subtitleCallback) { buckets[i].add(it) }
-            } catch (e: Exception) {
-                dbg("kaynak hatası (${entries[i].value}): ${e.message}")
-                false
-            }
-        }
-        // Gerçekten link üretip üretmediğine bakılır (bazı çıkarıcılar link vermeden "true" döner)
-        val hasLinks = buckets.map { it.isNotEmpty() }
-        val found = hasLinks.any { it }
-
-        // Sıra sitedeki gibi: Fast, Vidmoly, Bronz. Aynı link iki kez, BRONZ birden fazla gösterilmez.
-        val emitted = HashSet<String>()
-        var bronzDone = false
-        buckets.forEach { b ->
-            b.toList().forEach { link ->
-                if (link.name.contains("bronz", true)) {
-                    if (bronzDone) return@forEach
-                    bronzDone = true
+                withTimeoutOrNull(25_000L) {
+                    processPage(entry.key, label, firstDoc, base, seen, subtitleCallback) { links.add(it) }
                 }
-                if (emitted.add(link.name + "|" + link.url)) callback(link)
+            } catch (e: Exception) {
+                dbg("kaynak hatası ($label): ${e.message}")
+            }
+            val best = links.toList().maxByOrNull { it.quality }
+            if (best == null) {
+                dbg("link çıkmadı: $label")
+                false
+            } else {
+                // Ad sitedeki sekmeyle aynı olsun (örn. VIDMOLY sekmesi LoadVid sunucusunu kullanabiliyor)
+                val name = if (label.startsWith("Kaynak")) best.name else label
+                callback(
+                    newExtractorLink(name, name, best.url, best.type) {
+                        this.referer = best.referer
+                        this.headers = best.headers
+                        this.quality = best.quality
+                    }
+                )
+                true
             }
         }
+        val found = results.any { it }
 
-        if ((!found || (vidmolyTried && !vidmolyOk)) && DEBUG && SHOW_DEBUG_LINKS) {
+        if (!found && DEBUG && SHOW_DEBUG_LINKS) {
             dbgBuf.toList().takeLast(6).forEach { msg ->
                 callback(
                     newExtractorLink("DEBUG", "🐞 ${msg.take(300)}", "https://debug.local/", ExtractorLinkType.VIDEO) {
