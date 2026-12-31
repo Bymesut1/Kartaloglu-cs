@@ -667,25 +667,187 @@ class CizgiVeDizi : MainAPI() {
             "var c=d.getElementById('centerPlay');if(c&&v.paused)c.click()}}catch(e){}}" +
             "go(document);document.querySelectorAll('iframe').forEach(function(f){try{go(f.contentDocument)}catch(e){}})},1000)}"
 
+    private val videoRegex = Regex("""^https://player\.abyssplayer\.com/[A-Za-z0-9_-]+|^https://video\.[a-z0-9.-]+/(?!yetki\.php|preview)(?![^?]*/preview/)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)""")
+    private val soraRegex = Regex("""^https://[^/]+/sora/\d+/""")
+    private val gcsRegex = Regex("""^https://storage\.googleapis\.com/mediastorage/[^?#]+\.mp4""")
+
+    // Dokunmaları yalnızca bizim gönderdiğimiz olaylara açan, ekranda görünmeyen WebView
+    private class CaptureView(context: android.content.Context) : android.webkit.WebView(context) {
+        @Volatile var allowTouch = false
+        override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean =
+            if (allowTouch) super.dispatchTouchEvent(event) else false
+    }
+
+    // Kendi gizli WebView'ımız: medya oynatma izni açık, reklam popup'ları kapalı, gerçek dokunma gönderebilir
+    private suspend fun capture(
+        url: String?,
+        html: String?,
+        referer: String,
+        intercept: Regex,
+        extra: Regex?,
+        script: String,
+        tap: Boolean,
+        timeoutMs: Long,
+    ): Pair<okhttp3.Request?, List<okhttp3.Request>>? {
+        val activity = com.lagradost.cloudstream3.CommonActivity.activity ?: return null
+        return suspendCoroutine { cont ->
+            activity.runOnUiThread {
+                val handler = android.os.Handler(android.os.Looper.getMainLooper())
+                val mainRef = java.util.concurrent.atomic.AtomicReference<okhttp3.Request?>(null)
+                val extras = java.util.Collections.synchronizedList(mutableListOf<okhttp3.Request>())
+                val decor = activity.window.decorView as android.view.ViewGroup
+                var finished = false
+                var view: CaptureView? = null
+                try {
+                    val web = CaptureView(activity)
+                    view = web
+                    val width = 960
+                    val height = 540
+                    web.alpha = 0.01f
+                    web.isFocusable = false
+                    web.isFocusableInTouchMode = false
+                    decor.addView(web, android.widget.FrameLayout.LayoutParams(width, height))
+
+                    fun finish() {
+                        if (finished) return
+                        finished = true
+                        handler.removeCallbacksAndMessages(null)
+                        try {
+                            decor.removeView(web)
+                            web.stopLoading()
+                            web.destroy()
+                        } catch (e: Exception) {
+                            Log.d("CVD", "capture kapanış: ${e.message}")
+                        }
+                        cont.resume(Pair(mainRef.get(), extras.toList()))
+                    }
+
+                    fun toRequest(r: android.webkit.WebResourceRequest): okhttp3.Request {
+                        val builder = okhttp3.Request.Builder().url(r.url.toString())
+                        r.requestHeaders.forEach { (key, value) ->
+                            try {
+                                builder.header(key, value)
+                            } catch (e: Exception) {
+                            }
+                        }
+                        if (r.requestHeaders.keys.none { it.equals("Referer", true) }) builder.header("Referer", referer)
+                        return builder.build()
+                    }
+
+                    web.settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        mediaPlaybackRequiresUserGesture = false
+                        javaScriptCanOpenWindowsAutomatically = false
+                        setSupportMultipleWindows(true)
+                        mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    }
+                    android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+
+                    // Reklamların açmaya çalıştığı yeni pencereler iptal edilir
+                    web.webChromeClient = object : android.webkit.WebChromeClient() {
+                        override fun onCreateWindow(
+                            view: android.webkit.WebView,
+                            isDialog: Boolean,
+                            isUserGesture: Boolean,
+                            resultMsg: android.os.Message
+                        ): Boolean = false
+                    }
+
+                    val ourHost = mainUrl.removePrefix("https://")
+                    web.webViewClient = object : android.webkit.WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: android.webkit.WebView,
+                            request: android.webkit.WebResourceRequest
+                        ): android.webkit.WebResourceResponse? {
+                            val u = request.url.toString()
+                            if (intercept.containsMatchIn(u)) {
+                                if (mainRef.compareAndSet(null, toRequest(request))) handler.post { finish() }
+                            } else if (extra != null && extra.containsMatchIn(u)) {
+                                extras.add(toRequest(request))
+                            }
+                            return null
+                        }
+
+                        // Reklamların sayfayı başka siteye yönlendirmesini engelle
+                        override fun shouldOverrideUrlLoading(
+                            view: android.webkit.WebView,
+                            request: android.webkit.WebResourceRequest
+                        ): Boolean = request.isForMainFrame && !request.url.host.orEmpty().endsWith(ourHost)
+
+                        override fun onPageFinished(view: android.webkit.WebView, url: String?) {
+                            view.evaluateJavascript(script, null)
+                        }
+                    }
+
+                    if (tap) {
+                        // Çapraz kaynaklı oynatıcının içine script erişemez: ortadaki oynat düğmesine gerçek dokunma gönder
+                        val tapper = object : Runnable {
+                            var count = 0
+                            override fun run() {
+                                if (finished || count >= 5) return
+                                count++
+                                if (mainRef.get() == null && extras.isEmpty()) {
+                                    val now = android.os.SystemClock.uptimeMillis()
+                                    val x = width / 2f
+                                    val y = height / 2f
+                                    val down = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_DOWN, x, y, 0)
+                                    val up = android.view.MotionEvent.obtain(now, now + 80, android.view.MotionEvent.ACTION_UP, x, y, 0)
+                                    web.allowTouch = true
+                                    web.dispatchTouchEvent(down)
+                                    web.dispatchTouchEvent(up)
+                                    web.allowTouch = false
+                                    down.recycle()
+                                    up.recycle()
+                                    handler.postDelayed(this, 3500)
+                                }
+                            }
+                        }
+                        handler.postDelayed(tapper, 4000)
+                    }
+
+                    handler.postDelayed({ finish() }, timeoutMs)
+                    if (html != null) web.loadDataWithBaseURL("$mainUrl/", html, "text/html", "utf-8", null)
+                    else web.loadUrl(url ?: "about:blank", mapOf("Referer" to referer))
+                } catch (e: Exception) {
+                    Log.d("CVD", "capture hata: ${e.message}")
+                    if (!finished) {
+                        finished = true
+                        try {
+                            view?.let { decor.removeView(it); it.destroy() }
+                        } catch (_: Exception) {
+                        }
+                        cont.resume(Pair(null, emptyList()))
+                    }
+                }
+            }
+        }
+    }
+
     private suspend fun captureVideo(pageUrl: String, referer: String, clickGate: Boolean, timeoutMs: Long): okhttp3.Request? {
-        // Onay düğmesine yalnızca kullanıcı onay verdiyse basılır
+        // Onay fonksiyonu yalnızca kullanıcı onay verdiyse çağrılır
         val gate = if (clickGate) "if(!window.cvdG){window.cvdG=1;if(typeof acceptAdultContent==='function'){try{acceptAdultContent()}catch(e){}}else{document.querySelectorAll('button').forEach(function(b){if((b.textContent||'').indexOf('büyüğüm')>-1)b.click()})}}" else ""
+        val script = playerScript(gate)
+        capture(pageUrl, null, referer, videoRegex, null, script, false, timeoutMs)?.let { return it.first }
+        // Etkinlik yoksa eski yöntem
         val resolver = WebViewResolver(
-            // video isteği ya da harici Abyss oynatıcısının sayfası (izin, önizleme, resim, altyazı değil)
-            interceptUrl = Regex("""^https://player\.abyssplayer\.com/[A-Za-z0-9_-]+|^https://video\.[a-z0-9.-]+/(?!yetki\.php|preview)(?![^?]*/preview/)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)"""),
+            interceptUrl = videoRegex,
             userAgent = null,
             useOkhttp = false,
-            script = playerScript(gate),
+            script = script,
             timeout = timeoutMs
         )
         return resolver.resolveUsingWebView(url = pageUrl, referer = referer).first
     }
 
-    // Abyss oynatıcısı başka bir siteden gömülü olduğu için doğrudan açılır; asıl akış "sora" adresi
+    // Abyss oynatıcısı bizim sitemizin içinde (iframe) açılmalı; tek başına açılınca başka sayfaya yönlendiriyor
     private suspend fun captureAbyss(url: String): Pair<okhttp3.Request?, List<okhttp3.Request>> {
+        val html = "<!doctype html><html><body style='margin:0;background:#000'><iframe src='${url.replace("&", "&amp;")}' " +
+            "allow='autoplay; fullscreen' allowfullscreen style='border:0;width:100vw;height:100vh'></iframe></body></html>"
+        capture(null, html, "$mainUrl/", soraRegex, gcsRegex, playerScript(""), true, 40_000L)?.let { return it }
         val resolver = WebViewResolver(
-            interceptUrl = Regex("""^https://[^/]+/sora/\d+/"""),
-            additionalUrls = listOf(Regex("""^https://storage\.googleapis\.com/mediastorage/[^?#]+\.mp4""")),
+            interceptUrl = soraRegex,
+            additionalUrls = listOf(gcsRegex),
             userAgent = null,
             useOkhttp = false,
             script = playerScript(""),
@@ -693,6 +855,7 @@ class CizgiVeDizi : MainAPI() {
         )
         return resolver.resolveUsingWebView(url = url, referer = "$mainUrl/")
     }
+
 
 
     // ---------------- Yerel aracı sunucu ----------------
