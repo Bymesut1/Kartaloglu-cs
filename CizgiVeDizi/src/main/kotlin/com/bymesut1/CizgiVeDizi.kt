@@ -583,7 +583,7 @@ class CizgiVeDizi : MainAPI() {
         }
 
         // 1) Gizli WebView: sitenin kendi oynatıcısı gibi, saniyeler içinde video adresini yakalar
-        if (pageUrl != null) webViewFallback(pageUrl, emptyList(), counted)
+        if (pageUrl != null) webViewFallback(pageUrl, { playerUrls(siteId, b, pageUrl) }, counted)
 
         // 2) WebView başarısızsa eski yöntemler
         if (count == 0) {
@@ -665,8 +665,8 @@ class CizgiVeDizi : MainAPI() {
             "if((w.cvdN=(w.cvdN||0)+1)<=6)console.log('cvd:dbg paused='+v.paused+' ready='+v.readyState+' net='+v.networkState+' err='+(v.error?v.error.code:0)+' src='+(v.currentSrc||v.src||'').slice(0,120))}" +
             "if(w.videojs&&w.videojs.getPlayers){var ps=w.videojs.getPlayers();for(var k in ps){var pl=ps[k];" +
             "if(pl&&pl.paused&&pl.paused()){pl.muted(true);var r=pl.play();if(r&&r.catch)r.catch(function(){})}}}" +
-            "if(v&&v.paused){v.muted=true;var p=v.play();if(p&&p.catch)p.catch(function(){});" +
-            "var c=d.getElementById('centerPlay');if(c&&v.paused)c.click()}}catch(e){}}" +
+            "var c=d.getElementById('centerPlay');if(c&&!w.cvdC){w.cvdC=1;c.click()}" +
+            "if(v&&v.paused){v.muted=true;var p=v.play();if(p&&p.catch)p.catch(function(){})}}catch(e){}}" +
             "if(!document.querySelector('video')&&(window.cvdM=(window.cvdM||0)+1)<=4)console.log('cvd:dbg video yok iframe='+document.querySelectorAll('iframe').length+' '+document.title);" +
             "go(document);document.querySelectorAll('iframe').forEach(function(f){try{go(f.contentDocument)}catch(e){}})},1000)}"
 
@@ -721,6 +721,10 @@ class CizgiVeDizi : MainAPI() {
                             decor.removeView(web)
                             web.stopLoading()
                             web.destroy()
+                            if (android.os.Build.VERSION.SDK_INT >= 24) {
+                                android.webkit.ServiceWorkerController.getInstance()
+                                    .setServiceWorkerClient(object : android.webkit.ServiceWorkerClient() {})
+                            }
                         } catch (e: Exception) {
                             Log.d("CVD", "capture kapanış: ${e.message}")
                         }
@@ -754,6 +758,7 @@ class CizgiVeDizi : MainAPI() {
                         // Sayfadaki script videonun adresini bildirirse onu kullan
                         override fun onConsoleMessage(m: android.webkit.ConsoleMessage): Boolean {
                             val text = m.message().orEmpty()
+                            if (!text.startsWith("cvd:")) Log.d("CVD", "konsol ${text.take(200)}")
                             if (text.startsWith("cvd:")) {
                                 Log.d("CVD", "js $text")
                                 if (text.startsWith("cvd:src=") && mainRef.get() == null) {
@@ -776,41 +781,61 @@ class CizgiVeDizi : MainAPI() {
                     }
 
                     val ourHost = mainUrl.removePrefix("https://")
+                    fun inspect(request: android.webkit.WebResourceRequest, from: String) {
+                        val u = request.url.toString()
+                        val range = request.requestHeaders.entries.firstOrNull { it.key.equals("Range", true) }?.value
+                        val noise = listOf("google", "yandex", "doubleclick", "cloudflare", "gstatic", "tailwind", "luugy", "bvtpk", "media-analytic", "inkvm", "youtube")
+                        val isStatic = Regex("""\.(?:js|css|png|jpe?g|webp|avif|gif|svg|ico|woff2?|ttf|json|vtt|srt)(?:\?|$)""").containsMatchIn(u)
+                        if (!isStatic && noise.none { u.contains(it) }) {
+                            Log.d("CVD", "istek$from ${request.method} ${u.take(150)}${if (range != null) " range=$range" else ""}")
+                            if (range != null && !request.url.host.orEmpty().endsWith(ourHost)) {
+                                rangeReqs.add(toRequest(request))
+                                handler.post {
+                                    // Adres düzeniyle eşleşmese de Range'li medya isteği geldiyse 6 sn içinde karar ver
+                                    if (!rangeTimer && !finished) {
+                                        rangeTimer = true
+                                        handler.postDelayed({
+                                            if (mainRef.get() == null && rangeReqs.isNotEmpty()) {
+                                                val pick = rangeReqs.lastOrNull { soraRegex.containsMatchIn(it.url.toString()) }
+                                                    ?: rangeReqs.firstOrNull()
+                                                Log.d("CVD", "range tahmini: ${pick?.url}")
+                                                mainRef.compareAndSet(null, pick)
+                                                finish()
+                                            }
+                                        }, 6000)
+                                    }
+                                }
+                            }
+                        }
+                        if (intercept.containsMatchIn(u)) {
+                            if (mainRef.compareAndSet(null, toRequest(request))) handler.post { finish() }
+                        } else if (extra != null && extra.containsMatchIn(u)) {
+                            extras.add(toRequest(request))
+                            // Yedek link bulunduysa gizli pencereyi (ve sesini) uzun süre açık tutma
+                            handler.postDelayed({ finish() }, 8000)
+                        }
+                    }
+
+                    // Abyss videoyu Service Worker üzerinden indiriyor; bu istekler WebViewClient'a düşmez
+                    if (android.os.Build.VERSION.SDK_INT >= 24) {
+                        android.webkit.ServiceWorkerController.getInstance().setServiceWorkerClient(
+                            object : android.webkit.ServiceWorkerClient() {
+                                override fun shouldInterceptRequest(
+                                    request: android.webkit.WebResourceRequest
+                                ): android.webkit.WebResourceResponse? {
+                                    inspect(request, "-sw")
+                                    return null
+                                }
+                            }
+                        )
+                    }
+
                     web.webViewClient = object : android.webkit.WebViewClient() {
                         override fun shouldInterceptRequest(
                             view: android.webkit.WebView,
                             request: android.webkit.WebResourceRequest
                         ): android.webkit.WebResourceResponse? {
-                            val u = request.url.toString()
-                            val range = request.requestHeaders.entries.firstOrNull { it.key.equals("Range", true) }?.value
-                            val noise = listOf("google", "yandex", "doubleclick", "cloudflare", "gstatic", "tailwind", "luugy", "bvtpk", "media-analytic", "inkvm", "youtube")
-                            val isStatic = Regex("""\.(?:js|css|png|jpe?g|webp|avif|gif|svg|ico|woff2?|ttf|json|vtt|srt)(?:\?|$)""").containsMatchIn(u)
-                            if (!isStatic && noise.none { u.contains(it) }) {
-                                Log.d("CVD", "istek ${request.method} ${u.take(150)}${if (range != null) " range=$range" else ""}")
-                                if (range != null && !request.url.host.orEmpty().endsWith(ourHost)) {
-                                    rangeReqs.add(toRequest(request))
-                                    handler.post {
-                                        // Adres düzeniyle eşleşmese de Range'li medya isteği geldiyse 6 sn içinde karar ver
-                                        if (!rangeTimer && !finished) {
-                                            rangeTimer = true
-                                            handler.postDelayed({
-                                                if (mainRef.get() == null && rangeReqs.isNotEmpty()) {
-                                                    val pick = rangeReqs.lastOrNull { soraRegex.containsMatchIn(it.url.toString()) }
-                                                        ?: rangeReqs.firstOrNull()
-                                                    Log.d("CVD", "range tahmini: ${pick?.url}")
-                                                    mainRef.compareAndSet(null, pick)
-                                                    finish()
-                                                }
-                                            }, 6000)
-                                        }
-                                    }
-                                }
-                            }
-                            if (intercept.containsMatchIn(u)) {
-                                if (mainRef.compareAndSet(null, toRequest(request))) handler.post { finish() }
-                            } else if (extra != null && extra.containsMatchIn(u)) {
-                                extras.add(toRequest(request))
-                            }
+                            inspect(request, "")
                             return null
                         }
 
@@ -873,16 +898,28 @@ class CizgiVeDizi : MainAPI() {
         // Onay fonksiyonu yalnızca kullanıcı onay verdiyse çağrılır
         val gate = if (clickGate) "if(!window.cvdG){window.cvdG=1;if(typeof acceptAdultContent==='function'){try{acceptAdultContent()}catch(e){}}else{document.querySelectorAll('button').forEach(function(b){if((b.textContent||'').indexOf('büyüğüm')>-1)b.click()})}}" else ""
         val script = playerScript(gate)
-        capture(pageUrl, null, referer, videoRegex, null, script, false, timeoutMs)?.let { return it.first }
-        // Etkinlik yoksa eski yöntem
-        val resolver = WebViewResolver(
-            interceptUrl = videoRegex,
-            userAgent = null,
-            useOkhttp = false,
-            script = script,
-            timeout = timeoutMs
-        )
-        return resolver.resolveUsingWebView(url = pageUrl, referer = referer).first
+        // 1) Daha önce Jessie gibi bölümlerde çalışan yöntem (kısa süre)
+        try {
+            val resolver = WebViewResolver(
+                interceptUrl = videoRegex,
+                userAgent = null,
+                useOkhttp = false,
+                script = script,
+                timeout = minOf(timeoutMs, 10_000L)
+            )
+            resolver.resolveUsingWebView(url = pageUrl, referer = referer).first?.let { return it }
+        } catch (e: Exception) {
+            Log.d("CVD", "resolver: ${e.message}")
+        }
+        // 2) Kendi gizli penceremiz: otomatik oynatma izinli, reklam popup'ları kapalı
+        return capture(pageUrl, null, referer, videoRegex, null, script, false, minOf(timeoutMs, 30_000L))?.first
+    }
+
+    // Sitenin kendi oynatıcı sayfasını (player.php) sitenin içinde bir iframe gibi açar
+    private suspend fun captureEmbedded(playerUrl: String, timeoutMs: Long): okhttp3.Request? {
+        val html = "<!doctype html><html><body style='margin:0;background:#000'><iframe src='${playerUrl.replace("&", "&amp;")}' " +
+            "allow='autoplay; fullscreen' allowfullscreen style='border:0;width:100vw;height:100vh'></iframe></body></html>"
+        return capture(null, html, "$mainUrl/", videoRegex, null, playerScript(""), false, timeoutMs)?.first
     }
 
     // Abyss oynatıcısı bizim sitemizin içinde (iframe) açılmalı; tek başına açılınca başka sayfaya yönlendiriyor
@@ -908,7 +945,7 @@ class CizgiVeDizi : MainAPI() {
     private class Session(
         val pageUrl: String,
         val referer: String,
-        val abyss: Boolean,
+        val recapture: suspend () -> okhttp3.Request?,
         @Volatile var url: String,
         @Volatile var headers: Map<String, String>,
     )
@@ -1007,7 +1044,7 @@ class CizgiVeDizi : MainAPI() {
             val latch = java.util.concurrent.CountDownLatch(1)
             var request: okhttp3.Request? = null
             val job: suspend () -> okhttp3.Request? = {
-                if (session.abyss) captureAbyss(session.pageUrl).first else captureVideo(session.pageUrl, session.referer, clickGate = adultConfirmed, timeoutMs = 20_000L)
+                session.recapture()
             }
             job.startCoroutine(Continuation(EmptyCoroutineContext) { result ->
                 request = result.getOrNull()
@@ -1035,19 +1072,11 @@ class CizgiVeDizi : MainAPI() {
         emptyList()
     }
 
-    private suspend fun webViewFallback(pageUrl: String, players: List<String>, callback: (ExtractorLink) -> Unit) {
+    private suspend fun webViewFallback(pageUrl: String, embeds: suspend () -> List<String>, callback: (ExtractorLink) -> Unit) {
         try {
             var loaded = pageUrl
             var request: okhttp3.Request? = null
-            // 1) oynatıcı sayfasını doğrudan aç: bölüm sayfasının JS'ine bağlı değil
-            for (player in players) {
-                request = captureVideo(player, pageUrl, clickGate = false, timeoutMs = 20_000L)
-                if (request != null) {
-                    loaded = player
-                    break
-                }
-            }
-            // 2) olmazsa bölüm sayfasının kendisi
+            // Bölüm sayfasını aç ve videonun geldiği yeri yakala
             if (request == null) {
                 request = captureVideo(pageUrl, "$mainUrl/", clickGate = adultConfirmed, timeoutMs = if (adultConfirmed) 45_000L else 12_000L)
                 loaded = pageUrl
@@ -1058,16 +1087,47 @@ class CizgiVeDizi : MainAPI() {
                 request = captureVideo(pageUrl, "$mainUrl/", clickGate = true, timeoutMs = 45_000L)
                 loaded = pageUrl
             }
+            var directIndex = -1
+            if (request == null) {
+                for ((index, embed) in embeds().take(2).withIndex()) {
+                    Log.d("CVD", "doğrudan oynatıcı deneniyor: kaynak $index")
+                    request = captureEmbedded(embed, 20_000L)
+                    if (request != null) {
+                        directIndex = index
+                        break
+                    }
+                }
+            }
             if (request == null) {
                 Log.d("CVD", "webview: video isteği yakalanamadı")
                 return
             }
             var playerReferer = if (loaded == pageUrl) "$mainUrl/" else pageUrl
-            var abyss = false
-            // Sayfa harici Abyss oynatıcısı açtıysa: onu doğrudan aç ve asıl akışı yakala
+            var recapture: suspend () -> okhttp3.Request? = {
+                captureVideo(pageUrl, "$mainUrl/", clickGate = adultConfirmed, timeoutMs = 20_000L)
+            }
+            if (directIndex >= 0) {
+                recapture = { embeds().getOrNull(directIndex)?.let { captureEmbedded(it, 20_000L) } }
+            }
+            // Sayfa harici Abyss oynatıcısı seçtiyse: önce sitenin kendi oynatıcılarını (player.php) dene
             if (request.url.host.endsWith("abyssplayer.com")) {
                 val abyssUrl = request.url.toString()
                 Log.d("CVD", "abyss oynatıcı: $abyssUrl")
+                var own: okhttp3.Request? = null
+                val list = embeds()
+                for ((index, embed) in list.take(2).withIndex()) {
+                    own = captureEmbedded(embed, 15_000L)
+                    if (own != null) {
+                        Log.d("CVD", "site oynatıcısı çalıştı: kaynak $index")
+                        loaded = embed
+                        playerReferer = "$mainUrl/"
+                        recapture = { embeds().getOrNull(index)?.let { captureEmbedded(it, 20_000L) } }
+                        break
+                    }
+                }
+                if (own != null) {
+                    request = own
+                } else {
                 val (main, extras) = captureAbyss(abyssUrl)
                 extras.forEachIndexed { index, extra ->
                     callback(
@@ -1086,10 +1146,11 @@ class CizgiVeDizi : MainAPI() {
                 request = main
                 loaded = abyssUrl
                 playerReferer = "$mainUrl/"
-                abyss = true
+                recapture = { captureAbyss(abyssUrl).first }
+                }
             }
             val found = request.url.toString()
-            val session = Session(loaded, playerReferer, abyss, found, videoHeaders(request))
+            val session = Session(loaded, playerReferer, recapture, found, videoHeaders(request))
             val type = if (found.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
 
             // Aracı sunucu videoyu alabiliyorsa onu kullan: izin bitince kendisi yeniliyor
