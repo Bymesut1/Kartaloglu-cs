@@ -80,8 +80,10 @@ class CizgiVeDizi : MainAPI() {
             val href = fixUrl(a.attr("href"))
             if (!href.startsWith(mainUrl) || !itemRegex.containsMatchIn(href)) return@forEach
             val img = a.select("img").firstOrNull { !it.attr("src").contains("Logo") && !it.attr("src").contains("turresim") }
-            val poster = img?.let { it.attr("data-src").ifBlank { it.attr("src") } }
-                ?.takeIf { it.contains("Poster", true) }?.let { fixUrl(it) }
+            val poster = img?.let { el ->
+                listOf("data-src", "data-lazy-src", "src").map { el.attr(it) }
+                    .firstOrNull { it.isNotBlank() && !it.startsWith("data:") }
+            }?.let { fixUrl(it) }
             val title = a.selectFirst(".name, .title, h3, h4")?.text()?.takeIf { it.isNotBlank() }
                 ?: a.selectFirst("img[alt]")?.attr("alt")?.takeIf { it.isNotBlank() }
                 ?: a.text()
@@ -105,7 +107,7 @@ class CizgiVeDizi : MainAPI() {
     }
 
     private fun listPrefs() = com.lagradost.cloudstream3.CommonActivity.activity
-        ?.getSharedPreferences("cizgivedizi_lists", android.content.Context.MODE_PRIVATE)
+        ?.getSharedPreferences("cizgivedizi_lists2", android.content.Context.MODE_PRIVATE)
 
     private fun saveItems(key: String, items: List<Item>) {
         val arr = JSONArray()
@@ -194,37 +196,55 @@ class CizgiVeDizi : MainAPI() {
     private val tmdbPosters = ConcurrentHashMap<String, String>()
 
     private fun posterPrefs() = com.lagradost.cloudstream3.CommonActivity.activity
-        ?.getSharedPreferences("cizgivedizi_posters", android.content.Context.MODE_PRIVATE)
+        ?.getSharedPreferences("cizgivedizi_posters2", android.content.Context.MODE_PRIVATE)
 
     private suspend fun readablePoster(item: Item, original: String?): String? {
-        if (original != null && !original.substringBefore("?").endsWith(".avif", true)) return original
-        tmdbPosters[item.url]?.let { return it.ifBlank { original } }
-        val saved = posterPrefs()?.getString(item.url, null)
-        if (saved != null) {
-            tmdbPosters[item.url] = saved
-            return saved.ifBlank { original }
-        }
-        val type = if (item.url.contains("/film/")) "movie" else "tv"
-        val query = java.net.URLEncoder.encode(item.title, "UTF-8")
-        val results = tmdbGet("/search/$type", "&query=$query")?.optJSONArray("results") ?: return original
-        val found = (0 until results.length()).mapNotNull { results.optJSONObject(it) }
-            .filter { !it.str("poster_path").isNullOrBlank() }
-        val best = found.firstOrNull { o ->
-            listOf("title", "name", "original_title", "original_name")
-                .any { o.str(it).equals(item.title, true) }
-        } ?: found.firstOrNull()
-        val url = best?.img("poster_path", "w500")
+        if (original != null && !isAvif(original)) return original
+        val saved = tmdbPosters[item.url] ?: posterPrefs()?.getString(item.url, null)
+        if (!saved.isNullOrBlank()) return saved
+        if (saved != null) return toJpg(original)
+
+        // Kartta afiş yoksa içeriğin kendi sayfasındakine bak
+        val source = original ?: poster(item)?.let { fixUrl(it) }
+        var url: String? = source?.takeUnless { isAvif(it) }
+        if (url == null) url = tmdbPoster(item)
+        if (url == null) url = toJpg(source)
         tmdbPosters[item.url] = url.orEmpty()
-        posterPrefs()?.edit()?.putString(item.url, url.orEmpty())?.apply()
-        return url ?: original
+        // Hiç bulunamadıysa kalıcı kaydetme, sonraki açılışta yine denensin
+        if (url != null) posterPrefs()?.edit()?.putString(item.url, url)?.apply()
+        return url
+    }
+
+    // "Ad (2009)", "Ad: Alt Ad" gibi başlıklar için sırayla daha sade aramalar; önce kendi türü, sonra diğeri
+    private suspend fun tmdbPoster(item: Item): String? {
+        val clean = item.title.replace(Regex("""\([^)]*\)"""), "").trim()
+        val queries = listOf(clean, clean.substringBefore(":").trim()).filter { it.length > 1 }.distinct()
+        val types = if (item.url.contains("/film/")) listOf("movie", "tv") else listOf("tv", "movie")
+        for (query in queries) {
+            for (type in types) {
+                val results = tmdbGet("/search/$type", "&query=${enc(query)}")?.optJSONArray("results") ?: continue
+                val found = (0 until results.length()).mapNotNull { results.optJSONObject(it) }
+                    .filter { !it.str("poster_path").isNullOrBlank() }
+                val best = found.firstOrNull { o ->
+                    listOf("title", "name", "original_title", "original_name")
+                        .any { key -> o.str(key)?.let { norm(it) == norm(query) } == true }
+                } ?: found.firstOrNull()
+                best?.img("poster_path", "w500")?.let { return it }
+            }
+        }
+        return null
     }
 
     private fun isAvif(url: String?) = url != null && url.substringBefore("?").endsWith(".avif", true)
 
+    // Telefonun açamadığı AVIF afişi JPG'ye çevirerek göster
+    private fun toJpg(url: String?): String? =
+        if (url != null && isAvif(url)) "https://wsrv.nl/?url=${enc(url)}&output=jpg&w=500" else url
+
     private fun knownPoster(item: Item): String? {
         val saved = tmdbPosters[item.url]
             ?: posterPrefs()?.getString(item.url, null)?.also { tmdbPosters[item.url] = it }
-        return if (!saved.isNullOrBlank()) saved else item.poster
+        return if (!saved.isNullOrBlank()) saved else toJpg(item.poster)
     }
 
     private suspend fun toSearch(items: List<Item>): List<SearchResponse> {
@@ -380,7 +400,7 @@ class CizgiVeDizi : MainAPI() {
                 .find(bodyText)?.groupValues?.get(1)?.toIntOrNull()
             val tmdb = findTmdb("movie", listOfNotNull(title, original), year, null, null)
             return newMovieLoadResponse(title, url, TvType.Movie, dataUrl(siteId, 1, url)) {
-                posterUrl = tmdb?.img("poster_path", "w500") ?: sitePoster
+                posterUrl = tmdb?.img("poster_path", "w500") ?: toJpg(sitePoster)
                 backgroundPosterUrl = tmdb?.img("backdrop_path", "original")
                 plot = tmdb?.str("overview") ?: sitePlot
                 this.year = year ?: tmdb?.str("release_date")?.take(4)?.toIntOrNull()
@@ -444,7 +464,7 @@ class CizgiVeDizi : MainAPI() {
             else -> TvType.Cartoon
         }
         return newTvSeriesLoadResponse(title, url, type, episodes) {
-            posterUrl = tmdb?.img("poster_path", "w500") ?: sitePoster
+            posterUrl = tmdb?.img("poster_path", "w500") ?: toJpg(sitePoster)
             backgroundPosterUrl = tmdb?.img("backdrop_path", "original")
             plot = tmdb?.str("overview") ?: sitePlot
             year = tmdb?.str("first_air_date")?.take(4)?.toIntOrNull()
@@ -964,7 +984,6 @@ class CizgiVeDizi : MainAPI() {
         Log.d("CVD", "web oynatıcı açılıyor: $url")
         activity.runOnUiThread {
             try {
-                val oldOrientation = activity.requestedOrientation
                 val dialog = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
                 val root = android.widget.FrameLayout(activity)
                 root.setBackgroundColor(android.graphics.Color.BLACK)
@@ -1019,7 +1038,7 @@ class CizgiVeDizi : MainAPI() {
                     root.removeAllViews()
                     web.stopLoading()
                     web.destroy()
-                    activity.requestedOrientation = oldOrientation
+                    activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER
                 }
                 dialog.show()
                 dialog.window?.setLayout(full, full)
