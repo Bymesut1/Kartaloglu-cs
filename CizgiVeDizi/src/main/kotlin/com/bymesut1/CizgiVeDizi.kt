@@ -1224,7 +1224,9 @@ class CizgiVeDizi : MainAPI() {
                 request = captureVideo(pageUrl, "$mainUrl/", clickGate = true, timeoutMs = 45_000L)
                 loaded = pageUrl
             }
+            var external: String? = null
             if (request != null && request.url.host.endsWith("cizgivedizi.com.tr")) {
+                external = request.url.toString()
                 Log.d("CVD", "sayfa harici gömme seçti, site oynatıcısına geçiliyor: ${request.url}")
                 request = null
             }
@@ -1240,6 +1242,13 @@ class CizgiVeDizi : MainAPI() {
                         break
                     }
                 }
+            }
+            // Sitenin kendi kaynağı yoksa sayfanın seçtiği harici oynatıcı kullanılır
+            val externalUrl = external
+            if (request == null && externalUrl != null) {
+                lastUsed = "external"
+                playExternal(externalUrl, callback)
+                return
             }
             if (request == null) {
                 Log.d("CVD", "webview: video isteği yakalanamadı")
@@ -1311,6 +1320,29 @@ class CizgiVeDizi : MainAPI() {
     }
 
     @Volatile private var lastUsed: String? = null
+
+    private val frameMediaRegex = Regex("""\.(?:m3u8|mp4)(?:\?|$)|^https://video\.[a-z0-9.-]+/[A-Za-z0-9_-]{30,}$""")
+
+    private suspend fun captureFrame(url: String): okhttp3.Request? {
+        val html = "<!doctype html><html><body style='margin:0;background:#000'><iframe src='${url.replace("&", "&amp;")}' " +
+            "allow='autoplay; fullscreen' allowfullscreen style='border:0;width:100vw;height:100vh'></iframe></body></html>"
+        return capture(null, html, "$mainUrl/", frameMediaRegex, null, playerScript(""), true, 15_000L)?.first
+    }
+
+    // Açık video adresi bulunursa CloudStream oynatıcısında, bulunamazsa web oynatıcıda açılır
+    private suspend fun playExternal(url: String, callback: (ExtractorLink) -> Unit) {
+        Log.d("CVD", "harici oynatıcı deneniyor: $url")
+        var emitted = false
+        val request = captureFrame(url)
+        if (request != null) {
+            val session = Session(url, "$mainUrl/", { captureFrame(url) }, request.url.toString(), videoHeaders(request))
+            emitSession(session, name, Qualities.P720.value, null, { link: ExtractorLink ->
+                emitted = true
+                callback(link)
+            })
+        }
+        if (!emitted) openWebPlayer(url)
+    }
     private val playlists = ConcurrentHashMap<String, String>()
 
     private fun isPlayable(session: Session): Boolean = try {
