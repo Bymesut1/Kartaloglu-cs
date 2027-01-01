@@ -1,5 +1,5 @@
 // Her güncellemede bu sayıyı 1 artır
-version = 4
+version = 5
 
 android {
     namespace = "com.bymesut1"
