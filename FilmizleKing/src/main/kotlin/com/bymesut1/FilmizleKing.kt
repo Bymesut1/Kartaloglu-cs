@@ -17,7 +17,6 @@ import org.jsoup.nodes.Element
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class FilmizleKing : MainAPI() {
@@ -356,58 +355,41 @@ class FilmizleKing : MainAPI() {
     }
 
     // ------------------------------------------------------------------
-    // Segment yedekleme: aynı parça tüm CDN alan adlarında bulunur.
-    // Biri yanıt vermezse (zaman aşımı / engel) sıradaki denenir.
+    // Video parçaları: her parça yalnızca listede yazan sunucudan istenir.
+    // Sunucu adresi DEĞİŞTİRİLMEZ; zaman aşımında aynı adres tekrar denenir.
     // ------------------------------------------------------------------
     override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
-        return Interceptor { chain -> fetchWithFallback(chain) }
+        return Interceptor { chain -> fetchSegment(chain) }
     }
 
-    private fun fetchWithFallback(chain: Interceptor.Chain): Response {
+    private fun fetchSegment(chain: Interceptor.Chain): Response {
         val request = chain.request()
         // m3u8 ve altyazı istekleri olduğu gibi geçer
         if (!request.url.encodedPath.contains("/p2p/videos/")) return chain.proceed(request)
 
-        val original = request.url.host
-        cdnHosts.add(original)
-
-        val now = System.currentTimeMillis()
-        val candidates = (listOfNotNull(goodHost, original) + cdnHosts.shuffled())
-            .distinct()
-            // yakın zamanda hata verenler en sona
-            .sortedBy { if (now - (badHosts[it] ?: 0L) < BAD_HOST_MS) 1 else 0 }
-            .take(MAX_TRIES)
-
+        val tag = request.url.host + request.url.encodedPath.substringAfter("/p2p/videos")
         var lastError: IOException? = null
-        for (host in candidates) {
+
+        for (attempt in 1..SEGMENT_TRIES) {
             if (chain.call().isCanceled()) throw IOException("Canceled")
-            val newRequest = request.newBuilder()
-                .url(request.url.newBuilder().host(host).build())
-                .build()
             val start = System.currentTimeMillis()
             try {
                 val response = chain
-                    .withConnectTimeout(4, TimeUnit.SECONDS)
-                    .withReadTimeout(6, TimeUnit.SECONDS)
-                    .proceed(newRequest)
+                    .withConnectTimeout(10, TimeUnit.SECONDS)
+                    .withReadTimeout(20, TimeUnit.SECONDS)
+                    .proceed(request)
 
                 val type = response.header("Content-Type").orEmpty()
                 val body = response.body
                 if (!response.isSuccessful || type.contains("text/html") || body == null) {
                     response.close()
-                    throw IOException("HTTP ${response.code} - $host")
+                    throw IOException("HTTP ${response.code} $type")
                 }
 
-                // Parça küçük: tamamını burada indir ki yarıda takılırsa da yedeğe geçilsin
+                // Parçanın tamamı burada indirilir; yarıda koparsa yeniden denenir
                 val mediaType = body.contentType()
                 val bytes = body.bytes()
-                goodHost = host
-                badHosts.remove(host)
-                Log.d(
-                    "FKing",
-                    "OK $host ${request.url.pathSegments.last()} ${bytes.size}B " +
-                            "${System.currentTimeMillis() - start}ms ${response.protocol}"
-                )
+                Log.d("FKing", "OK $tag ${bytes.size}B ${System.currentTimeMillis() - start}ms")
                 return response.newBuilder()
                     .body(bytes.toResponseBody(mediaType))
                     .build()
@@ -416,12 +398,9 @@ class FilmizleKing : MainAPI() {
                 lastError = e
                 Log.e(
                     "FKing",
-                    "HATA $host ${request.url.pathSegments.last()} " +
-                            "${System.currentTimeMillis() - start}ms " +
+                    "HATA($attempt) $tag ${System.currentTimeMillis() - start}ms " +
                             "${e.javaClass.simpleName}: ${e.message}"
                 )
-                badHosts[host] = System.currentTimeMillis()
-                if (goodHost == host) goodHost = null
             }
         }
         throw lastError ?: IOException("Segment indirilemedi")
@@ -542,24 +521,6 @@ class FilmizleKing : MainAPI() {
     }
 
     companion object {
-        private const val MAX_TRIES = 4
-        private const val BAD_HOST_MS = 5 * 60 * 1000L
-
-        @Volatile
-        private var goodHost: String? = null
-        private val badHosts = ConcurrentHashMap<String, Long>()
-
-        private val cdnHosts: MutableSet<String> = ConcurrentHashMap.newKeySet<String>().apply {
-            addAll(
-                listOf(
-                    "n.1071.site", "n.1071media.sbs", "n.1071play.sbs",
-                    "n.2turk.space", "n.2turk.store", "n.3turk.space", "n.3turk.store",
-                    "n.4turk.space", "n.4turk.store", "n.mediaturka.sbs", "n.meyascope.sbs",
-                    "n.sharemedia.site", "n.sharemedia.space", "n.thorcdn.site",
-                    "n.vidproxy-1.site", "n.vidproxy-2.site", "n.vidproxy-3.site",
-                    "n.vidproxy-4.site"
-                )
-            )
-        }
+        private const val SEGMENT_TRIES = 3
     }
 }
