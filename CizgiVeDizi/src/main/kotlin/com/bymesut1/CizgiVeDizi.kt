@@ -583,7 +583,16 @@ class CizgiVeDizi : MainAPI() {
         }
 
         // 1) Gizli WebView: sitenin kendi oynatıcısı gibi, saniyeler içinde video adresini yakalar
-        if (pageUrl != null) webViewFallback(pageUrl, { playerUrls(siteId, b, pageUrl) }, counted)
+        if (pageUrl != null) {
+            webViewFallback(pageUrl, { playerUrls(siteId, b, pageUrl) }, counted)
+            if (count > 0) {
+                try {
+                    extraSources(pageUrl, siteId, b, counted)
+                } catch (e: Exception) {
+                    Log.d("CVD", "alternatif kaynaklar: ${e.message}")
+                }
+            }
+        }
 
         // 2) WebView başarısızsa eski yöntemler
         if (count == 0) {
@@ -670,7 +679,7 @@ class CizgiVeDizi : MainAPI() {
             "if(!document.querySelector('video')&&(window.cvdM=(window.cvdM||0)+1)<=4)console.log('cvd:dbg video yok iframe='+document.querySelectorAll('iframe').length+' '+document.title);" +
             "go(document);document.querySelectorAll('iframe').forEach(function(f){try{go(f.contentDocument)}catch(e){}})},1000)}"
 
-    private val videoRegex = Regex("""^https://player\.abyssplayer\.com/[A-Za-z0-9_-]+|^https://video\.[a-z0-9.-]+/(?!yetki\.php|preview)(?![^?]*/preview/)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)""")
+    private val videoRegex = Regex("""^https://player\.abyssplayer\.com/[A-Za-z0-9_-]+|^https://cizgivedizi\.com\.tr/e/[A-Za-z0-9]+|^https://video\.[a-z0-9.-]+/(?!yetki\.php|preview)(?![^?]*/preview/)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)""")
     private val soraRegex = Regex("""^https://[^/]+/sora/\d+/""")
     private val gcsRegex = Regex("""^https://storage\.googleapis\.com/mediastorage/[^?#]+\.mp4""")
 
@@ -1006,7 +1015,20 @@ class CizgiVeDizi : MainAPI() {
                     if (line.isNullOrEmpty()) break
                     if (line.startsWith("Range:", true)) range = line.substringAfter(":").trim()
                 }
-                val session = sessions[first.getOrNull(1)?.substringAfterLast('/') ?: return] ?: return
+                val path = first.getOrNull(1) ?: return
+                if (path.startsWith("/m/")) {
+                    val text = playlists[path.removePrefix("/m/").removeSuffix(".m3u8")] ?: return
+                    val bytes = text.toByteArray(Charsets.UTF_8)
+                    val out = socket.getOutputStream()
+                    out.write(
+                        ("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${bytes.size}\r\n" +
+                            "Connection: close\r\n\r\n").toByteArray(Charsets.ISO_8859_1)
+                    )
+                    if (first[0] != "HEAD") out.write(bytes)
+                    out.flush()
+                    return
+                }
+                val session = sessions[path.substringAfterLast('/')] ?: return
 
                 val usedUrl = session.url
                 var response = upstream(session, range)
@@ -1087,6 +1109,11 @@ class CizgiVeDizi : MainAPI() {
                 request = captureVideo(pageUrl, "$mainUrl/", clickGate = true, timeoutMs = 45_000L)
                 loaded = pageUrl
             }
+            if (request != null && request.url.host.endsWith("cizgivedizi.com.tr")) {
+                Log.d("CVD", "sayfa harici gömme seçti, site oynatıcısına geçiliyor: ${request.url}")
+                request = null
+            }
+            lastUsed = "page"
             var directIndex = -1
             if (request == null) {
                 for ((index, embed) in embeds().take(2).withIndex()) {
@@ -1094,6 +1121,7 @@ class CizgiVeDizi : MainAPI() {
                     request = captureEmbedded(embed, 20_000L)
                     if (request != null) {
                         directIndex = index
+                        lastUsed = "own:$index"
                         break
                     }
                 }
@@ -1119,6 +1147,7 @@ class CizgiVeDizi : MainAPI() {
                     own = captureEmbedded(embed, 15_000L)
                     if (own != null) {
                         Log.d("CVD", "site oynatıcısı çalıştı: kaynak $index")
+                        lastUsed = "own:$index"
                         loaded = embed
                         playerReferer = "$mainUrl/"
                         recapture = { embeds().getOrNull(index)?.let { captureEmbedded(it, 20_000L) } }
@@ -1144,48 +1173,150 @@ class CizgiVeDizi : MainAPI() {
                     return
                 }
                 request = main
+                lastUsed = "abyss:$abyssUrl"
                 loaded = abyssUrl
                 playerReferer = "$mainUrl/"
                 recapture = { captureAbyss(abyssUrl).first }
                 }
             }
-            val found = request.url.toString()
-            val session = Session(loaded, playerReferer, recapture, found, videoHeaders(request))
-            val type = if (found.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-
-            // Aracı sunucu videoyu alabiliyorsa onu kullan: izin bitince kendisi yeniliyor
-            val code = if (type == ExtractorLinkType.VIDEO) try {
-                upstream(session, "bytes=0-1").use { it.code }
-            } catch (e: Exception) {
-                Log.d("CVD", "aracı deneme: ${e.message}")
-                0
-            } else 0
-            Log.d("CVD", "aracı deneme kodu=$code")
-
-            if (code == 200 || code == 206) {
-                val id = java.util.UUID.randomUUID().toString().replace("-", "")
-                sessions[id] = session
-                pageSessions[pageUrl] = id
-                val local = "http://127.0.0.1:${proxyPort()}/v/$id"
-                callback(
-                    newExtractorLink(name, name, local, type) {
-                        quality = Qualities.P1080.value
-                    }
-                )
-            } else {
-                // Aracı çalışmazsa eski yöntem: doğrudan link (kısa ömürlü, saklanmasın)
-                forgetCachedLinks()
-                callback(
-                    newExtractorLink(name, "$name - Doğrudan", found, type) {
-                        referer = "$mainUrl/"
-                        quality = Qualities.P720.value
-                        headers = session.headers + ("range" to "bytes=0-") +
-                            listOfNotNull(android.webkit.CookieManager.getInstance().getCookie(found)?.let { "Cookie" to it })
-                    }
-                )
-            }
+            val session = Session(loaded, playerReferer, recapture, request.url.toString(), videoHeaders(request))
+            emitSession(session, name, Qualities.P1080.value, pageUrl, callback)
         } catch (e: Exception) {
             Log.d("CVD", "webview: ${e.message}")
+        }
+    }
+
+    @Volatile private var lastUsed: String? = null
+    private val playlists = ConcurrentHashMap<String, String>()
+
+    // Yakalanan oturumu oynatıcıya uygun linke çevirir: HLS ise doğrudan/yerel liste, değilse aracı sunucu
+    private suspend fun emitSession(
+        session: Session,
+        label: String,
+        quality: Int,
+        remember: String?,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val found = session.url
+        val type = if (found.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+        var code = 0
+        var hlsFinal: String? = null
+        if (type == ExtractorLinkType.VIDEO) {
+            try {
+                upstream(session, "bytes=0-255").use { res ->
+                    code = res.code
+                    val contentType = res.header("Content-Type").orEmpty()
+                    val head = res.peekBody(64).string()
+                    val last = res.request.url.toString()
+                    Log.d("CVD", "sniff kod=$code tür=$contentType ilk=${head.take(20).replace('\n', ' ')} son=${last.take(120)}")
+                    if (head.trimStart().startsWith("#EXTM3U") || contentType.contains("mpegurl", true)) hlsFinal = last
+                }
+            } catch (e: Exception) {
+                Log.d("CVD", "aracı deneme: ${e.message}")
+            }
+        }
+        if (type == ExtractorLinkType.M3U8 || hlsFinal != null) {
+            emitHls(session, hlsFinal ?: found, found, label, quality, callback)
+            return
+        }
+        Log.d("CVD", "aracı deneme kodu=$code")
+        if (code == 200 || code == 206) {
+            val id = java.util.UUID.randomUUID().toString().replace("-", "")
+            sessions[id] = session
+            if (remember != null) pageSessions[remember] = id
+            callback(
+                newExtractorLink(name, label, "http://127.0.0.1:${proxyPort()}/v/$id", type) {
+                    this.quality = quality
+                }
+            )
+        } else {
+            // Aracı çalışmazsa eski yöntem: doğrudan link (kısa ömürlü, saklanmasın)
+            forgetCachedLinks()
+            callback(
+                newExtractorLink(name, "$label - Doğrudan", found, type) {
+                    referer = "$mainUrl/"
+                    this.quality = Qualities.P720.value
+                    headers = session.headers + ("range" to "bytes=0-") +
+                        listOfNotNull(android.webkit.CookieManager.getInstance().getCookie(found)?.let { "Cookie" to it })
+                }
+            )
+        }
+    }
+
+    // HLS (m3u8): adres yönlendirilmişse son adres, liste doğrudan gövdede geliyorsa mutlak adreslerle yerelden sunulur
+    private suspend fun emitHls(
+        session: Session,
+        finalUrl: String,
+        originalUrl: String,
+        label: String,
+        quality: Int,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        forgetCachedLinks()
+        var link = finalUrl
+        if (finalUrl == originalUrl && !finalUrl.contains(".m3u8", true)) {
+            val text = try {
+                upstream(session, null).use { it.body?.string() }
+            } catch (e: Exception) {
+                null
+            }
+            if (text != null && text.trimStart().startsWith("#EXTM3U")) {
+                val id = java.util.UUID.randomUUID().toString().replace("-", "")
+                playlists[id] = absolutizePlaylist(text, finalUrl)
+                link = "http://127.0.0.1:${proxyPort()}/m/$id.m3u8"
+            }
+        }
+        val hlsHeaders = session.headers.filterKeys { !it.equals("range", true) } +
+            listOfNotNull(android.webkit.CookieManager.getInstance().getCookie(finalUrl)?.let { "Cookie" to it })
+        Log.d("CVD", "hls link: ${link.take(120)}")
+        callback(
+            newExtractorLink(name, "$label - HLS", link, ExtractorLinkType.M3U8) {
+                referer = session.headers["referer"] ?: "$mainUrl/"
+                this.quality = quality
+                headers = hlsHeaders
+            }
+        )
+    }
+
+    private fun absolutizePlaylist(text: String, base: String): String {
+        val baseUri = java.net.URI(base)
+        val uriAttr = Regex("URI=\"([^\"]+)\"")
+        return text.lines().joinToString("\n") { line ->
+            val t = line.trim()
+            when {
+                t.isEmpty() -> line
+                t.startsWith("#") -> uriAttr.replace(line) { m -> "URI=\"" + baseUri.resolve(m.groupValues[1]) + "\"" }
+                else -> baseUri.resolve(t).toString()
+            }
+        }
+    }
+
+    private suspend fun abyssRows(pageUrl: String): List<String> = try {
+        val html = siteGet(pageUrl).replace("\\/", "/")
+        Regex("https://player\\.abyssplayer\\.com/[A-Za-z0-9_-]+").findAll(html).map { it.value }.distinct().toList()
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    // İlk link bulunduktan sonra sitedeki diğer kaynakları da ekler (toplam en fazla ~25 sn)
+    private suspend fun extraSources(pageUrl: String, siteId: String, b: String, callback: (ExtractorLink) -> Unit) {
+        val used = lastUsed
+        val deadline = System.currentTimeMillis() + 25_000L
+        val embeds = playerUrls(siteId, b, pageUrl)
+        for ((i, embed) in embeds.withIndex()) {
+            if (System.currentTimeMillis() > deadline) return
+            if (used == "own:$i" || (used == "page" && i == 0)) continue
+            val req = captureEmbedded(embed, 8_000L) ?: continue
+            val session = Session(embed, "$mainUrl/", { captureEmbedded(embed, 20_000L) }, req.url.toString(), videoHeaders(req))
+            emitSession(session, "$name - Kaynak ${i + 1}", Qualities.P720.value, null, callback)
+        }
+        val rows = abyssRows(pageUrl).filter { used != "abyss:$it" }.take(2)
+        Log.d("CVD", "alternatif abyss kaynakları: ${rows.size}")
+        for ((j, url) in rows.withIndex()) {
+            if (System.currentTimeMillis() > deadline) return
+            val main = captureAbyss(url).first ?: continue
+            val session = Session(url, "$mainUrl/", { captureAbyss(url).first }, main.url.toString(), videoHeaders(main))
+            emitSession(session, "$name - Abyss ${j + 1}", Qualities.P480.value, null, callback)
         }
     }
 
