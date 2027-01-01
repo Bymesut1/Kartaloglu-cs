@@ -682,7 +682,7 @@ class CizgiVeDizi : MainAPI() {
             "if(!document.querySelector('video')&&(window.cvdM=(window.cvdM||0)+1)<=4)console.log('cvd:dbg video yok iframe='+document.querySelectorAll('iframe').length+' '+document.title);" +
             "go(document);document.querySelectorAll('iframe').forEach(function(f){try{go(f.contentDocument)}catch(e){}})},1000)}"
 
-    private val videoRegex = Regex("""^https://player\.abyssplayer\.com/[A-Za-z0-9_-]+|^https://cizgivedizi\.com\.tr/e/[A-Za-z0-9]+|^https://video\.[a-z0-9.-]+/(?!yetki\.php|preview)(?![^?]*/preview/)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)""")
+    private val videoRegex = Regex("""^https://player\.abyssplayer\.com/[A-Za-z0-9_-]+(?:\?|$)|^https://cizgivedizi\.com\.tr/e/[A-Za-z0-9]+|^https://video\.[a-z0-9.-]+/(?!yetki\.php|preview)(?![^?]*/preview/)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)""")
     private val soraRegex = Regex("""^https://[^/]+/sora/\d+/""")
     private val gcsRegex = Regex("""^https://storage\.googleapis\.com/mediastorage/[^?#]+\.mp4""")
 
@@ -1240,7 +1240,7 @@ class CizgiVeDizi : MainAPI() {
                 var own: okhttp3.Request? = null
                 val list = embeds()
                 for ((index, embed) in list.take(2).withIndex()) {
-                    own = captureEmbedded(embed, 15_000L)
+                    own = captureEmbedded(embed, 15_000L)?.takeUnless { it.url.host.endsWith("abyssplayer.com") }
                     if (own != null) {
                         Log.d("CVD", "site oynatıcısı çalıştı: kaynak $index")
                         lastUsed = "own:$index"
@@ -1338,9 +1338,11 @@ class CizgiVeDizi : MainAPI() {
                 Log.d("CVD", "aracı deneme: ${e.message}")
             }
         }
-        // Abyss'in bu akışı ExoPlayer'da açılamaz: link verme, web oynatıcıda göster
-        if (abyssUrl != null && hlsFinal == null && type == ExtractorLinkType.VIDEO && !playable) {
-            if (webIfUnplayable) openWebPlayer(abyssUrl)
+        // Video olmayan (şifreli veri, script, HTML) adres "Source error" verir: listeye ekleme
+        if (type == ExtractorLinkType.VIDEO && hlsFinal == null && !playable && (code == 200 || code == 206)) {
+            Log.d("CVD", "oynatılamayan kaynak atlandı: $label")
+            // Abyss videosu kendi oynatıcısıyla gösterilir
+            if (abyssUrl != null && webIfUnplayable) openWebPlayer(abyssUrl)
             return
         }
         if (type == ExtractorLinkType.M3U8 || hlsFinal != null) {
@@ -1436,7 +1438,8 @@ class CizgiVeDizi : MainAPI() {
         for ((i, embed) in embeds.withIndex()) {
             if (System.currentTimeMillis() > deadline) return
             if (used == "own:$i" || (used == "page" && i == 0)) continue
-            val req = captureEmbedded(embed, 8_000L) ?: continue
+            val req = captureEmbedded(embed, 8_000L)
+                ?.takeUnless { it.url.host.endsWith("abyssplayer.com") } ?: continue
             val session = Session(embed, "$mainUrl/", { captureEmbedded(embed, 20_000L) }, req.url.toString(), videoHeaders(req))
             emitSession(session, "$name - Kaynak ${i + 1}", Qualities.P720.value, null, callback)
         }
