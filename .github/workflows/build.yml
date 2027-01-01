@@ -61,6 +61,7 @@ jobs:
           cp Filmizletv/build/*.cs3 out/
           cp TekFullFilmizle/build/*.cs3 out/
           cp Filmmodu/build/*.cs3 out/
+          cp FullHDFilm/build/*.cs3 out/
           cp SinemaIzle/build/*.cs3 out/
           cp HDFilmCehennemiland/build/*.cs3 out/
           cp IzleAbi/build/*.cs3 out/
