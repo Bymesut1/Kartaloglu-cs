@@ -1,12 +1,9 @@
 package com.bymesut1
 
 import com.bymesut1.common.DomainAyar
-import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
-import com.lagradost.cloudstream3.utils.AppUtils.toJson
-import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
@@ -166,7 +163,7 @@ class HDFilmDelisi : MainAPI() {
 
     private suspend fun filmYukle(url: String): LoadResponse? {
         val slug = yol(url).removePrefix("/film/").substringBefore("/")
-        val veri = LinkVerisi(url).toJson()
+        val veri = url
         val f = app.get("$mainUrl/api/film/$slug", referer = url).parsedSafe<Film>()
 
         if (f?.baslik == null) {
@@ -230,37 +227,37 @@ class HDFilmDelisi : MainAPI() {
             app.get("$tmdb/tv/$it?api_key=$tmdbKey&language=tr-TR&append_to_response=credits,external_ids")
                 .parsedSafe<TmdbDizi>()
         }
-        if (imdb == null) imdb = detay?.externalIds?.imdbId
+        if (imdb == null) imdb = detay?.external_ids?.imdb_id
 
         val sezonlar = if (tmdbId == null) emptyMap() else {
             siteBolumleri.map { it.first }.distinct().amap { no ->
                 no to app.get("$tmdb/tv/$tmdbId/season/$no?api_key=$tmdbKey&language=tr-TR")
-                    .parsedSafe<TmdbSezon>()?.episodes.orEmpty().associateBy { it.episodeNumber }
+                    .parsedSafe<TmdbSezon>()?.episodes.orEmpty().associateBy { it.episode_number }
             }.toMap()
         }
 
         val bolumler = siteBolumleri.map { (s, b, a) ->
             val t = sezonlar[s]?.get(b)
             val bolumUrl = "$mainUrl/dizi/$slug/sezon-$s/bolum-$b"
-            newEpisode(LinkVerisi(bolumUrl, imdb, s, b).toJson()) {
+            newEpisode("$bolumUrl|${imdb.orEmpty()}|$s|$b") {
                 season = s
                 episode = b
                 name = t?.name?.takeIf { it.isNotBlank() }
                     ?: a.selectFirst("h3, h4")?.text() ?: "$b. Bölüm"
-                posterUrl = t?.stillPath?.let { "$tmdbResim/w500$it" }
+                posterUrl = t?.still_path?.let { "$tmdbResim/w500$it" }
                     ?: resim(a.selectFirst("img")?.attr("src"))
                 description = t?.overview?.takeIf { it.isNotBlank() }
                     ?: a.selectFirst("p")?.text()
-                score = Score.from10(t?.voteAverage?.takeIf { it > 0 })
+                score = Score.from10(t?.vote_average?.takeIf { it > 0 })
                 runTime = t?.runtime
-                addDate(t?.airDate)
+                addDate(t?.air_date)
             }
         }
 
         // TMDB bulunamazsa sitedeki oyuncular kullanılır
         val oyuncular = detay?.credits?.cast?.take(25)?.map { o ->
             ActorData(
-                Actor(o.name, o.profilePath?.let { "$tmdbResim/w185$it" }),
+                Actor(o.name, o.profile_path?.let { "$tmdbResim/w185$it" }),
                 roleString = o.character
             )
         }?.takeIf { it.isNotEmpty() }
@@ -275,11 +272,11 @@ class HDFilmDelisi : MainAPI() {
         return newTvSeriesLoadResponse(
             detay?.name ?: baslik, url, TvType.TvSeries, bolumler
         ) {
-            posterUrl = detay?.posterPath?.let { "$tmdbResim/w500$it" } ?: sitePoster
-            backgroundPosterUrl = detay?.backdropPath?.let { "$tmdbResim/w1280$it" }
-            year = detay?.firstAirDate?.take(4)?.toIntOrNull() ?: yil
+            posterUrl = detay?.poster_path?.let { "$tmdbResim/w500$it" } ?: sitePoster
+            backgroundPosterUrl = detay?.backdrop_path?.let { "$tmdbResim/w1280$it" }
+            year = detay?.first_air_date?.take(4)?.toIntOrNull() ?: yil
             plot = detay?.overview?.takeIf { it.isNotBlank() } ?: siteOzet
-            score = Score.from10(detay?.voteAverage?.takeIf { it > 0 })
+            score = Score.from10(detay?.vote_average?.takeIf { it > 0 })
             tags = detay?.genres?.mapNotNull { it.name }
             actors = oyuncular
         }
@@ -290,7 +287,7 @@ class HDFilmDelisi : MainAPI() {
     private suspend fun tmdbBul(imdb: String?, orijinal: String?, baslik: String, yil: Int?): Int? {
         if (imdb != null) {
             app.get("$tmdb/find/$imdb?api_key=$tmdbKey&external_source=imdb_id")
-                .parsedSafe<TmdbBulunan>()?.tvResults?.firstOrNull()?.let { return it.id }
+                .parsedSafe<TmdbBulunan>()?.tv_results?.firstOrNull()?.let { return it.id }
         }
         for (ad in listOfNotNull(orijinal, baslik).distinct()) {
             val liste = app.get(
@@ -298,10 +295,10 @@ class HDFilmDelisi : MainAPI() {
             ).parsedSafe<TmdbArama>()?.results.orEmpty()
 
             val adaylar = liste.filter {
-                sade(it.name) == sade(ad) || sade(it.originalName) == sade(ad)
+                sade(it.name) == sade(ad) || sade(it.original_name) == sade(ad)
             }.ifEmpty { liste }
 
-            val secilen = adaylar.firstOrNull { it.firstAirDate?.take(4)?.toIntOrNull() == yil }
+            val secilen = adaylar.firstOrNull { it.first_air_date?.take(4)?.toIntOrNull() == yil }
                 ?: adaylar.firstOrNull()
             if (secilen != null) return secilen.id
         }
@@ -340,8 +337,11 @@ class HDFilmDelisi : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val veri = tryParseJson<LinkVerisi>(data) ?: LinkVerisi(data)
-        val sayfaUrl = guncel(veri.url)
+        // Film: "url"  Bölüm: "url|imdb|sezon|bolum"
+        val parca = data.split("|")
+        val sezon = parca.getOrNull(2)?.toIntOrNull()
+        val bolum = parca.getOrNull(3)?.toIntOrNull()
+        val sayfaUrl = guncel(parca[0])
         val html = app.get(sayfaUrl, referer = "$mainUrl/").text
 
         val sayfadaki = Regex("""embedUrl\\*"\s*:\s*\\*"(https?://[^"\\]+)""")
@@ -350,11 +350,11 @@ class HDFilmDelisi : MainAPI() {
             ?: Regex("""https?://pl\.vixolity\.com/[A-Za-z0-9+/]{16,}={0,2}""").find(html)?.value
 
         // Sayfada adres yoksa IMDb kimliğinden üret
-        val imdb = veri.imdb
+        val imdb = parca.getOrNull(1)?.takeIf { it.isNotBlank() }
             ?: Regex("""imdb\.com/title/(tt\d+)""").find(html)?.groupValues?.get(1)
         val uretilen = imdb?.let {
-            if (veri.sezon != null && veri.bolum != null) {
-                oynaticiAdresi("$it/s${veri.sezon}/e${veri.bolum.toString().padStart(2, '0')}")
+            if (sezon != null && bolum != null) {
+                oynaticiAdresi("$it/s$sezon/e${bolum.toString().padStart(2, '0')}")
             } else if (!yol(sayfaUrl).startsWith("/dizi/")) {
                 oynaticiAdresi(it)
             } else null
@@ -377,91 +377,84 @@ class HDFilmDelisi : MainAPI() {
 
     // ---------- Veri sınıfları ----------
 
-    data class LinkVerisi(
-        @JsonProperty("url") val url: String,
-        @JsonProperty("imdb") val imdb: String? = null,
-        @JsonProperty("sezon") val sezon: Int? = null,
-        @JsonProperty("bolum") val bolum: Int? = null
-    )
-
     data class Jeton(
-        @JsonProperty("j") val j: String? = null,
-        @JsonProperty("s") val s: Long? = null
+        val j: String? = null,
+        val s: Long? = null
     )
 
     data class AramaYaniti(
-        @JsonProperty("filmler") val filmler: List<Oge>? = null,
-        @JsonProperty("diziler") val diziler: List<Oge>? = null
+        val filmler: List<Oge>? = null,
+        val diziler: List<Oge>? = null
     )
 
     data class Oge(
-        @JsonProperty("slug") val slug: String,
-        @JsonProperty("baslik") val baslik: String,
-        @JsonProperty("afis") val afis: String? = null,
-        @JsonProperty("yayinYili") val yayinYili: Int? = null,
-        @JsonProperty("imdbPuani") val imdbPuani: Double? = null
+        val slug: String,
+        val baslik: String,
+        val afis: String? = null,
+        val yayinYili: Int? = null,
+        val imdbPuani: Double? = null
     )
 
     data class Film(
-        @JsonProperty("baslik") val baslik: String? = null,
-        @JsonProperty("yayinYili") val yayinYili: Int? = null,
-        @JsonProperty("sure") val sure: Int? = null,
-        @JsonProperty("imdbPuani") val imdbPuani: Double? = null,
-        @JsonProperty("afis") val afis: String? = null,
-        @JsonProperty("arkaplan") val arkaplan: Arkaplan? = null,
-        @JsonProperty("aciklama") val aciklama: String? = null,
-        @JsonProperty("trailerYoutubeId") val trailerYoutubeId: String? = null,
-        @JsonProperty("kategoriler") val kategoriler: List<Kategori>? = null,
-        @JsonProperty("oyuncular") val oyuncular: List<Oyuncu>? = null,
-        @JsonProperty("benzer") val benzer: List<Oge>? = null
+        val baslik: String? = null,
+        val yayinYili: Int? = null,
+        val sure: Int? = null,
+        val imdbPuani: Double? = null,
+        val afis: String? = null,
+        val arkaplan: Arkaplan? = null,
+        val aciklama: String? = null,
+        val trailerYoutubeId: String? = null,
+        val kategoriler: List<Kategori>? = null,
+        val oyuncular: List<Oyuncu>? = null,
+        val benzer: List<Oge>? = null
     )
 
-    data class Arkaplan(@JsonProperty("buyuk") val buyuk: String? = null)
-    data class Kategori(@JsonProperty("ad") val ad: String? = null)
+    data class Arkaplan(val buyuk: String? = null)
+    data class Kategori(val ad: String? = null)
     data class Oyuncu(
-        @JsonProperty("ad") val ad: String,
-        @JsonProperty("foto") val foto: String? = null,
-        @JsonProperty("karakter") val karakter: String? = null
+        val ad: String,
+        val foto: String? = null,
+        val karakter: String? = null
     )
 
-    data class TmdbBulunan(@JsonProperty("tv_results") val tvResults: List<TmdbSonuc>? = null)
-    data class TmdbArama(@JsonProperty("results") val results: List<TmdbSonuc>? = null)
+    data class TmdbBulunan(val tv_results: List<TmdbSonuc>? = null)
+    data class TmdbArama(val results: List<TmdbSonuc>? = null)
     data class TmdbSonuc(
-        @JsonProperty("id") val id: Int,
-        @JsonProperty("name") val name: String? = null,
-        @JsonProperty("original_name") val originalName: String? = null,
-        @JsonProperty("first_air_date") val firstAirDate: String? = null
+        val id: Int,
+        val name: String? = null,
+        val original_name: String? = null,
+        val first_air_date: String? = null
     )
 
     data class TmdbDizi(
-        @JsonProperty("name") val name: String? = null,
-        @JsonProperty("overview") val overview: String? = null,
-        @JsonProperty("poster_path") val posterPath: String? = null,
-        @JsonProperty("backdrop_path") val backdropPath: String? = null,
-        @JsonProperty("first_air_date") val firstAirDate: String? = null,
-        @JsonProperty("vote_average") val voteAverage: Double? = null,
-        @JsonProperty("genres") val genres: List<TmdbTur>? = null,
-        @JsonProperty("credits") val credits: TmdbKadro? = null,
-        @JsonProperty("external_ids") val externalIds: TmdbKimlik? = null
+        val name: String? = null,
+        val overview: String? = null,
+        val poster_path: String? = null,
+        val backdrop_path: String? = null,
+        val first_air_date: String? = null,
+        val vote_average: Double? = null,
+        val genres: List<TmdbTur>? = null,
+        val credits: TmdbKadro? = null,
+        val external_ids: TmdbKimlik? = null
     )
 
-    data class TmdbTur(@JsonProperty("name") val name: String? = null)
-    data class TmdbKimlik(@JsonProperty("imdb_id") val imdbId: String? = null)
-    data class TmdbKadro(@JsonProperty("cast") val cast: List<TmdbOyuncu>? = null)
+    data class TmdbTur(val name: String? = null)
+    data class TmdbKimlik(val imdb_id: String? = null)
+    data class TmdbKadro(val cast: List<TmdbOyuncu>? = null)
     data class TmdbOyuncu(
-        @JsonProperty("name") val name: String,
-        @JsonProperty("character") val character: String? = null,
-        @JsonProperty("profile_path") val profilePath: String? = null
+        val name: String,
+        val character: String? = null,
+        val profile_path: String? = null
     )
 
-    data class TmdbSezon(@JsonProperty("episodes") val episodes: List<TmdbBolum>? = null)
+    data class TmdbSezon(val episodes: List<TmdbBolum>? = null)
     data class TmdbBolum(
-        @JsonProperty("episode_number") val episodeNumber: Int,
-        @JsonProperty("name") val name: String? = null,
-        @JsonProperty("overview") val overview: String? = null,
-        @JsonProperty("still_path") val stillPath: String? = null,
-        @JsonProperty("vote_average") val voteAverage: Double? = null,
-        @JsonProperty("runtime") val runtime: Int? = null,
-        @JsonProperty("air_date") val airDate: String? = null
+        val episode_number: Int,
+        val name: String? = null,
+        val overview: String? = null,
+        val still_path: String? = null,
+        val vote_average: Double? = null,
+        val runtime: Int? = null,
+        val air_date: String? = null
     )
 }
