@@ -85,7 +85,9 @@ class FilmDiziIzle : MainAPI() {
     private fun Element.toResult(): SearchResponse? {
         val href = attr("href")
         val title = selectFirst(".phd-card-title")?.text()?.takeIf { it.isNotBlank() } ?: return null
-        val poster = selectFirst("img")?.let { it.attr("data-src").ifBlank { it.attr("src") } }
+        val img: Element? = selectFirst("img")
+        val poster: String? =
+            if (img == null) null else img.attr("data-src").ifBlank { img.attr("src") }
         val puan = selectFirst(".phd-card-badge")?.text()
         val yil = Regex("""(19|20)\d{2}""")
             .find(selectFirst(".phd-card-meta")?.text().orEmpty())?.value?.toIntOrNull()
