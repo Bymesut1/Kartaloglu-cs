@@ -14,16 +14,38 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import org.jsoup.nodes.Element
-import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
-import java.net.InetAddress
-import java.net.ServerSocket
-import java.net.Socket
+import okhttp3.Interceptor
+import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.concurrent.thread
 import kotlin.random.Random
+
+private const val SF_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+private fun sfOrigin(u: String): String =
+    Regex("""^(https?://[^/]+)""").find(u)?.groupValues?.get(1).orEmpty()
+
+// X-Sp = "<zaman>.<rastgele>.<fnv1a(sp|zaman|rastgele)>"; zaman = spT + sayfa alindigindan beri gecen saniye
+class SfSp(private val sp: String, private val spT: Long) {
+    private val basladi = System.currentTimeMillis()
+
+    fun header(): String {
+        val t = spT + (System.currentTimeMillis() - basladi) / 1000L
+        val r = java.lang.Long.toString(Random.nextLong(2176782336L), 36)
+        var h = 0x811c9dc5L
+        for (ch in "$sp|$t|$r") {
+            h = h xor ch.code.toLong()
+            h = (h * 0x01000193L) and 0xffffffffL
+        }
+        return "$t.$r.${h.toString(16)}"
+    }
+}
+
+// Oynatma sirasinda interceptor'in kullanacagi bilgiler: master adresi -> oturum
+class SfPlay(val gen: SfSp?, val referer: String, val cookie: String?)
+
+val sfPlayByMaster = ConcurrentHashMap<String, SfPlay>()
 
 // =====================================================================================
 //  SetFilmIzle (film + dizi)  -  filmler: FastPlay, diziler: SetPlay (-> FastPlay / manifest)
@@ -441,7 +463,8 @@ class SetFilmIzle : MainAPI() {
         val document = app.get(data, headers = browserHeaders).document
         val html = document.html()
 
-        val postId = Regex("""data-post-id="(\d+)"""").find(html)?.groupValues?.get(1)
+        val postId = document.selectFirst("#stfPlayer[data-post-id]")?.attr("data-post-id")?.takeIf { it.isNotBlank() }
+            ?: Regex("""data-post-id="(\d+)"""").find(html)?.groupValues?.get(1)
             ?: Regex("""postid-(\d+)""").find(html)?.groupValues?.get(1)
         if (postId.isNullOrBlank()) {
             Log.e("SetFilmIzle", "post-id bulunamadi")
@@ -462,21 +485,41 @@ class SetFilmIzle : MainAPI() {
 
         kaynaklar.amap { (playerName, partKey) ->
             try {
-                val text = app.post(
-                    "$mainUrl/wp-admin/admin-ajax.php",
-                    data = mapOf(
+                suspend fun iste(taze: Boolean): String {
+                    val alan = mutableMapOf(
                         "action" to "get_video_url",
                         "nonce" to nonce,
                         "post_id" to postId,
                         "player_name" to playerName,
                         "part_key" to partKey
-                    ),
-                    headers = mapOf("X-Requested-With" to "XMLHttpRequest"),
-                    referer = data
-                ).text
-                val streamUrl = JSONObject(text).optJSONObject("data")?.optJSONObject("stream")?.optString("url")?.trim().orEmpty()
+                    )
+                    if (taze) alan["taze"] = "1"
+                    return app.post(
+                        "$mainUrl/wp-admin/admin-ajax.php",
+                        data = alan,
+                        headers = mapOf("X-Requested-With" to "XMLHttpRequest"),
+                        referer = data
+                    ).text
+                }
+
+                // Site uc bicim dondurebiliyor: data.stream.url, data.stream.src, data.url
+                fun adresi(text: String): String {
+                    val d = runCatching { JSONObject(text).optJSONObject("data") }.getOrNull() ?: return ""
+                    val st = d.optJSONObject("stream")
+                    return listOf(st?.optString("url"), st?.optString("src"), d.optString("url"))
+                        .firstOrNull { !it.isNullOrBlank() && it != "null" }?.trim().orEmpty()
+                }
+
+                var text = iste(false)
+                var streamUrl = adresi(text)
+                if (streamUrl.isBlank()) {
+                    Log.d("SetFilmIzle", "bos yanit, taze=1 deneniyor: ${text.take(300)}")
+                    text = iste(true)
+                    streamUrl = adresi(text)
+                }
                 Log.d("SetFilmIzle", "postId=$postId | kaynak=$playerName -> ${streamUrl.take(120)}")
                 if (streamUrl.isBlank()) {
+                    Log.e("SetFilmIzle", "stream adresi yok, yanit=${text.take(600)}")
                     if (SF_DEBUG) emitDebug(callback, "SetFilmIzle", listOf("$playerName: stream url bos, yanit=${text.take(200)}"))
                     return@amap
                 }
@@ -489,6 +532,37 @@ class SetFilmIzle : MainAPI() {
             }
         }
         return found.get()
+    }
+
+    // Manifest sunucusu (setplay/fastplay): taze X-Sp, sayfa Referer'i ve cerez.
+    // Video parcalarinin sunucusu: yalnizca tarayicinin yolladigi sade basliklar.
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor? {
+        val play = sfPlayByMaster[extractorLink.url] ?: return null
+        val host = runCatching { URI(extractorLink.url).host }.getOrNull() ?: return null
+        val origin = sfOrigin(extractorLink.url)
+        Log.d("SetFilmIzle", "interceptor kuruldu: $host")
+        return Interceptor { chain ->
+            val req = chain.request()
+            val own = req.url.host == host
+            val b = req.newBuilder().header("User-Agent", SF_UA)
+            if (own) {
+                b.header("Referer", play.referer)
+                play.gen?.let { b.header("X-Sp", it.header()) }
+                if (!play.cookie.isNullOrBlank()) b.header("Cookie", play.cookie)
+            } else {
+                b.header("Referer", "$origin/").header("Origin", origin)
+                b.removeHeader("X-Sp").removeHeader("Cookie")
+            }
+            var res = chain.proceed(b.build())
+            Log.d("SetFilmIzle", "OYNATMA ${res.code} ${req.url.host} ${req.url.encodedPath}")
+            // Parca sunucusu reddederse Referer/Origin olmadan bir kez daha dene
+            if (!own && res.code == 403) {
+                res.close()
+                res = chain.proceed(b.removeHeader("Referer").removeHeader("Origin").build())
+                Log.d("SetFilmIzle", "OYNATMA (referersiz) ${res.code} ${req.url.host} ${req.url.encodedPath}")
+            }
+            res
+        }
     }
 
     // Adrese gore dogru cozucuyu secer (alan adlari sik degistigi icin kayit adresine bakilmaz)
@@ -552,53 +626,6 @@ open class FastPlay : ExtractorApi() {
     override val mainUrl = "https://fastplay.mom"
     override val requiresReferer = true
 
-    private val alfabe36 = "0123456789abcdefghijklmnopqrstuvwxyz"
-
-    private fun base36(n: Long): String {
-        if (n <= 0L) return "0"
-        val sb = StringBuilder()
-        var x = n
-        while (x > 0L) {
-            sb.append(alfabe36[(x % 36L).toInt()])
-            x /= 36L
-        }
-        return sb.reverse().toString()
-    }
-
-    private fun fnv1a(s: String): String {
-        var h = 0x811c9dc5L
-        for (ch in s) {
-            h = h xor ch.code.toLong()
-            h = (h * 0x01000193L) and 0xffffffffL
-        }
-        return h.toString(16)
-    }
-
-    // X-Sp = "<spT>.<rastgele>.<fnv1a(sp|spT|rastgele)>"
-    private fun xSp(sp: String, spT: Long): String {
-        val r = base36(Random.nextLong(2176782336L)) // 36^6
-        val h = fnv1a("$sp|$spT|$r")
-        return "$spT.$r.$h"
-    }
-
-    private suspend fun tokenliCek(url: String, sp: String, spT: Long, origin: String): String? {
-        for (deneme in 1..3) {
-            try {
-                val r = app.get(
-                    url,
-                    headers = mapOf("Accept" to "*/*", "X-Sp" to xSp(sp, spT)),
-                    referer = "$origin/"
-                )
-                if (r.code == 200 && r.text.isNotBlank()) return r.text
-                Log.e(name, "HTTP ${r.code}: ${r.text.take(120)}")
-            } catch (e: Exception) {
-                Log.e(name, "Istek hatasi ($deneme): ${e.message}")
-            }
-            try { Thread.sleep(400L * deneme) } catch (e: Exception) { }
-        }
-        return null
-    }
-
     private fun resolveUrl(base: String, rel: String): String {
         if (rel.startsWith("http")) return rel
         return try {
@@ -607,27 +634,6 @@ open class FastPlay : ExtractorApi() {
             val origin = Regex("""^(https?://[^/]+)""").find(base)?.groupValues?.get(1).orEmpty()
             if (rel.startsWith("/")) origin + rel else base.substringBefore("?").substringBeforeLast("/") + "/" + rel
         }
-    }
-
-    private val reUri = Regex("""URI="([^"]+)"""")
-
-    // Alt listedeki goreli adresleri mutlak yapar (yerel sunucudan servis edilirken bozulmasin)
-    private fun mutlaklastir(body: String, base: String): String {
-        val sb = StringBuilder()
-        for (line in body.lineSequence()) {
-            if (line.isBlank()) continue
-            if (line.startsWith("#")) {
-                val m = reUri.find(line)
-                if (m != null) {
-                    val abs = resolveUrl(base, m.groupValues[1].replace("&amp;", "&"))
-                    sb.append(line.replace(m.value, "URI=\"$abs\""))
-                } else sb.append(line)
-            } else {
-                sb.append(resolveUrl(base, line.trim()))
-            }
-            sb.append('\n')
-        }
-        return sb.toString()
     }
 
     private fun unescape(s: String): String =
@@ -642,25 +648,43 @@ open class FastPlay : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val html = app.get(
+        coz(url, referer, subtitleCallback, callback)
+    }
+
+    // Sayfadan SPG_A + STF_KOPRU okur, manifesti X-Sp ile dogrular. Basarisizsa false.
+    suspend fun coz(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+        cerezler: Map<String, String> = emptyMap()
+    ): Boolean {
+        val resp = app.get(
             url,
             referer = referer,
+            cookies = cerezler,
             headers = mapOf(
+                "User-Agent" to SF_UA,
                 "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
             )
-        ).text
+        )
+        val html = resp.text
+        Log.d(name, "sayfa kod=${resp.code} uzunluk=${html.length} ${url.take(80)}")
+        if (resp.code != 200) return false
 
-        // Sayfanin kendi alan adi (FastPlay ya da SetPlay); goreli adresler buna gore cozulur
-        val origin = Regex("""^(https?://[^/]+)""").find(url)?.groupValues?.get(1) ?: mainUrl
-
-        val spg = Regex("""window\.SPG_A=(\{.*?\});""").find(html)?.groupValues?.get(1).orEmpty()
+        val origin = sfOrigin(url)
+        val spg = Regex("""window\.SPG_A\s*=\s*(\{.*?\});""").find(html)?.groupValues?.get(1).orEmpty()
         val sp = Regex(""""sp":"([^"]*)"""").find(spg)?.groupValues?.get(1).orEmpty()
         val spT = Regex(""""spT":(\d+)""").find(spg)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
 
-        val kopru = Regex("""window\.STF_KOPRU\s*=\s*\{(.*)\};""", RegexOption.DOT_MATCHES_ALL)
+        val kopru = Regex("""STF_KOPRU\s*=\s*\{(.*)\};""", RegexOption.DOT_MATCHES_ALL)
             .find(html)?.groupValues?.get(1).orEmpty()
-        val src = Regex("""src:\s*"([^"]+)"""").find(kopru)?.groupValues?.get(1)?.let { unescape(it) }
+        val src = Regex("""\bsrc"?\s*:\s*"([^"]+)"""").find(kopru)?.groupValues?.get(1)?.let { unescape(it) }
+        if (src.isNullOrBlank()) {
+            Log.e(name, "STF_KOPRU src yok: ${url.take(80)}")
+            return false
+        }
 
         // Altyazilar
         val subSeen = HashSet<String>()
@@ -671,160 +695,37 @@ open class FastPlay : ExtractorApi() {
             subtitleCallback.invoke(newSubtitleFile(uniDecode(m.groupValues[2]), u))
         }
 
-        if (!src.isNullOrBlank()) {
-            val masterUrl = resolveUrl(url, src)
-            val master = tokenliCek(masterUrl, sp, spT, origin) ?: throw ErrorLoadingException("FastPlay master alinamadi")
+        val master = resolveUrl(url, src)
+        val gen = if (sp.isNotBlank()) SfSp(sp, spT) else null
+        val cerez = (cerezler + resp.cookies).entries.joinToString("; ") { "${it.key}=${it.value}" }
 
-            val port = FastPlayServer.baslat()
-            val prefix = "p" + base36(Random.nextLong(Long.MAX_VALUE)) + "_"
-            var n = 0
-            var ok = 0
-            val out = StringBuilder()
-
-            if (!master.contains("#EXT-X-STREAM-INF") && master.contains("#EXTINF")) {
-                // master yok, dogrudan oynatma listesi
-                FastPlayServer.ekle("${prefix}master.m3u8", mutlaklastir(master, masterUrl))
-                ok = 1
-            } else {
-                var pendingInf: String? = null
-                for (line in master.lineSequence()) {
-                    if (line.isBlank()) continue
-                    if (line.startsWith("#EXT-X-STREAM-INF")) {
-                        pendingInf = line
-                        continue
-                    }
-                    if (line.startsWith("#")) {
-                        val m = reUri.find(line)
-                        if (m == null) {
-                            out.append(line).append('\n')
-                            continue
-                        }
-                        val abs = resolveUrl(masterUrl, m.groupValues[1].replace("&amp;", "&"))
-                        val body = tokenliCek(abs, sp, spT, origin)
-                        if (body == null) {
-                            Log.e(name, "URI alinamadi: ${abs.take(100)}")
-                            continue
-                        }
-                        val key = "$prefix${n++}.m3u8"
-                        FastPlayServer.ekle(key, mutlaklastir(body, abs))
-                        out.append(line.replace(m.value, "URI=\"http://127.0.0.1:$port/$key\"")).append('\n')
-                    } else {
-                        val abs = resolveUrl(masterUrl, line.trim().replace("&amp;", "&"))
-                        val body = tokenliCek(abs, sp, spT, origin)
-                        if (body == null) {
-                            Log.e(name, "Varyant alinamadi: ${abs.take(100)}")
-                            pendingInf = null
-                            continue
-                        }
-                        val key = "$prefix${n++}.m3u8"
-                        FastPlayServer.ekle(key, mutlaklastir(body, abs))
-                        pendingInf?.let { out.append(it).append('\n') }
-                        pendingInf = null
-                        out.append("http://127.0.0.1:$port/$key").append('\n')
-                        ok++
-                    }
-                }
-                if (ok == 0) throw ErrorLoadingException("FastPlay playlistleri alinamadi")
-                FastPlayServer.ekle("${prefix}master.m3u8", out.toString())
+        var tamam = false
+        for (deneme in 1..3) {
+            val h = mutableMapOf("User-Agent" to SF_UA, "Accept" to "*/*")
+            gen?.let { h["X-Sp"] = it.header() }
+            if (cerez.isNotBlank()) h["Cookie"] = cerez
+            val r = runCatching { app.get(master, referer = url, headers = h) }.getOrNull()
+            Log.d(name, "MANIFEST dogrulama ($deneme) kod=${r?.code}")
+            if (r != null && r.code == 200 && r.text.trimStart().startsWith("#EXTM3U")) {
+                tamam = true
+                break
             }
-
-            val local = "http://127.0.0.1:$port/${prefix}master.m3u8"
-            Log.d(name, "yerel link: $local ($ok playlist)")
-            callback.invoke(
-                newExtractorLink(name, name, local, ExtractorLinkType.M3U8) {
-                    this.quality = Qualities.Unknown.value
-                    this.headers = mapOf("Referer" to "$origin/")
-                }
-            )
-            return
         }
+        if (!tamam) return false
 
-        // Eski bicim
-        Log.e(name, "Yeni format bulunamadi, eski format deneniyor: $url")
-        val old = url.substringBefore("?").replace("/video/", "/manifests/") + "/master.txt"
+        // Sabit basliklar parca sunucusuna da gider: yalnizca kok adres Referer, cerez yok
+        val sabit = mutableMapOf("User-Agent" to SF_UA, "Accept" to "*/*", "Referer" to "$origin/", "Origin" to origin)
+        gen?.let { sabit["X-Sp"] = it.header() }
+        sfPlayByMaster[master] = SfPlay(gen, url, cerez)
+
         callback.invoke(
-            newExtractorLink(name, name, old, ExtractorLinkType.M3U8) {
-                this.quality = Qualities.Unknown.value
-                this.headers = mapOf("Referer" to url)
+            newExtractorLink(name, name, master, ExtractorLinkType.M3U8) {
+                this.referer = "$origin/"
+                this.quality = Qualities.P1080.value
+                this.headers = sabit
             }
         )
-    }
-}
-
-// Yerel (127.0.0.1) m3u8 sunucusu: X-Sp basligi gerektiren listeleri oynaticiya duz m3u8 olarak verir
-object FastPlayServer {
-    private val icerikler = ConcurrentHashMap<String, String>()
-    private val sira = ConcurrentLinkedQueue<String>()
-
-    @Volatile
-    private var port = 0
-
-    @Synchronized
-    fun baslat(): Int {
-        if (port != 0) return port
-        val ss = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
-        port = ss.localPort
-        thread(name = "MRC-FastPlay-Sunucu", isDaemon = true) {
-            while (!ss.isClosed) {
-                try {
-                    val s = ss.accept()
-                    thread(isDaemon = true) { istekIsle(s) }
-                } catch (e: Exception) {
-                    if (ss.isClosed) break
-                }
-            }
-        }
-        Log.d("FastPlay", "yerel sunucu basladi: 127.0.0.1:$port")
-        return port
-    }
-
-    fun ekle(anahtar: String, icerik: String) {
-        icerikler[anahtar] = icerik
-        sira.add(anahtar)
-        while (sira.size > 300) {
-            val eski = sira.poll() ?: break
-            icerikler.remove(eski)
-        }
-    }
-
-    private fun satirOku(inp: java.io.InputStream): String {
-        val sb = StringBuilder()
-        while (true) {
-            val c = inp.read()
-            if (c < 0 || c == '\n'.code) break
-            if (c != '\r'.code) sb.append(c.toChar())
-        }
-        return sb.toString()
-    }
-
-    private fun istekIsle(s: Socket) {
-        try {
-            s.soTimeout = 15000
-            val inp = BufferedInputStream(s.getInputStream())
-            val out = BufferedOutputStream(s.getOutputStream())
-            val ilk = satirOku(inp)
-            while (satirOku(inp).isNotEmpty()) { /* basliklari atla */ }
-            val parca = ilk.split(" ")
-            val metod = parca.getOrNull(0) ?: "GET"
-            val yol = (parca.getOrNull(1) ?: "/").removePrefix("/").substringBefore("?")
-            val govde = icerikler[yol]
-            if (govde == null) {
-                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
-            } else {
-                val bytes = govde.toByteArray(Charsets.UTF_8)
-                out.write(
-                    ("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: " + bytes.size +
-                        "\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
-                        .toByteArray(Charsets.UTF_8)
-                )
-                if (metod != "HEAD") out.write(bytes)
-            }
-            out.flush()
-            s.close()
-        } catch (e: Exception) {
-            Log.e("FastPlay", "sunucu hatasi: ${e.message}")
-            try { s.close() } catch (_: Exception) { }
-        }
+        return true
     }
 }
 
@@ -911,7 +812,15 @@ open class SetPlay : ExtractorApi() {
             val fast = parts.firstOrNull { it.contains("fastplay", true) }
             if (fast != null) {
                 Log.d(name, "fastplay -> $fast")
-                FastPlay().getUrl(fast, url, subtitleCallback, callback)
+                val oldu = runCatching { FastPlay().coz(fast, url, subtitleCallback, callback) }.getOrDefault(false)
+                if (oldu) return
+
+                // Sitenin yaptigi gibi: FastPlay acilmayinca ayni sayfanin nb2=1 yedek oynaticisi
+                val yedek = url + (if (url.contains("?")) "&" else "?") + "nb2=1"
+                Log.d(name, "FastPlay acilmadi, nb2 deneniyor")
+                if (!FastPlay().coz(yedek, url, subtitleCallback, callback, resp.cookies)) {
+                    Log.e(name, "nb2 yedek oynaticidan da yayin alinamadi")
+                }
                 return
             }
             val manifest = parts.firstOrNull { it.contains("manifest.php", true) || it.contains(".m3u8", true) }
