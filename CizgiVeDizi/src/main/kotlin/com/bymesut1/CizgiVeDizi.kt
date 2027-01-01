@@ -680,6 +680,7 @@ class CizgiVeDizi : MainAPI() {
             "go(document);document.querySelectorAll('iframe').forEach(function(f){try{go(f.contentDocument)}catch(e){}})},1000)}"
 
     private val videoRegex = Regex("""^https://player\.abyssplayer\.com/[A-Za-z0-9_-]+|^https://cizgivedizi\.com\.tr/e/[A-Za-z0-9]+|^https://video\.[a-z0-9.-]+/(?!yetki\.php|preview)(?![^?]*/preview/)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)""")
+    private val edgeHlsRegex = Regex("""^https://edge\.[a-z0-9.-]+/v/[^?#]+\.m3u8?(?:\?|$)""")
     private val soraRegex = Regex("""^https://[^/]+/sora/\d+/""")
     private val gcsRegex = Regex("""^https://storage\.googleapis\.com/mediastorage/[^?#]+\.mp4""")
 
@@ -932,6 +933,13 @@ class CizgiVeDizi : MainAPI() {
     }
 
     // Abyss oynatıcısı bizim sitemizin içinde (iframe) açılmalı; tek başına açılınca başka sayfaya yönlendiriyor
+    // Bazı Abyss videoları çözülemeyen (şifreli) mp4 yerine HLS (.m3u8) ile de yayınlanıyor: o adresi bekler
+    private suspend fun captureAbyssHls(url: String): okhttp3.Request? {
+        val html = "<!doctype html><html><body style='margin:0;background:#000'><iframe src='${url.replace("&", "&amp;")}' " +
+            "allow='autoplay; fullscreen' allowfullscreen style='border:0;width:100vw;height:100vh'></iframe></body></html>"
+        return capture(null, html, "$mainUrl/", edgeHlsRegex, null, playerScript(""), true, 30_000L)?.first
+    }
+
     private suspend fun captureAbyss(url: String): Pair<okhttp3.Request?, List<okhttp3.Request>> {
         val html = "<!doctype html><html><body style='margin:0;background:#000'><iframe src='${url.replace("&", "&amp;")}' " +
             "allow='autoplay; fullscreen' allowfullscreen style='border:0;width:100vw;height:100vh'></iframe></body></html>"
@@ -1180,7 +1188,10 @@ class CizgiVeDizi : MainAPI() {
                 }
             }
             val session = Session(loaded, playerReferer, recapture, request.url.toString(), videoHeaders(request))
-            emitSession(session, name, Qualities.P1080.value, pageUrl, callback)
+            emitSession(
+                session, name, Qualities.P1080.value, pageUrl, callback,
+                abyssUrl = lastUsed?.takeIf { it.startsWith("abyss:") }?.removePrefix("abyss:")
+            )
         } catch (e: Exception) {
             Log.d("CVD", "webview: ${e.message}")
         }
@@ -1195,18 +1206,23 @@ class CizgiVeDizi : MainAPI() {
         label: String,
         quality: Int,
         remember: String?,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        abyssUrl: String? = null
     ) {
         val found = session.url
         val type = if (found.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
         var code = 0
         var hlsFinal: String? = null
+        var playable = true
         if (type == ExtractorLinkType.VIDEO) {
             try {
                 upstream(session, "bytes=0-255").use { res ->
                     code = res.code
                     val contentType = res.header("Content-Type").orEmpty()
-                    val head = res.peekBody(64).string()
+                    val raw = res.peekBody(64).bytes()
+                    val head = String(raw, Charsets.ISO_8859_1)
+                    playable = contentType.startsWith("video/") ||
+                        (raw.size >= 8 && String(raw, 4, 4, Charsets.ISO_8859_1) == "ftyp") || raw.size < 8
                     val last = res.request.url.toString()
                     Log.d("CVD", "sniff kod=$code tür=$contentType ilk=${head.take(20).replace('\n', ' ')} son=${last.take(120)}")
                     if (head.trimStart().startsWith("#EXTM3U") || contentType.contains("mpegurl", true)) hlsFinal = last
@@ -1214,6 +1230,18 @@ class CizgiVeDizi : MainAPI() {
             } catch (e: Exception) {
                 Log.d("CVD", "aracı deneme: ${e.message}")
             }
+        }
+        // Abyss'in şifreli akışı oynatılamaz: aynı videonun HLS (.m3u8) adresini yakala
+        if (abyssUrl != null && hlsFinal == null && type == ExtractorLinkType.VIDEO && !playable) {
+            Log.d("CVD", "abyss akışı oynatılamaz biçimde, HLS aranıyor")
+            val hls = captureAbyssHls(abyssUrl)
+            if (hls != null) {
+                val hlsSession = Session(abyssUrl, "$mainUrl/", { captureAbyssHls(abyssUrl) }, hls.url.toString(), videoHeaders(hls))
+                Log.d("CVD", "abyss HLS bulundu: ${hls.url.toString().take(100)}")
+                emitHls(hlsSession, hls.url.toString(), hls.url.toString(), label, quality, callback)
+                return
+            }
+            Log.d("CVD", "abyss HLS yakalanamadı")
         }
         if (type == ExtractorLinkType.M3U8 || hlsFinal != null) {
             emitHls(session, hlsFinal ?: found, found, label, quality, callback)
@@ -1293,6 +1321,7 @@ class CizgiVeDizi : MainAPI() {
 
     private suspend fun abyssRows(pageUrl: String): List<String> = try {
         val html = siteGet(pageUrl).replace("\\/", "/")
+        Log.d("CVD", "sayfa: ${html.length} bayt, abyss geçiyor mu=${html.contains("abyssplayer")}")
         Regex("https://player\\.abyssplayer\\.com/[A-Za-z0-9_-]+").findAll(html).map { it.value }.distinct().toList()
     } catch (e: Exception) {
         emptyList()
@@ -1303,6 +1332,7 @@ class CizgiVeDizi : MainAPI() {
         val used = lastUsed
         val deadline = System.currentTimeMillis() + 25_000L
         val embeds = playerUrls(siteId, b, pageUrl)
+        Log.d("CVD", "alternatif: oynatıcı adresi=${embeds.size} kullanılan=$used")
         for ((i, embed) in embeds.withIndex()) {
             if (System.currentTimeMillis() > deadline) return
             if (used == "own:$i" || (used == "page" && i == 0)) continue
@@ -1316,7 +1346,7 @@ class CizgiVeDizi : MainAPI() {
             if (System.currentTimeMillis() > deadline) return
             val main = captureAbyss(url).first ?: continue
             val session = Session(url, "$mainUrl/", { captureAbyss(url).first }, main.url.toString(), videoHeaders(main))
-            emitSession(session, "$name - Abyss ${j + 1}", Qualities.P480.value, null, callback)
+            emitSession(session, "$name - Abyss ${j + 1}", Qualities.P480.value, null, callback, abyssUrl = url)
         }
     }
 
