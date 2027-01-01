@@ -22,18 +22,27 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Playturka video parçaları birbirinin yedeği olan birçok CDN sunucusuna dağıtılır.
  * Sunuculardan biri (ör. n.4turk.store) yanıt vermezse ExoPlayer 2002 hatasıyla durur.
- * Bu yerel proxy aynı parçayı sırayla diğer sunuculardan dener.
+ * Bu yerel proxy parçaları önceden indirir, yavaş kalanı yedek sunucudan paralel ister.
  */
 private object PlayturkaProxy {
     private const val TAG = "FilmizleHell"
     private const val ORIGIN = "https://p.playturka.space"
-    private const val DEAD_MS = 120_000L
+    private const val MAX_CACHE_BYTES = 32 * 1024 * 1024
+    private const val HEDGE_MS = 2500L
+    private const val SEGMENT_DEADLINE_MS = 30_000L
+    private const val PREFETCH_COUNT = 5
 
     private val mirrors: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>()).apply {
         addAll(
@@ -46,7 +55,17 @@ private object PlayturkaProxy {
             )
         )
     }
-    private val deadUntil = ConcurrentHashMap<String, Long>()
+    // Sunucu -> (son yanıt süresi, ölçüm zamanı). 60 saniye sonra unutulur.
+    private val speed = ConcurrentHashMap<String, Pair<Long, Long>>()
+    private val cache = LinkedHashMap<String, ByteArray>(64, 0.75f, true)
+    private var cacheBytes = 0
+    private val inflight = ConcurrentHashMap<String, FutureTask<ByteArray?>>()
+    private val upcoming = ConcurrentHashMap<String, List<String>>()
+    private val net = Executors.newCachedThreadPool()
+    private val prefetcher = ThreadPoolExecutor(
+        3, 3, 30L, TimeUnit.SECONDS, ArrayBlockingQueue<Runnable>(12),
+        ThreadPoolExecutor.DiscardOldestPolicy()
+    )
     private val pool = Executors.newCachedThreadPool()
     private var server: ServerSocket? = null
 
@@ -57,6 +76,14 @@ private object PlayturkaProxy {
     fun wrap(url: String, agent: String, playbackCookie: String?): String {
         userAgent = agent
         cookie = playbackCookie
+        // Yeni film: eski parçaları bellekten at.
+        prefetcher.queue.clear()
+        inflight.clear()
+        upcoming.clear()
+        synchronized(cache) {
+            cache.clear()
+            cacheBytes = 0
+        }
         val active = server?.takeIf { !it.isClosed }
             ?: ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).also { socket ->
                 server = socket
@@ -106,12 +133,28 @@ private object PlayturkaProxy {
                     return@use
                 }
 
-                val data = downloadWithMirrors(url)
+                if (range == null) {
+                    // Başlıklar hemen gönderilir; oynatıcı bağlantı zaman aşımına düşmez.
+                    out.write(
+                        ("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n" +
+                            "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n").toByteArray()
+                    )
+                    out.flush()
+                    // Parça alınamazsa bitiş işareti yazılmaz; oynatıcı aynı parçayı yeniden ister.
+                    val data = segment(url) ?: return@use
+                    out.write((Integer.toHexString(data.size) + "\r\n").toByteArray())
+                    out.write(data)
+                    out.write("\r\n0\r\n\r\n".toByteArray())
+                    out.flush()
+                    return@use
+                }
+
+                val data = segment(url)
                 if (data == null) {
                     send(out, "502 Bad Gateway", "text/plain", ByteArray(0))
                     return@use
                 }
-                val match = range?.let { Regex("""bytes=(\d+)-(\d*)""").find(it) }
+                val match = Regex("""bytes=(\d+)-(\d*)""").find(range.orEmpty())
                 val start = match?.groupValues?.get(1)?.toIntOrNull() ?: 0
                 if (match != null && start < data.size) {
                     val end = minOf(match.groupValues[2].toIntOrNull() ?: (data.size - 1), data.size - 1)
@@ -144,6 +187,14 @@ private object PlayturkaProxy {
             if (uri?.path.orEmpty().startsWith("/p2p/")) uri?.host?.let { mirrors.add(it) }
             return local(port, absolute)
         }
+        val segments = playlist.lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") && !it.substringBefore('?').endsWith(".m3u8", true) }
+            .mapNotNull { line -> runCatching { URI(base).resolve(line).toString() }.getOrNull() }
+        for (index in segments.indices) {
+            upcoming[segments[index]] =
+                segments.subList(index + 1, minOf(index + 1 + PREFETCH_COUNT, segments.size))
+        }
         val uriAttribute = Regex("URI=\"([^\"]+)\"")
         return playlist.lines().joinToString("\n") { line ->
             when {
@@ -154,48 +205,125 @@ private object PlayturkaProxy {
         }
     }
 
-    private fun downloadWithMirrors(url: String): ByteArray? {
+    private fun cached(url: String): ByteArray? = synchronized(cache) { cache[url] }
+
+    private fun store(url: String, data: ByteArray) {
+        synchronized(cache) {
+            cache.put(url, data)?.let { cacheBytes -= it.size }
+            cacheBytes += data.size
+            val iterator = cache.entries.iterator()
+            while (cacheBytes > MAX_CACHE_BYTES && iterator.hasNext()) {
+                cacheBytes -= iterator.next().value.size
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun task(url: String): FutureTask<ByteArray?> {
+        val created = FutureTask<ByteArray?>(Callable {
+            try {
+                cached(url) ?: race(url)?.also { store(url, it) }
+            } finally {
+                inflight.remove(url)
+            }
+        })
+        return inflight.putIfAbsent(url, created) ?: created
+    }
+
+    /** İstenen parçayı verir ve sıradaki parçaları önceden indirir. */
+    private fun segment(url: String): ByteArray? {
+        upcoming[url]?.forEach { next ->
+            if (cached(next) == null && !inflight.containsKey(next)) prefetcher.execute(task(next))
+        }
+        cached(url)?.let { return it }
+        val current = task(url)
+        // Henüz başlamadıysa burada çalışır; başladıysa sonucu beklenir.
+        current.run()
+        return runCatching { current.get(SEGMENT_DEADLINE_MS + 5000, TimeUnit.MILLISECONDS) }.getOrNull()
+    }
+
+    private fun latency(host: String): Long {
+        val entry = speed[host] ?: return 1500L
+        return if (System.currentTimeMillis() - entry.second > 60_000L) 1500L else entry.first
+    }
+
+    /**
+     * Yavaş sunucunun isteği iptal edilmez; 2,5 saniyede yanıt gelmezse yanına bir yedek
+     * daha başlatılır ve ilk başarılı yanıt kullanılır.
+     */
+    private fun race(url: String): ByteArray? {
         val uri = runCatching { URI(url) }.getOrNull() ?: return null
         val originalHost = uri.host ?: return null
-        if (!uri.path.orEmpty().startsWith("/p2p/")) return download(url, 8000)
-
-        val now = System.currentTimeMillis()
-        val ordered = (listOf(originalHost) + mirrors.filter { it != originalHost }.shuffled())
-            .sortedBy { if ((deadUntil[it] ?: 0L) > now) 1 else 0 }
-
-        for (host in ordered.take(6)) {
-            val candidate = url.replaceFirst("//" + originalHost, "//" + host)
-            val data = download(candidate, 4000)
-            if (data != null) {
-                deadUntil.remove(host)
-                return data
-            }
-            deadUntil[host] = System.currentTimeMillis() + DEAD_MS
-            Log.d(TAG, "CDN yanıt vermedi, yedeği deneniyor: " + host)
+        val hosts = if (uri.path.orEmpty().startsWith("/p2p/")) {
+            (listOf(originalHost) + mirrors.filter { it != originalHost }.shuffled())
+                .sortedBy { latency(it) }
+        } else {
+            listOf(originalHost, originalHost, originalHost)
         }
+
+        val results = ExecutorCompletionService<ByteArray?>(net)
+        val deadline = System.currentTimeMillis() + SEGMENT_DEADLINE_MS
+        var next = 0
+        var running = 0
+        fun launch() {
+            if (next >= hosts.size || running >= 4) return
+            val candidate = url.replaceFirst("//" + originalHost, "//" + hosts[next++])
+            results.submit(Callable<ByteArray?> { download(candidate, 15000) })
+            running++
+        }
+        launch()
+        while (running > 0 && System.currentTimeMillis() < deadline) {
+            val done = results.poll(HEDGE_MS, TimeUnit.MILLISECONDS)
+            if (done != null) {
+                running--
+                runCatching { done.get() }.getOrNull()?.let { return it }
+            }
+            launch()
+        }
+        Log.w(TAG, "Parça hiçbir sunucudan alınamadı: " + uri.path + ", denenen=" + next)
         return null
     }
 
-    private fun download(url: String, timeoutMs: Int): ByteArray? = runCatching {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        try {
-            connection.connectTimeout = minOf(timeoutMs, 3000)
-            connection.readTimeout = timeoutMs
-            connection.setRequestProperty("User-Agent", userAgent)
-            connection.setRequestProperty("Accept", "*/*")
-            connection.setRequestProperty("Referer", "$ORIGIN/")
-            connection.setRequestProperty("Origin", ORIGIN)
-            if (connection.url.host == "p.playturka.space") {
-                cookie?.let { connection.setRequestProperty("Cookie", it) }
+    private fun download(url: String, timeoutMs: Int): ByteArray? {
+        val started = System.currentTimeMillis()
+        var host = ""
+        var connection: HttpURLConnection? = null
+        return try {
+            val opened = URL(url).openConnection() as HttpURLConnection
+            connection = opened
+            host = opened.url.host
+            opened.connectTimeout = 6000
+            opened.readTimeout = timeoutMs
+            opened.setRequestProperty("User-Agent", userAgent)
+            opened.setRequestProperty("Accept", "*/*")
+            opened.setRequestProperty("Referer", "$ORIGIN/")
+            opened.setRequestProperty("Origin", ORIGIN)
+            if (host == "p.playturka.space") {
+                cookie?.let { opened.setRequestProperty("Cookie", it) }
             }
-            if (connection.responseCode !in 200..299 ||
-                connection.contentType.orEmpty().startsWith("text/html", true)
-            ) null
-            else connection.inputStream.use { it.readBytes() }.takeIf { it.isNotEmpty() }
-        } finally {
-            connection.disconnect()
+            val code = opened.responseCode
+            if (code !in 200..299 || opened.contentType.orEmpty().startsWith("text/html", true)) {
+                Log.d(TAG, "CDN reddetti: " + host + ", HTTP=" + code)
+                speed[host] = 20_000L to System.currentTimeMillis()
+                opened.errorStream?.close()
+                null
+            } else {
+                // Akış kapatılınca bağlantı açık kalır ve sonraki parça için yeniden kullanılır.
+                val data = opened.inputStream.use { it.readBytes() }
+                speed[host] = (System.currentTimeMillis() - started) to System.currentTimeMillis()
+                data.takeIf { it.isNotEmpty() }
+            }
+        } catch (error: Exception) {
+            Log.d(
+                TAG,
+                "CDN hatası: " + host + ", " + error.javaClass.simpleName +
+                    ", ms=" + (System.currentTimeMillis() - started)
+            )
+            speed[host] = 20_000L to System.currentTimeMillis()
+            connection?.disconnect()
+            null
         }
-    }.getOrNull()
+    }
 }
 
 class FilmizleHell : MainAPI() {
