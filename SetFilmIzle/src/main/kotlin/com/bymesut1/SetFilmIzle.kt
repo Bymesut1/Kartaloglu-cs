@@ -14,8 +14,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import org.jsoup.nodes.Element
-import okhttp3.Interceptor
-import java.net.URI
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.ConcurrentLinkedQueue
+import kotlin.concurrent.thread
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
@@ -41,11 +46,6 @@ class SfSp(private val sp: String, private val spT: Long) {
         return "$t.$r.${h.toString(16)}"
     }
 }
-
-// Oynatma sirasinda interceptor'in kullanacagi bilgiler: master adresi -> oturum
-class SfPlay(val gen: SfSp?, val referer: String, val cookie: String?)
-
-val sfPlayByMaster = ConcurrentHashMap<String, SfPlay>()
 
 // =====================================================================================
 //  SetFilmIzle (film + dizi)  -  filmler: FastPlay, diziler: SetPlay (-> FastPlay / manifest)
@@ -534,37 +534,6 @@ class SetFilmIzle : MainAPI() {
         return found.get()
     }
 
-    // Manifest sunucusu (setplay/fastplay): taze X-Sp, sayfa Referer'i ve cerez.
-    // Video parcalarinin sunucusu: yalnizca tarayicinin yolladigi sade basliklar.
-    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor? {
-        val play = sfPlayByMaster[extractorLink.url] ?: return null
-        val host = runCatching { URI(extractorLink.url).host }.getOrNull() ?: return null
-        val origin = sfOrigin(extractorLink.url)
-        Log.d("SetFilmIzle", "interceptor kuruldu: $host")
-        return Interceptor { chain ->
-            val req = chain.request()
-            val own = req.url.host == host
-            val b = req.newBuilder().header("User-Agent", SF_UA)
-            if (own) {
-                b.header("Referer", play.referer)
-                play.gen?.let { b.header("X-Sp", it.header()) }
-                if (!play.cookie.isNullOrBlank()) b.header("Cookie", play.cookie)
-            } else {
-                b.header("Referer", "$origin/").header("Origin", origin)
-                b.removeHeader("X-Sp").removeHeader("Cookie")
-            }
-            var res = chain.proceed(b.build())
-            Log.d("SetFilmIzle", "OYNATMA ${res.code} ${req.url.host} ${req.url.encodedPath}")
-            // Parca sunucusu reddederse Referer/Origin olmadan bir kez daha dene
-            if (!own && res.code == 403) {
-                res.close()
-                res = chain.proceed(b.removeHeader("Referer").removeHeader("Origin").build())
-                Log.d("SetFilmIzle", "OYNATMA (referersiz) ${res.code} ${req.url.host} ${req.url.encodedPath}")
-            }
-            res
-        }
-    }
-
     // Adrese gore dogru cozucuyu secer (alan adlari sik degistigi icin kayit adresine bakilmaz)
     private suspend fun routeLink(
         url: String,
@@ -695,37 +664,190 @@ open class FastPlay : ExtractorApi() {
             subtitleCallback.invoke(newSubtitleFile(uniDecode(m.groupValues[2]), u))
         }
 
+        // Manifest ve alt listeler yalnizca BIR kez, burada indirilir; oynatici hazir metni yerel sunucudan alir
         val master = resolveUrl(url, src)
         val gen = if (sp.isNotBlank()) SfSp(sp, spT) else null
         val cerez = (cerezler + resp.cookies).entries.joinToString("; ") { "${it.key}=${it.value}" }
 
-        var tamam = false
-        for (deneme in 1..3) {
-            val h = mutableMapOf("User-Agent" to SF_UA, "Accept" to "*/*")
-            gen?.let { h["X-Sp"] = it.header() }
-            if (cerez.isNotBlank()) h["Cookie"] = cerez
-            val r = runCatching { app.get(master, referer = url, headers = h) }.getOrNull()
-            Log.d(name, "MANIFEST dogrulama ($deneme) kod=${r?.code}")
-            if (r != null && r.code == 200 && r.text.trimStart().startsWith("#EXTM3U")) {
-                tamam = true
-                break
-            }
-        }
-        if (!tamam) return false
+        val masterText = listeCek(master, url, gen, cerez) ?: return false
 
-        // Sabit basliklar parca sunucusuna da gider: yalnizca kok adres Referer, cerez yok
-        val sabit = mutableMapOf("User-Agent" to SF_UA, "Accept" to "*/*", "Referer" to "$origin/", "Origin" to origin)
-        gen?.let { sabit["X-Sp"] = it.header() }
-        sfPlayByMaster[master] = SfPlay(gen, url, cerez)
+        val port = FastPlayServer.baslat()
+        val prefix = "p" + java.lang.Long.toString(Random.nextLong(Long.MAX_VALUE), 36) + "_"
+        var n = 0
+        var ok = 0
+        val out = StringBuilder()
+
+        // Alt listeyi indirip yerel sunucuya ekler, yerel adresini dondurur
+        suspend fun yerelle(abs: String): String? {
+            val body = listeCek(abs, url, gen, cerez) ?: return null
+            val key = "$prefix${n++}.m3u8"
+            FastPlayServer.ekle(key, mutlaklastir(body, abs))
+            return "http://127.0.0.1:$port/$key"
+        }
+
+        if (!masterText.contains("#EXT-X-STREAM-INF")) {
+            // master yok, dogrudan oynatma listesi
+            FastPlayServer.ekle("${prefix}master.m3u8", mutlaklastir(masterText, master))
+            ok = 1
+        } else {
+            var pendingInf: String? = null
+            for (line in masterText.lineSequence()) {
+                if (line.isBlank()) continue
+                if (line.startsWith("#EXT-X-STREAM-INF")) {
+                    pendingInf = line
+                } else if (line.startsWith("#")) {
+                    val m = reUri.find(line)
+                    if (m == null) {
+                        out.append(line).append('\n')
+                    } else {
+                        val yerel = yerelle(resolveUrl(master, m.groupValues[1].replace("&amp;", "&")))
+                        if (yerel != null) out.append(line.replace(m.value, "URI=\"$yerel\"")).append('\n')
+                    }
+                } else {
+                    val yerel = yerelle(resolveUrl(master, line.trim().replace("&amp;", "&")))
+                    val inf = pendingInf
+                    pendingInf = null
+                    if (yerel != null) {
+                        if (inf != null) out.append(inf).append('\n')
+                        out.append(yerel).append('\n')
+                        ok++
+                    }
+                }
+            }
+            if (ok > 0) FastPlayServer.ekle("${prefix}master.m3u8", out.toString())
+        }
+        if (ok == 0) {
+            Log.e(name, "goruntu listesi alinamadi")
+            return false
+        }
+
+        val local = "http://127.0.0.1:$port/${prefix}master.m3u8"
+        Log.d(name, "yerel link: $local ($ok goruntu, toplam $n alt liste)")
 
         callback.invoke(
-            newExtractorLink(name, name, master, ExtractorLinkType.M3U8) {
+            newExtractorLink(name, name, local, ExtractorLinkType.M3U8) {
                 this.referer = "$origin/"
                 this.quality = Qualities.P1080.value
-                this.headers = sabit
+                // Bu basliklar video parcalarinin sunucusuna gider (tarayicinin yolladiklari)
+                this.headers = mapOf("User-Agent" to SF_UA, "Accept" to "*/*", "Referer" to "$origin/", "Origin" to origin)
             }
         )
         return true
+    }
+
+    private suspend fun listeCek(adres: String, sayfa: String, gen: SfSp?, cerez: String): String? {
+        for (deneme in 1..3) {
+            try {
+                val h = mutableMapOf("User-Agent" to SF_UA, "Accept" to "*/*")
+                gen?.let { h["X-Sp"] = it.header() }
+                if (cerez.isNotBlank()) h["Cookie"] = cerez
+                val r = app.get(adres, referer = sayfa, headers = h)
+                Log.d(name, "LISTE ($deneme) kod=${r.code} ${adres.take(90)}")
+                if (r.code == 200 && r.text.trimStart().startsWith("#EXTM3U")) return r.text
+            } catch (e: Exception) {
+                Log.e(name, "LISTE hata ($deneme): ${e.message}")
+            }
+            try { Thread.sleep(400L * deneme) } catch (e: Exception) { }
+        }
+        return null
+    }
+
+    private val reUri = Regex("""URI="([^"]+)"""")
+
+    // Alt listedeki goreli adresleri mutlak yapar (yerel sunucudan servis edilirken bozulmasin)
+    private fun mutlaklastir(body: String, base: String): String {
+        val sb = StringBuilder()
+        for (line in body.lineSequence()) {
+            if (line.isBlank()) continue
+            if (line.startsWith("#")) {
+                val m = reUri.find(line)
+                if (m != null) {
+                    val abs = resolveUrl(base, m.groupValues[1].replace("&amp;", "&"))
+                    sb.append(line.replace(m.value, "URI=\"$abs\""))
+                } else sb.append(line)
+            } else {
+                sb.append(resolveUrl(base, line.trim()))
+            }
+            sb.append('\n')
+        }
+        return sb.toString()
+    }
+}
+
+// Yerel (127.0.0.1) m3u8 sunucusu: X-Sp basligi gerektiren listeleri oynaticiya duz m3u8 olarak verir
+object FastPlayServer {
+    private val icerikler = ConcurrentHashMap<String, String>()
+    private val sira = ConcurrentLinkedQueue<String>()
+
+    @Volatile
+    private var port = 0
+
+    @Synchronized
+    fun baslat(): Int {
+        if (port != 0) return port
+        val ss = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        port = ss.localPort
+        thread(name = "MRC-FastPlay-Sunucu", isDaemon = true) {
+            while (!ss.isClosed) {
+                try {
+                    val s = ss.accept()
+                    thread(isDaemon = true) { istekIsle(s) }
+                } catch (e: Exception) {
+                    if (ss.isClosed) break
+                }
+            }
+        }
+        Log.d("FastPlay", "yerel sunucu basladi: 127.0.0.1:$port")
+        return port
+    }
+
+    fun ekle(anahtar: String, icerik: String) {
+        icerikler[anahtar] = icerik
+        sira.add(anahtar)
+        while (sira.size > 300) {
+            val eski = sira.poll() ?: break
+            icerikler.remove(eski)
+        }
+    }
+
+    private fun satirOku(inp: java.io.InputStream): String {
+        val sb = StringBuilder()
+        while (true) {
+            val c = inp.read()
+            if (c < 0 || c == '\n'.code) break
+            if (c != '\r'.code) sb.append(c.toChar())
+        }
+        return sb.toString()
+    }
+
+    private fun istekIsle(s: Socket) {
+        try {
+            s.soTimeout = 15000
+            val inp = BufferedInputStream(s.getInputStream())
+            val out = BufferedOutputStream(s.getOutputStream())
+            val ilk = satirOku(inp)
+            while (satirOku(inp).isNotEmpty()) { /* basliklari atla */ }
+            val parca = ilk.split(" ")
+            val metod = parca.getOrNull(0) ?: "GET"
+            val yol = (parca.getOrNull(1) ?: "/").removePrefix("/").substringBefore("?")
+            val govde = icerikler[yol]
+            if (govde == null) {
+                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
+            } else {
+                val bytes = govde.toByteArray(Charsets.UTF_8)
+                out.write(
+                    ("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: " + bytes.size +
+                        "\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+                        .toByteArray(Charsets.UTF_8)
+                )
+                if (metod != "HEAD") out.write(bytes)
+            }
+            out.flush()
+            s.close()
+        } catch (e: Exception) {
+            Log.e("FastPlay", "sunucu hatasi: ${e.message}")
+            try { s.close() } catch (_: Exception) { }
+        }
     }
 }
 
