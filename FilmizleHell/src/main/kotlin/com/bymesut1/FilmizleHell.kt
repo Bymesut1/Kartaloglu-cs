@@ -11,9 +11,69 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+
+/**
+ * Yalnızca düzeltilmiş m3u8 metinlerini oynatıcıya verir.
+ * Video/ses parçaları buradan geçmez; oynatıcı onları CDN'den kendisi indirir.
+ */
+private object PlaylistServer {
+    private val files = ConcurrentHashMap<String, ByteArray>()
+    private val pool = Executors.newCachedThreadPool()
+    private var server: ServerSocket? = null
+
+    @Synchronized
+    private fun port(): Int {
+        server?.takeIf { !it.isClosed }?.let { return it.localPort }
+        val socket = ServerSocket(0, 20, InetAddress.getByName("127.0.0.1"))
+        server = socket
+        pool.execute {
+            while (!socket.isClosed) {
+                val client = runCatching { socket.accept() }.getOrNull() ?: continue
+                pool.execute { handle(client) }
+            }
+        }
+        return socket.localPort
+    }
+
+    fun put(fileName: String, text: String): String {
+        files["/" + fileName] = text.toByteArray()
+        return "http://127.0.0.1:" + port() + "/" + fileName
+    }
+
+    private fun handle(client: Socket) {
+        runCatching {
+            client.use { socket ->
+                socket.soTimeout = 10000
+                val reader = socket.getInputStream().bufferedReader()
+                val path = reader.readLine()?.split(' ')?.getOrNull(1).orEmpty()
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                }
+                val body = files[path]
+                val out = socket.getOutputStream()
+                val head = "HTTP/1.1 " + (if (body == null) "404 Not Found" else "200 OK") +
+                    "\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: " +
+                    (body?.size ?: 0) + "\r\nConnection: close\r\n\r\n"
+                out.write(head.toByteArray())
+                if (body != null) out.write(body)
+                out.flush()
+            }
+        }
+    }
+}
 
 class FilmizleHell : MainAPI() {
     override var mainUrl = DomainAyar.url("FilmizleHell", "https://filmizlehell.net")
@@ -2163,6 +2223,117 @@ class FilmizleHell : MainAPI() {
         return duration.takeIf { accepted }
     }
 
+    // Sitedeki oynatıcının (tarayıcı) video isteklerinde gönderdiği başlıklar.
+    private val browserHeaders = mapOf(
+        "User-Agent" to "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/149.0.0.0 Mobile Safari/537.36",
+        "Accept" to "*/*",
+        "Origin" to "https://p.playturka.space",
+        "Referer" to "https://p.playturka.space/"
+    )
+
+    private val segmentHosts = listOf(
+        "n.1071.site", "n.1071media.sbs", "n.1071play.sbs", "n.2turk.space", "n.2turk.store",
+        "n.3turk.space", "n.3turk.store", "n.4turk.space", "n.4turk.store", "n.mediaturka.sbs",
+        "n.meyascope.sbs", "n.sharemedia.site", "n.sharemedia.space", "n.thorcdn.site",
+        "n.vidproxy-1.site", "n.vidproxy-2.site", "n.vidproxy-3.site", "n.vidproxy-4.site"
+    )
+
+    private fun absoluteUrl(base: String, raw: String): String =
+        runCatching { URI(base).resolve(raw.trim()).toString() }.getOrDefault(raw)
+
+    private fun mapPlaylist(text: String, transform: (String) -> String): String {
+        val uriAttribute = Regex("URI=\"([^\"]+)\"")
+        return text.lines().joinToString("\n") { line ->
+            when {
+                line.isBlank() -> line
+                line.startsWith("#") -> uriAttribute.replace(line) {
+                    "URI=\"" + transform(it.groupValues[1]) + "\""
+                }
+                else -> transform(line.trim())
+            }
+        }
+    }
+
+    private suspend fun playlistText(url: String): String? =
+        runCatching {
+            app.get(url, headers = requestHeaders + browserHeaders, cacheTime = 0, timeout = 10)
+                .text.trimStart('\uFEFF', ' ', '\r', '\n')
+        }.getOrNull()?.takeIf { it.startsWith("#EXTM3U") }
+
+    /** Aynı dosyayı her sunucudan dener; yanıt verenleri hızlıdan yavaşa döndürür. */
+    private suspend fun findWorkingHosts(sample: String, sampleHost: String): List<String> =
+        coroutineScope {
+            segmentHosts.map { host ->
+                async {
+                    val started = System.currentTimeMillis()
+                    val ok = withTimeoutOrNull(5000L) {
+                        runCatching {
+                            app.get(
+                                sample.replaceFirst("//" + sampleHost, "//" + host),
+                                headers = browserHeaders + ("Range" to "bytes=0-1023"),
+                                cacheTime = 0,
+                                timeout = 5
+                            ).code in 200..299
+                        }.getOrDefault(false)
+                    } ?: false
+                    val elapsed = System.currentTimeMillis() - started
+                    Log.d(name, "CDN testi: " + host + ", ok=" + ok + ", ms=" + elapsed)
+                    if (ok) host to elapsed else null
+                }
+            }.awaitAll().filterNotNull().sortedBy { it.second }.map { it.first }
+        }
+
+    /**
+     * Çalışmayan sunuculardaki parça adreslerini çalışan sunuculara çevirir.
+     * Düzeltilemezse null döner; yalnızca doğrudan bağlantı kullanılır.
+     */
+    private suspend fun buildHealthyPlaylist(playbackUrl: String, id: String): String? {
+        val top = playlistText(playbackUrl) ?: return null
+        val children = LinkedHashMap<String, String>()
+        if (top.contains("#EXT-X-STREAM-INF")) {
+            val references = ArrayList<String>()
+            mapPlaylist(top) { references.add(it); it }
+            for (reference in references) {
+                children[reference] = playlistText(absoluteUrl(playbackUrl, reference)) ?: return null
+            }
+        } else {
+            children[playbackUrl] = top
+        }
+
+        val sample = children.values.firstNotNullOfOrNull { text ->
+            Regex("#EXT-X-MAP:URI=\"([^\"]+)\"").find(text)?.groupValues?.get(1)
+        } ?: return null
+        val sampleHost = runCatching { URI(sample).host }.getOrNull() ?: return null
+        val working = findWorkingHosts(sample, sampleHost)
+        Log.d(name, "CDN testi sonucu: çalışan=" + working.size + "/" + segmentHosts.size)
+        if (working.isEmpty()) return null
+
+        var replaced = 0
+        val localNames = HashMap<String, String>()
+        var number = 0
+        for ((reference, text) in children) {
+            val childUrl = absoluteUrl(playbackUrl, reference)
+            val fixedText = mapPlaylist(text) { raw ->
+                val absolute = absoluteUrl(childUrl, raw)
+                val host = runCatching { URI(absolute).host }.getOrNull()
+                if (host != null && host in segmentHosts && host !in working) {
+                    replaced++
+                    absolute.replaceFirst("//" + host, "//" + working[replaced % working.size])
+                } else {
+                    absolute
+                }
+            }
+            localNames[reference] = PlaylistServer.put(id + "_" + (number++) + ".m3u8", fixedText)
+        }
+        Log.d(name, "CDN düzeltme: değiştirilen parça adresi=" + replaced)
+        if (!top.contains("#EXT-X-STREAM-INF")) return localNames[playbackUrl]
+        return PlaylistServer.put(
+            id + "_master.m3u8",
+            mapPlaylist(top) { localNames[it] ?: absoluteUrl(playbackUrl, it) }
+        )
+    }
+
     private suspend fun publishPlayturkaManifestCandidates(
         embedUrl: String,
         document: Document,
@@ -2586,32 +2757,31 @@ class FilmizleHell : MainAPI() {
                             ", directVideoVariant=" + (playbackUrl != manifest) +
                             ", url=" + safeLogUrl(playbackUrl)
                     )
-                    // Match the headers used by the manifest validator. The
-                    // generic site headers advertise HTML; some player/CDN paths
-                    // may serve a short preview playlist when ExoPlayer inherits it.
-                    val playbackHeaders = buildMap {
-                        put("Accept", "*/*")
-                        put("Cache-Control", "no-cache")
-                        put("Pragma", "no-cache")
-                        playerConfig.playbackCookie?.let { put("Cookie", it) }
-                    }
-                    Log.d(
-                        name,
-                        "Playturka oynatma HTTP başlıkları: accept=*/*, cacheBypass=true, cookiePresent=" +
-                            playbackHeaders.containsKey("Cookie")
-                    )
-                    if (publishDirect(
-                            playbackUrl,
-                            playerReferer,
-                            callback,
-                            playbackHeaders,
-                            expectedRuntimeMinutes = expectedRuntimeMinutes,
-                            durationValidated = true
+                    val healthyUrl = runCatching { buildHealthyPlaylist(playbackUrl, id) }
+                        .onFailure { Log.w(name, "CDN düzeltme başarısız: " + it.javaClass.simpleName) }
+                        .getOrNull()
+                    if (healthyUrl != null) {
+                        callback(
+                            newExtractorLink(source = name, name = name, url = healthyUrl, type = ExtractorLinkType.M3U8) {
+                                this.referer = "https://p.playturka.space/"
+                                this.quality = Qualities.Unknown.value
+                                this.headers = browserHeaders
+                            }
                         )
-                    ) {
-                        found++
-                        break
                     }
+                    // İkinci kaynak: sitenin verdiği bağlantının değiştirilmemiş hali.
+                    callback(
+                        newExtractorLink(
+                            source = name, name = name + " Doğrudan", url = playbackUrl,
+                            type = ExtractorLinkType.M3U8
+                        ) {
+                            this.referer = "https://p.playturka.space/"
+                            this.quality = Qualities.Unknown.value
+                            this.headers = browserHeaders
+                        }
+                    )
+                    found++
+                    break
                 } else {
                     Log.d(name, "Playturka manifest doğrulanmadı: " + safeLogUrl(manifest) +
                         ", HTTP=" + response.code + ", type=" + contentType.take(80))
