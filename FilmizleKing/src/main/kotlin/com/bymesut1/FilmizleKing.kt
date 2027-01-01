@@ -3,6 +3,7 @@ package com.bymesut1
 import com.bymesut1.common.DomainAyar
 
 import android.util.Base64
+import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
@@ -383,6 +384,7 @@ class FilmizleKing : MainAPI() {
             val newRequest = request.newBuilder()
                 .url(request.url.newBuilder().host(host).build())
                 .build()
+            val start = System.currentTimeMillis()
             try {
                 val response = chain
                     .withConnectTimeout(4, TimeUnit.SECONDS)
@@ -401,12 +403,23 @@ class FilmizleKing : MainAPI() {
                 val bytes = body.bytes()
                 goodHost = host
                 badHosts.remove(host)
+                Log.d(
+                    "FKing",
+                    "OK $host ${request.url.pathSegments.last()} ${bytes.size}B " +
+                            "${System.currentTimeMillis() - start}ms ${response.protocol}"
+                )
                 return response.newBuilder()
                     .body(bytes.toResponseBody(mediaType))
                     .build()
             } catch (e: IOException) {
                 if (chain.call().isCanceled()) throw e
                 lastError = e
+                Log.e(
+                    "FKing",
+                    "HATA $host ${request.url.pathSegments.last()} " +
+                            "${System.currentTimeMillis() - start}ms " +
+                            "${e.javaClass.simpleName}: ${e.message}"
+                )
                 badHosts[host] = System.currentTimeMillis()
                 if (goodHost == host) goodHost = null
             }
@@ -529,7 +542,7 @@ class FilmizleKing : MainAPI() {
     }
 
     companion object {
-        private const val MAX_TRIES = 8
+        private const val MAX_TRIES = 4
         private const val BAD_HOST_MS = 5 * 60 * 1000L
 
         @Volatile
