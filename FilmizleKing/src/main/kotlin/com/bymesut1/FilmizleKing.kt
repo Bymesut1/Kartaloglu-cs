@@ -364,7 +364,9 @@ class FilmizleKing : MainAPI() {
 
     private fun fetchSegment(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        // m3u8 ve altyazı istekleri olduğu gibi geçer
+        // Ana listede erişilemeyen ses parçaları ayıklanır
+        if (request.url.encodedPath.endsWith("/master.m3u8")) return filterMaster(chain)
+        // diğer m3u8 ve altyazı istekleri olduğu gibi geçer
         if (!request.url.encodedPath.contains("/p2p/videos/")) return chain.proceed(request)
 
         val tag = request.url.host + request.url.encodedPath.substringAfter("/p2p/videos")
@@ -404,6 +406,66 @@ class FilmizleKing : MainAPI() {
             }
         }
         throw lastError ?: IOException("Segment indirilemedi")
+    }
+
+    // Sunucusu yanıt vermeyen ses parçası oynatıcının tamamını bekletiyor.
+    // Her ses parçası denenir, açılmayan ana listeden çıkarılır.
+    private fun filterMaster(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val response = chain.proceed(request)
+        val body = response.body
+        if (!response.isSuccessful || body == null) return response
+
+        val mediaType = body.contentType()
+        val text = body.string()
+        val lines = text.lines()
+        val audioLines = lines.filter {
+            it.startsWith("#EXT-X-MEDIA:") && it.contains("TYPE=AUDIO")
+        }
+
+        var result = text
+        if (audioLines.size > 1) {
+            val working = audioLines.filter { isAudioReachable(chain, it) }
+            if (working.isNotEmpty() && working.size < audioLines.size) {
+                val hasDefault = working.any { it.contains("DEFAULT=YES") }
+                result = lines
+                    .filter { it !in audioLines || it in working }
+                    .joinToString("\n") {
+                        if (!hasDefault && it == working.first()) {
+                            it.replace("DEFAULT=NO", "DEFAULT=YES")
+                        } else it
+                    }
+            }
+        }
+
+        return response.newBuilder()
+            .body(result.toByteArray().toResponseBody(mediaType))
+            .build()
+    }
+
+    private fun isAudioReachable(chain: Interceptor.Chain, mediaLine: String): Boolean {
+        val request = chain.request()
+        val uriRegex = Regex("URI=\"([^\"]+)\"")
+        val uri = uriRegex.find(mediaLine)?.groupValues?.get(1) ?: return true
+        val playlistUrl = request.url.resolve(uri) ?: return true
+
+        fun fetch(url: okhttp3.HttpUrl): ByteArray? = try {
+            chain.withConnectTimeout(5, TimeUnit.SECONDS)
+                .withReadTimeout(5, TimeUnit.SECONDS)
+                .proceed(request.newBuilder().url(url).build())
+                .use { if (it.isSuccessful) it.body?.bytes() else null }
+        } catch (e: IOException) {
+            Log.e("FKing", "SES YOK ${url.host}${url.encodedPath}: ${e.message}")
+            null
+        }
+
+        val playlist = fetch(playlistUrl)?.decodeToString() ?: return false
+        val initUri = playlist.lines()
+            .firstOrNull { it.startsWith("#EXT-X-MAP:") }
+            ?.let { uriRegex.find(it)?.groupValues?.get(1) }
+            ?: return true
+        val initUrl = playlistUrl.resolve(initUri) ?: return true
+        return fetch(initUrl) != null
     }
 
     // ------------------------------------------------------------------
