@@ -1,5 +1,5 @@
 // Sürüm numarası: her güncellemede 1 artır
-version = 1
+version = 2
 
 cloudstream {
     description = "HDFilmDelisi - film ve dizi (Türkçe dublaj / altyazı)"
