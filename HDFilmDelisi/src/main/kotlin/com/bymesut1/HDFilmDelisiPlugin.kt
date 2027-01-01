@@ -1,19 +1,13 @@
-// Sürüm numarası: her güncellemede 1 artır
-version = 1
+package com.bymesut1
 
-cloudstream {
-    description = "HDFilmDelisi - film ve dizi (Türkçe dublaj / altyazı)"
-    authors = listOf("Bymesut1")
+import android.content.Context
+import com.bymesut1.common.DomainAyar
+import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
+import com.lagradost.cloudstream3.plugins.Plugin
 
-    // 0: Down, 1: Ok, 2: Slow, 3: Beta only
-    status = 1
-    tvTypes = listOf("TvSeries", "Movie")
-    requiresResources = false
-    language = "tr"
-
-    iconUrl = "https://www.google.com/s2/favicons?domain=hdfilmdelisi1.com&sz=%size%"
-}
-
-android {
-    namespace = "com.bymesut1.hdfilmdelisi"
+@CloudstreamPlugin
+class HDFilmDelisiPlugin : Plugin() {
+    override fun load(context: Context) {
+        DomainAyar.kur(this, context, "HDFilmDelisi", { HDFilmDelisi() })
+    }
 }
