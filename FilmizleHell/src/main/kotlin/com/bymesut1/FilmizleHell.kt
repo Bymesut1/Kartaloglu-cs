@@ -11,10 +11,6 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -2263,26 +2259,20 @@ class FilmizleHell : MainAPI() {
 
     /** Aynı dosyayı her sunucudan dener; yanıt verenleri hızlıdan yavaşa döndürür. */
     private suspend fun findWorkingHosts(sample: String, sampleHost: String): List<String> =
-        coroutineScope {
-            segmentHosts.map { host ->
-                async {
-                    val started = System.currentTimeMillis()
-                    val ok = withTimeoutOrNull(5000L) {
-                        runCatching {
-                            app.get(
-                                sample.replaceFirst("//" + sampleHost, "//" + host),
-                                headers = browserHeaders + ("Range" to "bytes=0-1023"),
-                                cacheTime = 0,
-                                timeout = 5
-                            ).code in 200..299
-                        }.getOrDefault(false)
-                    } ?: false
-                    val elapsed = System.currentTimeMillis() - started
-                    Log.d(name, "CDN testi: " + host + ", ok=" + ok + ", ms=" + elapsed)
-                    if (ok) host to elapsed else null
-                }
-            }.awaitAll().filterNotNull().sortedBy { it.second }.map { it.first }
-        }
+        segmentHosts.amap { host ->
+            val started = System.currentTimeMillis()
+            val ok = runCatching {
+                app.get(
+                    sample.replaceFirst("//" + sampleHost, "//" + host),
+                    headers = browserHeaders + ("Range" to "bytes=0-1023"),
+                    cacheTime = 0,
+                    timeout = 5
+                ).code in 200..299
+            }.getOrDefault(false)
+            val elapsed = System.currentTimeMillis() - started
+            Log.d(name, "CDN testi: " + host + ", ok=" + ok + ", ms=" + elapsed)
+            if (ok) host to elapsed else null
+        }.filterNotNull().sortedBy { it.second }.map { it.first }
 
     /**
      * Çalışmayan sunuculardaki parça adreslerini çalışan sunuculara çevirir.
