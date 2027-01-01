@@ -45,6 +45,7 @@ jobs:
           cp Dizimanya/build/*.cs3 out/
           cp Dizimag/build/*.cs3 out/
           cp DiziSol/build/*.cs3 out/
+          cp FilmDiziIzle/build/*.cs3 out/
           cp RecTV/build/*.cs3 out/
           cp FilmmoduNews/build/*.cs3 out/
           cp DiziYou/build/*.cs3 out/
