@@ -50,7 +50,7 @@ jobs:
           cp DiziYou/build/*.cs3 out/
           cp DiziFilmIzle/build/*.cs3 out/
           cp SetFilmIzle/build/*.cs3 out/
-          cp FilmizleHell/build/*.cs3 out/
+          cp FilmKafasi/build/*.cs3 out/
           cp WebDramaTurkey2/build/*.cs3 out/
           cp DiziPod/build/*.cs3 out/
           cp BuzFilmizle3/build/*.cs3 out/
