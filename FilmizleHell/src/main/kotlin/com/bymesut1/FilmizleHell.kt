@@ -11,9 +11,192 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.net.URI
+import java.net.URL
+import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+
+/**
+ * Playturka video parçaları birbirinin yedeği olan birçok CDN sunucusuna dağıtılır.
+ * Sunuculardan biri (ör. n.4turk.store) yanıt vermezse ExoPlayer 2002 hatasıyla durur.
+ * Bu yerel proxy aynı parçayı sırayla diğer sunuculardan dener.
+ */
+private object PlayturkaProxy {
+    private const val TAG = "FilmizleHell"
+    private const val ORIGIN = "https://p.playturka.space"
+    private const val DEAD_MS = 120_000L
+
+    private val mirrors: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>()).apply {
+        addAll(
+            listOf(
+                "n.1071.site", "n.1071media.sbs", "n.1071play.sbs", "n.2turk.space",
+                "n.2turk.store", "n.3turk.space", "n.3turk.store", "n.4turk.space",
+                "n.4turk.store", "n.mediaturka.sbs", "n.meyascope.sbs", "n.sharemedia.site",
+                "n.sharemedia.space", "n.thorcdn.site", "n.vidproxy-1.site",
+                "n.vidproxy-2.site", "n.vidproxy-3.site", "n.vidproxy-4.site"
+            )
+        )
+    }
+    private val deadUntil = ConcurrentHashMap<String, Long>()
+    private val pool = Executors.newCachedThreadPool()
+    private var server: ServerSocket? = null
+
+    @Volatile private var userAgent = ""
+    @Volatile private var cookie: String? = null
+
+    @Synchronized
+    fun wrap(url: String, agent: String, playbackCookie: String?): String {
+        userAgent = agent
+        cookie = playbackCookie
+        val active = server?.takeIf { !it.isClosed }
+            ?: ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).also { socket ->
+                server = socket
+                pool.execute {
+                    while (!socket.isClosed) {
+                        val client = runCatching { socket.accept() }.getOrNull() ?: continue
+                        pool.execute { handle(client) }
+                    }
+                }
+            }
+        return local(active.localPort, url)
+    }
+
+    private fun local(port: Int, url: String): String {
+        val suffix = if (url.substringBefore('?').endsWith(".m3u8", true)) "m3u8" else "bin"
+        return "http://127.0.0.1:" + port + "/p." + suffix + "?u=" + URLEncoder.encode(url, "UTF-8")
+    }
+
+    private fun handle(client: Socket) {
+        runCatching {
+            client.use { socket ->
+                socket.soTimeout = 15000
+                val reader = socket.getInputStream().bufferedReader()
+                val requestLine = reader.readLine() ?: return@use
+                var range: String? = null
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                    if (line.startsWith("Range:", true)) range = line.substringAfter(':').trim()
+                }
+                val out = socket.getOutputStream()
+                val encoded = requestLine.split(' ').getOrNull(1).orEmpty().substringAfter("?u=", "")
+                if (encoded.isEmpty()) {
+                    send(out, "404 Not Found", "text/plain", ByteArray(0))
+                    return@use
+                }
+                val url = URLDecoder.decode(encoded, "UTF-8")
+
+                if (url.substringBefore('?').endsWith(".m3u8", true)) {
+                    val body = download(url, 8000)
+                    if (body == null) {
+                        send(out, "502 Bad Gateway", "text/plain", ByteArray(0))
+                    } else {
+                        val text = rewrite(url, String(body, Charsets.UTF_8), socket.localPort)
+                        send(out, "200 OK", "application/vnd.apple.mpegurl", text.toByteArray())
+                    }
+                    return@use
+                }
+
+                val data = downloadWithMirrors(url)
+                if (data == null) {
+                    send(out, "502 Bad Gateway", "text/plain", ByteArray(0))
+                    return@use
+                }
+                val match = range?.let { Regex("""bytes=(\d+)-(\d*)""").find(it) }
+                val start = match?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                if (match != null && start < data.size) {
+                    val end = minOf(match.groupValues[2].toIntOrNull() ?: (data.size - 1), data.size - 1)
+                    if (end >= start) {
+                        send(
+                            out, "206 Partial Content", "video/mp4", data.copyOfRange(start, end + 1),
+                            "Content-Range: bytes " + start + "-" + end + "/" + data.size + "\r\n"
+                        )
+                        return@use
+                    }
+                }
+                send(out, "200 OK", "video/mp4", data)
+            }
+        }.onFailure { Log.d(TAG, "Proxy bağlantısı kapandı: " + it.javaClass.simpleName) }
+    }
+
+    private fun send(out: OutputStream, status: String, type: String, body: ByteArray, extra: String = "") {
+        val head = "HTTP/1.1 " + status + "\r\nContent-Type: " + type +
+            "\r\nContent-Length: " + body.size + "\r\nAccept-Ranges: bytes\r\n" + extra +
+            "Connection: close\r\n\r\n"
+        out.write(head.toByteArray())
+        out.write(body)
+        out.flush()
+    }
+
+    private fun rewrite(base: String, playlist: String, port: Int): String {
+        fun proxied(raw: String): String {
+            val absolute = runCatching { URI(base).resolve(raw.trim()).toString() }.getOrNull() ?: return raw
+            val uri = runCatching { URI(absolute) }.getOrNull()
+            if (uri?.path.orEmpty().startsWith("/p2p/")) uri?.host?.let { mirrors.add(it) }
+            return local(port, absolute)
+        }
+        val uriAttribute = Regex("URI=\"([^\"]+)\"")
+        return playlist.lines().joinToString("\n") { line ->
+            when {
+                line.isBlank() -> line
+                line.startsWith("#") -> uriAttribute.replace(line) { "URI=\"" + proxied(it.groupValues[1]) + "\"" }
+                else -> proxied(line)
+            }
+        }
+    }
+
+    private fun downloadWithMirrors(url: String): ByteArray? {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        val originalHost = uri.host ?: return null
+        if (!uri.path.orEmpty().startsWith("/p2p/")) return download(url, 8000)
+
+        val now = System.currentTimeMillis()
+        val ordered = (listOf(originalHost) + mirrors.filter { it != originalHost }.shuffled())
+            .sortedBy { if ((deadUntil[it] ?: 0L) > now) 1 else 0 }
+
+        for (host in ordered.take(6)) {
+            val candidate = url.replaceFirst("//" + originalHost, "//" + host)
+            val data = download(candidate, 4000)
+            if (data != null) {
+                deadUntil.remove(host)
+                return data
+            }
+            deadUntil[host] = System.currentTimeMillis() + DEAD_MS
+            Log.d(TAG, "CDN yanıt vermedi, yedeği deneniyor: " + host)
+        }
+        return null
+    }
+
+    private fun download(url: String, timeoutMs: Int): ByteArray? = runCatching {
+        val connection = URL(url).openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = minOf(timeoutMs, 3000)
+            connection.readTimeout = timeoutMs
+            connection.setRequestProperty("User-Agent", userAgent)
+            connection.setRequestProperty("Accept", "*/*")
+            connection.setRequestProperty("Referer", "$ORIGIN/")
+            connection.setRequestProperty("Origin", ORIGIN)
+            if (connection.url.host == "p.playturka.space") {
+                cookie?.let { connection.setRequestProperty("Cookie", it) }
+            }
+            if (connection.responseCode !in 200..299 ||
+                connection.contentType.orEmpty().startsWith("text/html", true)
+            ) null
+            else connection.inputStream.use { it.readBytes() }.takeIf { it.isNotEmpty() }
+        } finally {
+            connection.disconnect()
+        }
+    }.getOrNull()
+}
 
 class FilmizleHell : MainAPI() {
     override var mainUrl = DomainAyar.url("FilmizleHell", "https://filmizlehell.net")
@@ -2600,18 +2783,19 @@ class FilmizleHell : MainAPI() {
                         "Playturka oynatma HTTP başlıkları: accept=*/*, cacheBypass=true, cookiePresent=" +
                             playbackHeaders.containsKey("Cookie")
                     )
-                    if (publishDirect(
-                            playbackUrl,
-                            playerReferer,
-                            callback,
-                            playbackHeaders,
-                            expectedRuntimeMinutes = expectedRuntimeMinutes,
-                            durationValidated = true
-                        )
-                    ) {
-                        found++
-                        break
-                    }
+                    // Parçalar yerel proxy üzerinden istenir; ölü CDN yerine yedeği kullanılır.
+                    val proxyUrl = PlayturkaProxy.wrap(
+                        playbackUrl, USER_AGENT, playerConfig.playbackCookie
+                    )
+                    callback(
+                        newExtractorLink(source = name, name = name, url = proxyUrl, type = ExtractorLinkType.M3U8) {
+                            this.referer = playerReferer
+                            this.quality = Qualities.Unknown.value
+                            this.headers = playbackHeaders
+                        }
+                    )
+                    found++
+                    break
                 } else {
                     Log.d(name, "Playturka manifest doğrulanmadı: " + safeLogUrl(manifest) +
                         ", HTTP=" + response.code + ", type=" + contentType.take(80))
