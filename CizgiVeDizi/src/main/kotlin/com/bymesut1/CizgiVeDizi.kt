@@ -1242,6 +1242,8 @@ class CizgiVeDizi : MainAPI() {
                 return
             }
             Log.d("CVD", "abyss HLS yakalanamadı")
+            // Şifreli veri oynatıcıya verilirse "Source error" olur: hiç link verme
+            return
         }
         if (type == ExtractorLinkType.M3U8 || hlsFinal != null) {
             emitHls(session, hlsFinal ?: found, found, label, quality, callback)
