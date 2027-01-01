@@ -568,6 +568,7 @@ class CizgiVeDizi : MainAPI() {
         var count = 0
         val counted: (ExtractorLink) -> Unit = { count++; callback(it) }
         Log.d("CVD", "loadLinks s=$siteId b=$b sayfa=$pageUrl")
+        webPlayerOpened = false
 
         // 0) Aynı bölüm daha önce açıldıysa aynı yerel linki ver (izin bitmişse aracı yeniler)
         if (pageUrl != null) {
@@ -585,6 +586,8 @@ class CizgiVeDizi : MainAPI() {
         // 1) Gizli WebView: sitenin kendi oynatıcısı gibi, saniyeler içinde video adresini yakalar
         if (pageUrl != null) {
             webViewFallback(pageUrl, { playerUrls(siteId, b, pageUrl) }, counted)
+            // Video web oynatıcıda açıldıysa başka yöntem deneme
+            if (webPlayerOpened) return true
             if (count > 0) {
                 try {
                     extraSources(pageUrl, siteId, b, counted)
@@ -680,7 +683,6 @@ class CizgiVeDizi : MainAPI() {
             "go(document);document.querySelectorAll('iframe').forEach(function(f){try{go(f.contentDocument)}catch(e){}})},1000)}"
 
     private val videoRegex = Regex("""^https://player\.abyssplayer\.com/[A-Za-z0-9_-]+|^https://cizgivedizi\.com\.tr/e/[A-Za-z0-9]+|^https://video\.[a-z0-9.-]+/(?!yetki\.php|preview)(?![^?]*/preview/)(?![^?]*\.(?:webp|jpe?g|png|avif|gif|ico|css|js|json|vtt|srt|woff2?)(?:\?|$)).+|\.(?:m3u8|mp4)(?:\?|$)""")
-    private val edgeHlsRegex = Regex("""^https://edge\.[a-z0-9.-]+/v/[^?#]+\.m3u8?(?:\?|$)""")
     private val soraRegex = Regex("""^https://[^/]+/sora/\d+/""")
     private val gcsRegex = Regex("""^https://storage\.googleapis\.com/mediastorage/[^?#]+\.mp4""")
 
@@ -933,13 +935,6 @@ class CizgiVeDizi : MainAPI() {
     }
 
     // Abyss oynatıcısı bizim sitemizin içinde (iframe) açılmalı; tek başına açılınca başka sayfaya yönlendiriyor
-    // Bazı Abyss videoları çözülemeyen (şifreli) mp4 yerine HLS (.m3u8) ile de yayınlanıyor: o adresi bekler
-    private suspend fun captureAbyssHls(url: String): okhttp3.Request? {
-        val html = "<!doctype html><html><body style='margin:0;background:#000'><iframe src='${url.replace("&", "&amp;")}' " +
-            "allow='autoplay; fullscreen' allowfullscreen style='border:0;width:100vw;height:100vh'></iframe></body></html>"
-        return capture(null, html, "$mainUrl/", edgeHlsRegex, null, playerScript(""), true, 30_000L)?.first
-    }
-
     private suspend fun captureAbyss(url: String): Pair<okhttp3.Request?, List<okhttp3.Request>> {
         val html = "<!doctype html><html><body style='margin:0;background:#000'><iframe src='${url.replace("&", "&amp;")}' " +
             "allow='autoplay; fullscreen' allowfullscreen style='border:0;width:100vw;height:100vh'></iframe></body></html>"
@@ -956,6 +951,99 @@ class CizgiVeDizi : MainAPI() {
     }
 
 
+
+    // ---------------- Görünür WebView oynatıcı ----------------
+
+    @Volatile private var webPlayerOpened = false
+
+    // Abyss'in ExoPlayer'da açılmayan videosu, kendi oynatıcısıyla tam ekranda gösterilir
+    @Suppress("DEPRECATION")
+    private fun openWebPlayer(url: String) {
+        val activity = com.lagradost.cloudstream3.CommonActivity.activity ?: return
+        webPlayerOpened = true
+        Log.d("CVD", "web oynatıcı açılıyor: $url")
+        activity.runOnUiThread {
+            try {
+                val oldOrientation = activity.requestedOrientation
+                val dialog = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+                val root = android.widget.FrameLayout(activity)
+                root.setBackgroundColor(android.graphics.Color.BLACK)
+                val web = android.webkit.WebView(activity)
+                web.setBackgroundColor(android.graphics.Color.BLACK)
+                web.keepScreenOn = true
+                val full = android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                root.addView(web, android.widget.FrameLayout.LayoutParams(full, full))
+
+                web.settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    mediaPlaybackRequiresUserGesture = false
+                    javaScriptCanOpenWindowsAutomatically = false
+                    setSupportMultipleWindows(true)
+                    mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                }
+                android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+
+                var customView: android.view.View? = null
+                web.webChromeClient = object : android.webkit.WebChromeClient() {
+                    override fun onCreateWindow(
+                        view: android.webkit.WebView,
+                        isDialog: Boolean,
+                        isUserGesture: Boolean,
+                        resultMsg: android.os.Message
+                    ): Boolean = false
+
+                    override fun onShowCustomView(view: android.view.View, callback: android.webkit.WebChromeClient.CustomViewCallback) {
+                        customView?.let { root.removeView(it) }
+                        customView = view
+                        root.addView(view, android.widget.FrameLayout.LayoutParams(full, full))
+                    }
+
+                    override fun onHideCustomView() {
+                        customView?.let { root.removeView(it) }
+                        customView = null
+                    }
+                }
+
+                val ourHost = mainUrl.removePrefix("https://")
+                web.webViewClient = object : android.webkit.WebViewClient() {
+                    // Reklam yönlendirmelerini engelle
+                    override fun shouldOverrideUrlLoading(
+                        view: android.webkit.WebView,
+                        request: android.webkit.WebResourceRequest
+                    ): Boolean = request.isForMainFrame && !request.url.host.orEmpty().endsWith(ourHost)
+                }
+
+                dialog.setContentView(root)
+                dialog.setOnDismissListener {
+                    root.removeAllViews()
+                    web.stopLoading()
+                    web.destroy()
+                    activity.requestedOrientation = oldOrientation
+                }
+                dialog.show()
+                dialog.window?.setLayout(full, full)
+                dialog.window?.decorView?.systemUiVisibility =
+                    android.view.View.SYSTEM_UI_FLAG_FULLSCREEN or
+                        android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                        android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+
+                val landscape = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                activity.requestedOrientation = landscape
+                // CloudStream oynatıcısı kapanırken ekranı dikeye çevirebiliyor
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    if (dialog.isShowing) activity.requestedOrientation = landscape
+                }, 1500)
+
+                val html = "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>" +
+                    "<body style='margin:0;background:#000;overflow:hidden'><iframe src='${url.replace("&", "&amp;")}' " +
+                    "allow='autoplay; fullscreen; encrypted-media' allowfullscreen style='border:0;width:100vw;height:100vh'></iframe></body></html>"
+                web.loadDataWithBaseURL("$mainUrl/", html, "text/html", "utf-8", null)
+            } catch (e: Exception) {
+                Log.d("CVD", "web oynatıcı hata: ${e.message}")
+            }
+        }
+    }
 
     // ---------------- Yerel aracı sunucu ----------------
 
@@ -1166,6 +1254,16 @@ class CizgiVeDizi : MainAPI() {
                     request = own
                 } else {
                 val (main, extras) = captureAbyss(abyssUrl)
+                if (main == null) {
+                    openWebPlayer(abyssUrl)
+                    return
+                }
+                // Yedekler ancak ana akış açılabiliyorsa eklenir (yoksa web oynatıcının arkasında da çalar)
+                val probe = Session(abyssUrl, "$mainUrl/", { null }, main.url.toString(), videoHeaders(main))
+                if (!main.url.toString().contains(".m3u8", true) && !isPlayable(probe)) {
+                    openWebPlayer(abyssUrl)
+                    return
+                }
                 extras.forEachIndexed { index, extra ->
                     callback(
                         newExtractorLink(name, "$name - Abyss yedek ${index + 1}", extra.url.toString(), ExtractorLinkType.VIDEO) {
@@ -1175,10 +1273,6 @@ class CizgiVeDizi : MainAPI() {
                                 listOfNotNull(android.webkit.CookieManager.getInstance().getCookie(extra.url.toString())?.let { "Cookie" to it })
                         }
                     )
-                }
-                if (main == null) {
-                    Log.d("CVD", "abyss: ana akış yakalanamadı, yedek=${extras.size}")
-                    return
                 }
                 request = main
                 lastUsed = "abyss:$abyssUrl"
@@ -1200,6 +1294,18 @@ class CizgiVeDizi : MainAPI() {
     @Volatile private var lastUsed: String? = null
     private val playlists = ConcurrentHashMap<String, String>()
 
+    private fun isPlayable(session: Session): Boolean = try {
+        upstream(session, "bytes=0-255").use { res ->
+            val type = res.header("Content-Type").orEmpty()
+            val raw = res.peekBody(64).bytes()
+            val head = String(raw, Charsets.ISO_8859_1)
+            type.startsWith("video/") || type.contains("mpegurl", true) || head.startsWith("#EXTM3U") ||
+                (raw.size >= 8 && head.substring(4, 8) == "ftyp")
+        }
+    } catch (e: Exception) {
+        false
+    }
+
     // Yakalanan oturumu oynatıcıya uygun linke çevirir: HLS ise doğrudan/yerel liste, değilse aracı sunucu
     private suspend fun emitSession(
         session: Session,
@@ -1207,7 +1313,8 @@ class CizgiVeDizi : MainAPI() {
         quality: Int,
         remember: String?,
         callback: (ExtractorLink) -> Unit,
-        abyssUrl: String? = null
+        abyssUrl: String? = null,
+        webIfUnplayable: Boolean = true
     ) {
         val found = session.url
         val type = if (found.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
@@ -1231,18 +1338,9 @@ class CizgiVeDizi : MainAPI() {
                 Log.d("CVD", "aracı deneme: ${e.message}")
             }
         }
-        // Abyss'in şifreli akışı oynatılamaz: aynı videonun HLS (.m3u8) adresini yakala
+        // Abyss'in bu akışı ExoPlayer'da açılamaz: link verme, web oynatıcıda göster
         if (abyssUrl != null && hlsFinal == null && type == ExtractorLinkType.VIDEO && !playable) {
-            Log.d("CVD", "abyss akışı oynatılamaz biçimde, HLS aranıyor")
-            val hls = captureAbyssHls(abyssUrl)
-            if (hls != null) {
-                val hlsSession = Session(abyssUrl, "$mainUrl/", { captureAbyssHls(abyssUrl) }, hls.url.toString(), videoHeaders(hls))
-                Log.d("CVD", "abyss HLS bulundu: ${hls.url.toString().take(100)}")
-                emitHls(hlsSession, hls.url.toString(), hls.url.toString(), label, quality, callback)
-                return
-            }
-            Log.d("CVD", "abyss HLS yakalanamadı")
-            // Şifreli veri oynatıcıya verilirse "Source error" olur: hiç link verme
+            if (webIfUnplayable) openWebPlayer(abyssUrl)
             return
         }
         if (type == ExtractorLinkType.M3U8 || hlsFinal != null) {
@@ -1348,7 +1446,7 @@ class CizgiVeDizi : MainAPI() {
             if (System.currentTimeMillis() > deadline) return
             val main = captureAbyss(url).first ?: continue
             val session = Session(url, "$mainUrl/", { captureAbyss(url).first }, main.url.toString(), videoHeaders(main))
-            emitSession(session, "$name - Abyss ${j + 1}", Qualities.P480.value, null, callback, abyssUrl = url)
+            emitSession(session, "$name - Abyss ${j + 1}", Qualities.P480.value, null, callback, abyssUrl = url, webIfUnplayable = false)
         }
     }
 
