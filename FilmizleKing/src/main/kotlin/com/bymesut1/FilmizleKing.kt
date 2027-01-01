@@ -6,12 +6,18 @@ import android.util.Base64
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
+import okhttp3.Interceptor
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.io.IOException
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 class FilmizleKing : MainAPI() {
     override var mainUrl = DomainAyar.url("FilmizleKing", "https://filmizleking.com")
@@ -349,6 +355,66 @@ class FilmizleKing : MainAPI() {
     }
 
     // ------------------------------------------------------------------
+    // Segment yedekleme: aynı parça tüm CDN alan adlarında bulunur.
+    // Biri yanıt vermezse (zaman aşımı / engel) sıradaki denenir.
+    // ------------------------------------------------------------------
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
+        return Interceptor { chain -> fetchWithFallback(chain) }
+    }
+
+    private fun fetchWithFallback(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        // m3u8 ve altyazı istekleri olduğu gibi geçer
+        if (!request.url.encodedPath.contains("/p2p/videos/")) return chain.proceed(request)
+
+        val original = request.url.host
+        cdnHosts.add(original)
+
+        val now = System.currentTimeMillis()
+        val candidates = (listOfNotNull(goodHost, original) + cdnHosts.shuffled())
+            .distinct()
+            // yakın zamanda hata verenler en sona
+            .sortedBy { if (now - (badHosts[it] ?: 0L) < BAD_HOST_MS) 1 else 0 }
+            .take(MAX_TRIES)
+
+        var lastError: IOException? = null
+        for (host in candidates) {
+            if (chain.call().isCanceled()) throw IOException("Canceled")
+            val newRequest = request.newBuilder()
+                .url(request.url.newBuilder().host(host).build())
+                .build()
+            try {
+                val response = chain
+                    .withConnectTimeout(4, TimeUnit.SECONDS)
+                    .withReadTimeout(6, TimeUnit.SECONDS)
+                    .proceed(newRequest)
+
+                val type = response.header("Content-Type").orEmpty()
+                val body = response.body
+                if (!response.isSuccessful || type.contains("text/html") || body == null) {
+                    response.close()
+                    throw IOException("HTTP ${response.code} - $host")
+                }
+
+                // Parça küçük: tamamını burada indir ki yarıda takılırsa da yedeğe geçilsin
+                val mediaType = body.contentType()
+                val bytes = body.bytes()
+                goodHost = host
+                badHosts.remove(host)
+                return response.newBuilder()
+                    .body(bytes.toResponseBody(mediaType))
+                    .build()
+            } catch (e: IOException) {
+                if (chain.call().isCanceled()) throw e
+                lastError = e
+                badHosts[host] = System.currentTimeMillis()
+                if (goodHost == host) goodHost = null
+            }
+        }
+        throw lastError ?: IOException("Segment indirilemedi")
+    }
+
+    // ------------------------------------------------------------------
     // Yardımcılar
     // ------------------------------------------------------------------
 
@@ -460,5 +526,27 @@ class FilmizleKing : MainAPI() {
             }
         }
         return null
+    }
+
+    companion object {
+        private const val MAX_TRIES = 8
+        private const val BAD_HOST_MS = 5 * 60 * 1000L
+
+        @Volatile
+        private var goodHost: String? = null
+        private val badHosts = ConcurrentHashMap<String, Long>()
+
+        private val cdnHosts: MutableSet<String> = ConcurrentHashMap.newKeySet<String>().apply {
+            addAll(
+                listOf(
+                    "n.1071.site", "n.1071media.sbs", "n.1071play.sbs",
+                    "n.2turk.space", "n.2turk.store", "n.3turk.space", "n.3turk.store",
+                    "n.4turk.space", "n.4turk.store", "n.mediaturka.sbs", "n.meyascope.sbs",
+                    "n.sharemedia.site", "n.sharemedia.space", "n.thorcdn.site",
+                    "n.vidproxy-1.site", "n.vidproxy-2.site", "n.vidproxy-3.site",
+                    "n.vidproxy-4.site"
+                )
+            )
+        }
     }
 }
