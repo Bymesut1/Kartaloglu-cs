@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
+import okhttp3.Interceptor
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
@@ -231,6 +232,22 @@ class FilmDiziIzle : MainAPI() {
     }
 
     // ---------------- Kaynaklar ----------------
+
+    /** Roket sunucusu oynatıcının varsayılan ağ katmanında yanıtsız kaldığı için OkHttp kullanılır. */
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor? {
+        if (!extractorLink.url.contains("playturka")) return null
+        return Interceptor { chain ->
+            val request = chain.request()
+            try {
+                val response = chain.proceed(request)
+                Log.d("FilmDiziIzle", "Roket yanıtı: ${response.code} ${request.url}")
+                response
+            } catch (e: java.io.IOException) {
+                Log.d("FilmDiziIzle", "Roket yanıt yok: ${e.message} ${request.url}")
+                throw e
+            }
+        }
+    }
 
     private class Cikti(
         val sub: (SubtitleFile) -> Unit,
@@ -565,8 +582,9 @@ class FilmDiziIzle : MainAPI() {
             timeout = 30_000L
         )
         val (main, others) = resolver.resolveUsingWebView(url, referer = referer)
-        val video = main?.url?.toString()
-        if (video == null || !hedef.containsMatchIn(video)) {
+        // Bazı oynatıcılar adresin sonuna fazladan tırnak ekliyor
+        val video = main?.url?.toString()?.removeSuffix("%22")
+        if (main == null || video == null || !hedef.containsMatchIn(video)) {
             Log.d("FilmDiziIzle", "WebView bulamadı: $label $url")
             return false
         }
