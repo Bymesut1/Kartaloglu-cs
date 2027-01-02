@@ -1,7 +1,9 @@
 package com.bymesut1
 
 import android.util.Base64
+import android.webkit.CookieManager
 import com.bymesut1.common.DomainAyar
+import com.lagradost.api.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
@@ -243,8 +245,9 @@ class FilmDiziIzle : MainAPI() {
         type: ExtractorLinkType, kalite: Int = Qualities.Unknown.value
     ) {
         if (!out.seen.add(url)) return
+        Log.d("FilmDiziIzle", "bulundu: $label -> $url")
         out.link(newExtractorLink(name, label, url, type) {
-            referer = head["Referer"].orEmpty()
+            referer = head["Referer"] ?: head["referer"].orEmpty()
             headers = head
             quality = kalite
         })
@@ -322,8 +325,9 @@ class FilmDiziIzle : MainAPI() {
                     IvParameterSpec(iv.toByteArray())
                 )
                 val target = String(cipher.doFinal(Base64.decode(enc, Base64.DEFAULT))).trim()
+                Log.d("FilmDiziIzle", "kaynak: $source -> $target")
                 coz(out, target, pageUrl, label.ifBlank { source })
-            }
+            }.onFailure { Log.d("FilmDiziIzle", "kaynak hatası: $source ${it.message}") }
         }
         return out.found.get()
     }
@@ -351,15 +355,34 @@ class FilmDiziIzle : MainAPI() {
                         url.contains("jetizle-stream") -> {
                             val href = app.get(url, referer = referer).document
                                 .selectFirst("a.roket-play[href]")?.attr("href")
-                            href != null && web(out, href, url, label)
+                            if (href != null) coz(out, href, url, label)
+                            href != null
                         }
+                        url.contains("playturka") -> playturka(out, url, label)
                         url.contains("vidmoly") -> vidmoly(out, url, referer, label)
                         else -> false
                     }
-                }.getOrDefault(false)
+                }.onFailure { Log.d("FilmDiziIzle", "doğrudan olmadı: $label ${it.message}") }
+                    .getOrDefault(false)
                 if (!ok) web(out, url, referer, label)
             }
         }
+    }
+
+    private suspend fun playturka(out: Cikti, url: String, label: String): Boolean {
+        val u = URI(url)
+        val origin = "${u.scheme}://${u.authority}"
+        val id = u.rawFragment ?: return false
+        val text = app.get(
+            "$origin/api/video-url?id=$id&parent_domain=${URI(mainUrl).host}",
+            referer = "$origin/"
+        ).text
+        Log.d("FilmDiziIzle", "playturka yanıtı: ${text.take(500)}")
+        val video = Regex("""https?://[^"'\s]+?\.(?:m3u8|mp4)[^"'\s]*""")
+            .find(text.replace("\\/", "/").replace("\\u0026", "&"))?.value ?: return false
+        val type = if (video.contains(".mp4")) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
+        ver(out, video, label, basliklar("$origin/"), type)
+        return true
     }
 
     private suspend fun jetbolum(out: Cikti, url: String, referer: String, label: String): Boolean {
@@ -441,7 +464,8 @@ class FilmDiziIzle : MainAPI() {
     }
 
     private suspend fun jetStream(out: Cikti, url: String, referer: String, label: String): Boolean {
-        val html = app.get(url, referer = referer).text
+        val page = app.get(url, referer = referer)
+        val html = page.text
         fun deger(n: String) = Regex("""const\s+$n\s*=\s*["']([^"']*)["']""")
             .find(html)?.groupValues?.get(1).orEmpty()
         val worker = deger("WORKER_URL")
@@ -458,8 +482,9 @@ class FilmDiziIzle : MainAPI() {
             Base64.encodeToString(
                 api.toByteArray(), Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
             )
-        val json = JSONObject(app.get(request, referer = url).text)
-        return kaynaklar(out, json, url, label)
+        val text = app.get(request, referer = url, cookies = page.cookies).text
+        Log.d("FilmDiziIzle", "jet yanıtı: ${text.take(300)}")
+        return kaynaklar(out, JSONObject(text), url, label)
     }
 
     private suspend fun videoData(out: Cikti, html: String, url: String, label: String): Boolean {
@@ -497,19 +522,33 @@ class FilmDiziIzle : MainAPI() {
         val tv = if (type == "movie") "" else "&type=$type&season=$season&episode=$episode"
         val api = mutlak(url, "/jetembed/backend/api_sources.php?imdb=$imdb$tv")
         val list = JSONObject(app.get(api, referer = url).text).optJSONArray("sources") ?: return false
-        (0 until list.length()).mapNotNull { list.optJSONObject(it) }.amap { s ->
-            val u = s.str("url")
-            if (u != null) runCatching { web(out, u, url, "$label ${s.optString("name")}") }
+        // Cihaz zorlanmasın diye dörderli gruplar
+        (0 until list.length()).mapNotNull { list.optJSONObject(it) }.chunked(4).forEach { grup ->
+            grup.amap { s ->
+                val u = s.str("url")
+                if (u != null) runCatching { web(out, u, url, "$label ${s.optString("name")}") }
+            }
         }
         return list.length() > 0
     }
 
     /** Oynatıcıyı WebView içinde açıp istediği video adresini yakalar. */
     private suspend fun web(out: Cikti, url: String, referer: String, label: String): Boolean {
+        // proxy=aHR0...: uzantısız UHD ana listesi (base64 ile hotstream.club/m3u/)
+        val hedef = Regex(
+            """\.m3u8|/m3u/|\.mp4\?""" +
+                """|proxy=aHR0cHM6Ly9ob3RzdHJlYW0uY2x1Yi9tM3Uv""" +
+                """|/__ols_playhd_worker__/m/|/__ols_playhd_hls__/hls/""" +
+                """|/plp/[^/?]+\?token="""
+        )
         val resolver = WebViewResolver(
-            interceptUrl = Regex("""\.m3u8|/m3u/|\.mp4\?"""),
-            additionalUrls = listOf(Regex("""\.(vtt|srt)(\?|$)""")),
-            userAgent = ua,
+            interceptUrl = hedef,
+            additionalUrls = listOf(
+                Regex("""\.(vtt|srt)(\?|$)"""),
+                Regex("""proxy=aHR0cHM6Ly9ob3RzdHJlYW0uY2x1Yi91cGxvYWQvc3Vi""")
+            ),
+            // Cihazın kendi tarayıcı kimliği kullanılır
+            userAgent = null,
             useOkhttp = false,
             script = """
                 (function(){
@@ -526,20 +565,31 @@ class FilmDiziIzle : MainAPI() {
             timeout = 30_000L
         )
         val (main, others) = resolver.resolveUsingWebView(url, referer = referer)
-        val video = main?.url?.toString() ?: return false
-        if (!Regex("""\.m3u8|/m3u/|\.mp4""").containsMatchIn(video)) return false
+        val video = main?.url?.toString()
+        if (video == null || !hedef.containsMatchIn(video)) {
+            Log.d("FilmDiziIzle", "WebView bulamadı: $label $url")
+            return false
+        }
 
-        // Tarayıcının kullandığı başlıklar aynen aktarılır
-        val head = mutableMapOf("User-Agent" to ua)
-        main.header("Referer")?.let { head["Referer"] = it }
-        main.header("Origin")?.let { head["Origin"] = it }
-        if (head["Referer"] == null) head["Referer"] = url
+        // Tarayıcının kullandığı başlıklar ve çerez aynen aktarılır
+        val head = mutableMapOf<String, String>()
+        for (i in 0 until main.headers.size) {
+            val ad = main.headers.name(i)
+            if (ad.lowercase() !in listOf("range", "host", "accept-encoding")) {
+                head[ad] = main.headers.value(i)
+            }
+        }
+        if (head.keys.none { it.equals("referer", true) }) head["Referer"] = url
+        if (head.keys.none { it.equals("user-agent", true) }) head["User-Agent"] = ua
+        CookieManager.getInstance().getCookie(video)?.let { head["Cookie"] = it }
 
         val type = if (video.contains(".mp4")) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
         ver(out, video, label, head, type)
         others.map { it.url.toString() }.filterNot { it.contains("thumb") || it.contains("sprite") }
             .forEach { sub ->
-                altyazi(out, sub, sub.substringBefore("?").substringAfterLast("/"), head)
+                val ad = if (sub.contains("proxy=")) "Türkçe"
+                else sub.substringBefore("?").substringAfterLast("/")
+                altyazi(out, sub, ad, head)
             }
         return true
     }
